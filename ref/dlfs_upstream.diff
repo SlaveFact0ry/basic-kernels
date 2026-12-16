@@ -1,0 +1,281 @@
+Approved differences between the copies in ref/dlfs/ and common/ of the book repository
+https://github.com/WegraLee/deep-learning-from-scratch at commit 4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec.
+
+scripts/check_upstream.py checks the copies against this file: reverting these hunks from each copy
+must give the upstream file byte for byte, so a difference not listed here fails. The note after
+the second "@@" of each hunk names the entries of that copy's "Modifications:" header list that the
+hunk implements, separated by " | "; every hunk must name an entry and every entry must have a hunk.
+
+Nothing checks this file itself: a hunk listed here passes as long as its note names an entry. It is
+the record of the approved changes, protected only by review of its git diff. Change it only
+together with a change to ref/dlfs/ that the owner approved (CONTEXT.md §1.4): run
+scripts/check_upstream.py --write-diff, write a note for each new hunk, and have the git diff of
+this file reviewed with the copies and their headers.
+
+--- a/common/functions.py
++++ b/ref/dlfs/functions.py
+@@ -1,4 +1,16 @@ Added this header after the encoding line
+ # coding: utf-8
++# Copied from: https://github.com/WegraLee/deep-learning-from-scratch, file common/functions.py
++# Commit: 4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec
++# License: MIT, Copyright (c) 2016 Koki Saitoh; see THIRD_PARTY_NOTICES.md
++# Comments in Korean are the original author's text, kept as is.
++# Modifications:
++#   - Added this header after the encoding line.
++# Known defects of the original, not fixed:
++#   - step_function uses np.int, which NumPy removed in 1.24; calling it raises
++#     AttributeError.
++#   - relu_grad calls np.zeros(x) with the input array where a shape is
++#     expected; a float array raises TypeError.
++
+ import numpy as np
+ 
+ 
+--- a/common/util.py
++++ b/ref/dlfs/util.py
+@@ -1,4 +1,17 @@ Added this header after the encoding line
+ # coding: utf-8
++# Copied from: https://github.com/WegraLee/deep-learning-from-scratch, file common/util.py
++# Commit: 4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec
++# License: MIT, Copyright (c) 2016 Koki Saitoh; see THIRD_PARTY_NOTICES.md
++# Comments in Korean are the original author's text, kept as is.
++# Modifications:
++#   - Added this header after the encoding line.
++#   - im2col allocates col with input_data's dtype and col2im allocates img with
++#     col's dtype (upstream: NumPy's default float64), so a float32 input is
++#     computed in float32; float64 results are unchanged.
++# Known defects of the original, not fixed:
++#   - conv_output_size uses true division and returns a float (for example 24.0)
++#     instead of an int.
++
+ import numpy as np
+ 
+ 
+@@ -56,7 +69,7 @@ im2col allocates col with input_data's dtype
+     out_w = (W + 2*pad - filter_w)//stride + 1
+ 
+     img = np.pad(input_data, [(0,0), (0,0), (pad, pad), (pad, pad)], 'constant')
+-    col = np.zeros((N, C, filter_h, filter_w, out_h, out_w))
++    col = np.zeros((N, C, filter_h, filter_w, out_h, out_w), dtype=input_data.dtype)
+ 
+     for y in range(filter_h):
+         y_max = y + stride*out_h
+@@ -89,7 +102,7 @@ col2im allocates img with col's dtype
+     out_w = (W + 2*pad - filter_w)//stride + 1
+     col = col.reshape(N, out_h, out_w, C, filter_h, filter_w).transpose(0, 3, 4, 5, 1, 2)
+ 
+-    img = np.zeros((N, C, H + 2*pad + stride - 1, W + 2*pad + stride - 1))
++    img = np.zeros((N, C, H + 2*pad + stride - 1, W + 2*pad + stride - 1), dtype=col.dtype)
+     for y in range(filter_h):
+         y_max = y + stride*out_h
+         for x in range(filter_w):
+--- a/common/layers.py
++++ b/ref/dlfs/layers.py
+@@ -1,7 +1,27 @@ Added this header after the encoding line | Imports name the ref.dlfs package
+ # coding: utf-8
++# Copied from: https://github.com/WegraLee/deep-learning-from-scratch, file common/layers.py
++# Commit: 4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec
++# License: MIT, Copyright (c) 2016 Koki Saitoh; see THIRD_PARTY_NOTICES.md
++# Comments in Korean are the original author's text, kept as is.
++# Modifications:
++#   - Added this header after the encoding line.
++#   - Imports name the ref.dlfs package instead of the book's common package
++#     (common.functions -> ref.dlfs.functions, common.util -> ref.dlfs.util).
++#   - BatchNormalization allocates running_mean and running_var with x's dtype,
++#     and Pooling.backward allocates dmax with dout's dtype (upstream: NumPy's
++#     default float64), so a float32 input is computed in float32; float64
++#     results are unchanged.
++#   - Added the class ChannelBatchNorm (not in the book), per-channel batch
++#     normalization for NCHW input, placed before Convolution. Lines were only
++#     added for it; no upstream line was changed.
++# Known defects of the original, not fixed:
++#   - Pooling.forward leaves pad out of its output size (out_h, out_w), while
++#     im2col pads the input; with pad > 0 the reshape raises ValueError unless
++#     the padding does not change the output size.
++
+ import numpy as np
+-from common.functions import *
+-from common.util import im2col, col2im
++from ref.dlfs.functions import *
++from ref.dlfs.util import im2col, col2im
+ 
+ 
+ class Relu:
+@@ -145,8 +165,8 @@ BatchNormalization allocates running_mean and running_var with x's dtype
+     def __forward(self, x, train_flg):
+         if self.running_mean is None:
+             N, D = x.shape
+-            self.running_mean = np.zeros(D)
+-            self.running_var = np.zeros(D)
++            self.running_mean = np.zeros(D, dtype=x.dtype)
++            self.running_var = np.zeros(D, dtype=x.dtype)
+                         
+         if train_flg:
+             mu = x.mean(axis=0)
+@@ -192,6 +212,99 @@ Added the class ChannelBatchNorm
+         self.dgamma = dgamma
+         self.dbeta = dbeta
+         
++        return dx
++
++
++class ChannelBatchNorm:
++    """Per-channel batch normalization for NCHW input (added; not in the book).
++
++    Taken from BatchNormalization above: __forward and __backward are its
++    methods line for line, so epsilon 10e-7 is added to the variance inside
++    the square root, the variance is biased (mean of squared deviations), the
++    running statistics are updated as momentum * running + (1 - momentum) *
++    batch, train_flg=False normalizes with the running statistics,
++    running_mean and running_var are allocated on first use with the input's
++    dtype, and the backward pass is the same step-by-step derivation.
++    Differs only in the axes: BatchNormalization flattens (N, C, H, W) to
++    (N, C*H*W) and normalizes each of the C*H*W features over N; this layer
++    moves the channel axis last, (N, C, H, W) -> (N*H*W, C), and normalizes
++    each channel over its N*H*W elements. So gamma, beta, running_mean and
++    running_var have shape (C,), and batch_size is N*H*W.
++    """
++    def __init__(self, gamma, beta, momentum=0.9, running_mean=None, running_var=None):
++        self.gamma = gamma
++        self.beta = beta
++        self.momentum = momentum
++        self.input_shape = None  # (N, C, H, W)
++
++        # Statistics used at test time (train_flg=False)
++        self.running_mean = running_mean
++        self.running_var = running_var
++
++        # Intermediate data used by backward
++        self.batch_size = None
++        self.xc = None
++        self.std = None
++        self.dgamma = None
++        self.dbeta = None
++
++    def forward(self, x, train_flg=True):
++        self.input_shape = x.shape
++        N, C, H, W = x.shape
++        x = x.transpose(0, 2, 3, 1).reshape(-1, C)  # (N*H*W, C): one column per channel
++
++        out = self.__forward(x, train_flg)
++
++        return out.reshape(N, H, W, C).transpose(0, 3, 1, 2)
++
++    def __forward(self, x, train_flg):
++        if self.running_mean is None:
++            N, D = x.shape
++            self.running_mean = np.zeros(D, dtype=x.dtype)
++            self.running_var = np.zeros(D, dtype=x.dtype)
++
++        if train_flg:
++            mu = x.mean(axis=0)
++            xc = x - mu
++            var = np.mean(xc**2, axis=0)
++            std = np.sqrt(var + 10e-7)
++            xn = xc / std
++
++            self.batch_size = x.shape[0]
++            self.xc = xc
++            self.xn = xn
++            self.std = std
++            self.running_mean = self.momentum * self.running_mean + (1-self.momentum) * mu
++            self.running_var = self.momentum * self.running_var + (1-self.momentum) * var
++        else:
++            xc = x - self.running_mean
++            xn = xc / ((np.sqrt(self.running_var + 10e-7)))
++
++        out = self.gamma * xn + self.beta
++        return out
++
++    def backward(self, dout):
++        N, C, H, W = self.input_shape
++        dout = dout.transpose(0, 2, 3, 1).reshape(-1, C)
++
++        dx = self.__backward(dout)
++
++        return dx.reshape(N, H, W, C).transpose(0, 3, 1, 2)
++
++    def __backward(self, dout):
++        dbeta = dout.sum(axis=0)
++        dgamma = np.sum(self.xn * dout, axis=0)
++        dxn = self.gamma * dout
++        dxc = dxn / self.std
++        dstd = -np.sum((dxn * self.xc) / (self.std * self.std), axis=0)
++        dvar = 0.5 * dstd / self.std
++        dxc += (2.0 / self.batch_size) * self.xc * dvar
++        dmu = np.sum(dxc, axis=0)
++        dx = dxc - dmu / self.batch_size
++
++        self.dgamma = dgamma
++        self.dbeta = dbeta
++
+         return dx
+ 
+ 
+@@ -274,7 +387,7 @@ Pooling.backward allocates dmax with dout's dtype
+         dout = dout.transpose(0, 2, 3, 1)
+         
+         pool_size = self.pool_h * self.pool_w
+-        dmax = np.zeros((dout.size, pool_size))
++        dmax = np.zeros((dout.size, pool_size), dtype=dout.dtype)
+         dmax[np.arange(self.arg_max.size), self.arg_max.flatten()] = dout.flatten()
+         dmax = dmax.reshape(dout.shape + (pool_size,)) 
+         
+--- a/common/optimizer.py
++++ b/ref/dlfs/optimizer.py
+@@ -1,4 +1,19 @@ Added this header after the encoding line
+ # coding: utf-8
++# Copied from: https://github.com/WegraLee/deep-learning-from-scratch, file common/optimizer.py
++# Commit: 4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec
++# License: MIT, Copyright (c) 2016 Koki Saitoh; see THIRD_PARTY_NOTICES.md
++# Comments in Korean are the original author's text, kept as is.
++# Modifications:
++#   - Added this header after the encoding line.
++#   - Adam takes an eps argument (default 1e-7, the upstream constant) and uses it
++#     in place of the literal 1e-7 in the parameter update.
++#   - Adam casts lr_t to each parameter's dtype in the parameter update
++#     (upstream: lr_t is a NumPy float64 scalar, so with float32 parameters the
++#     update term is computed in float64 and rounded when stored); float64
++#     results are unchanged. With float32 parameters and gradients, the whole
++#     update then stays in float32 if beta1, beta2 and eps are Python floats or
++#     float32; NumPy float64 values promote parts of it to float64 again.
++
+ import numpy as np
+ 
+ class SGD:
+@@ -100,10 +115,11 @@ Adam takes an eps argument
+ 
+     """Adam (http://arxiv.org/abs/1412.6980v8)"""
+ 
+-    def __init__(self, lr=0.001, beta1=0.9, beta2=0.999):
++    def __init__(self, lr=0.001, beta1=0.9, beta2=0.999, eps=1e-7):
+         self.lr = lr
+         self.beta1 = beta1
+         self.beta2 = beta2
++        self.eps = eps
+         self.iter = 0
+         self.m = None
+         self.v = None
+@@ -124,7 +140,7 @@ Adam takes an eps argument | Adam casts lr_t to each parameter's dtype
+             self.m[key] += (1 - self.beta1) * (grads[key] - self.m[key])
+             self.v[key] += (1 - self.beta2) * (grads[key]**2 - self.v[key])
+             
+-            params[key] -= lr_t * self.m[key] / (np.sqrt(self.v[key]) + 1e-7)
++            params[key] -= lr_t.astype(params[key].dtype) * self.m[key] / (np.sqrt(self.v[key]) + self.eps)
+             
+             #unbias_m += (1 - self.beta1) * (grads[key] - self.m[key]) # correct bias
+             #unbisa_b += (1 - self.beta2) * (grads[key]*grads[key] - self.v[key]) # correct bias
+--- a/common/gradient.py
++++ b/ref/dlfs/gradient.py
+@@ -1,4 +1,11 @@ Added this header after the encoding line
+ # coding: utf-8
++# Copied from: https://github.com/WegraLee/deep-learning-from-scratch, file common/gradient.py
++# Commit: 4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec
++# License: MIT, Copyright (c) 2016 Koki Saitoh; see THIRD_PARTY_NOTICES.md
++# Comments in Korean are the original author's text, kept as is.
++# Modifications:
++#   - Added this header after the encoding line.
++
+ import numpy as np
+ 
+ def _numerical_gradient_1d(f, x):

@@ -14,6 +14,10 @@
 #   - Added the class ChannelBatchNorm (not in the book), per-channel batch
 #     normalization for NCHW input, placed before Convolution. Lines were only
 #     added for it; no upstream line was changed.
+# Known defects of the original, not fixed:
+#   - Pooling.forward leaves pad out of its output size (out_h, out_w), while
+#     im2col pads the input; with pad > 0 the reshape raises ValueError unless
+#     the padding does not change the output size.
 
 import numpy as np
 from ref.dlfs.functions import *

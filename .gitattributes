@@ -1,0 +1,8 @@
+# Byte-exact files: scripts/check_upstream.py compares the copies of the book's code and their
+# approved diff with the upstream files byte for byte.
+# -text: git never converts their line endings, neither on checkout nor on commit, whatever
+#   core.autocrlf or core.eol say (text eol=lf would still normalise CRLF to LF on commit).
+# -whitespace: git reports no whitespace errors in them, so `git apply --whitespace=fix` and
+#   `git diff --check` leave the upstream trailing whitespace alone.
+ref/dlfs/*.py -text -whitespace
+ref/dlfs_upstream.diff -text -whitespace

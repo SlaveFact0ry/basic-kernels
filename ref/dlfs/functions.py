@@ -5,6 +5,11 @@
 # Comments in Korean are the original author's text, kept as is.
 # Modifications:
 #   - Added this header after the encoding line.
+# Known defects of the original, not fixed:
+#   - step_function uses np.int, which NumPy removed in 1.24; calling it raises
+#     AttributeError.
+#   - relu_grad calls np.zeros(x) with the input array where a shape is
+#     expected; a float array raises TypeError.
 
 import numpy as np
 

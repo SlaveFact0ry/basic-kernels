@@ -8,6 +8,9 @@
 #   - im2col allocates col with input_data's dtype and col2im allocates img with
 #     col's dtype (upstream: NumPy's default float64), so a float32 input is
 #     computed in float32; float64 results are unchanged.
+# Known defects of the original, not fixed:
+#   - conv_output_size uses true division and returns a float (for example 24.0)
+#     instead of an int.
 
 import numpy as np
 

@@ -4,7 +4,11 @@ Each check_*() runs one layer of ref/dlfs/layers.py, or the whole model of ref/m
 float64 inputs, takes the analytic gradient from backward() and the numerical gradient from the book's
 numerical_gradient (ref/dlfs/gradient.py: central difference with h = 1e-4, which perturbs the array
 in place and restores it), and returns one Row per compared gradient. main() prints the rows and
-exits 1 if any row fails; tests/test_ref_gradcheck.py asserts the same rows.
+exits 1 if any row fails; tests/test_ref_gradcheck.py asserts the same rows. With --seeds N, main()
+runs every check at seeds 0 to N-1 instead and prints, per row and per limit, the largest value
+over them (the measurements PROVISIONAL quotes). Each check runs with numpy's BLAS limited to one
+thread through threadpoolctl (a dev dependency, pyproject.toml group "dev"; restored afterwards), so
+the printed values do not depend on the machine's core count.
 
 What is differentiated: a layer check differentiates f = sum(forward() * dout) for a fixed random
 dout, so backward(dout) is the analytic gradient of f. SoftmaxWithLoss and the model are
@@ -38,11 +42,21 @@ applies to the residual. The residual compares two independent results directly,
 backward, additive or not, stays in it.
 """
 
+import argparse
+import functools
 import math
 import sys
 from dataclasses import dataclass
 
 import numpy as np
+
+try:
+    from threadpoolctl import threadpool_info, threadpool_limits
+except ImportError as error:
+    raise ImportError(
+        "ref.gradcheck needs threadpoolctl, a dev dependency of this project (pyproject.toml, "
+        "dependency group 'dev'); install it with `uv sync` (the dev group is synced by default)"
+    ) from error
 
 from ref.dlfs.gradient import numerical_gradient
 from ref.dlfs.layers import Affine, ChannelBatchNorm, Convolution, Pooling, Relu, SoftmaxWithLoss
@@ -52,23 +66,31 @@ from ref.model import FILTER_PAD, FILTER_SIZE, FILTER_STRIDE, POOL_SIZE, POOL_ST
 # the answer recorded in task 008): reported with S1, not final, and separate from the kernel
 # tolerances in tests/tolerances.py.
 # Basis: central difference with h = 1e-4 in float64 has truncation error h**2 / 6 * f''' (h**2 = 1e-8)
-# and round-off error about eps * sum|terms of f| / h (eps / h = 2.2e-12). "Measured" below is the
-# largest value among the rows a limit applies to, at SEED and over seeds 0-199 (the 4 seeds whose
-# model check crosses a kink left out; see check_model).
+# and round-off error about eps * sum|terms of f| / h (eps / h = 2.2e-12). "Measured" below quotes
+# this module's output: at SEED from `python -m ref.gradcheck`, over seeds 0-199 from
+# `python -m ref.gradcheck --seeds 200` (the largest value among the rows a limit applies to, and the
+# limit divided by it; rows whose evaluations crossed a kink are listed there and left out, see
+# check_model).
 PROVISIONAL = {
     # Scalar linear in the checked array on the piece the input lies on (Relu, Pooling, Affine,
     # Convolution): f''' = 0, so only round-off remains. 1e-9 = 450 * eps / h leaves room for the
     # round-off accumulated over the terms summed into f. Measured: 1.2e-11 at SEED (Convolution dx,
-    # dW), 83x below; 9.9e-11 over seeds 0-199 (Convolution db), 10x below.
+    # dW); 9.9e-11 over seeds 0-199 (Convolution db, seed 141), margin 10x.
     "round_off": 1e-9,
     # Smooth nonlinear scalar (ChannelBatchNorm; SoftmaxWithLoss and the model after subtracting the
     # §4 floor): truncation h**2 / 6 * f''' relative to f'; 1e-7 = 10 * h**2 allows |f'''| / |f'| up
-    # to about 60 for inputs and parameters of order 1. Measured: 1.8e-9 at SEED (model dW3), 55x
-    # below; 1.3e-8 over seeds 0-199 (model dgamma1), 8x below. The §4 rows get no extra slack: the
+    # to about 60 for inputs and parameters of order 1. Measured: 1.8e-9 at SEED (model dW3); 1.3e-8
+    # over seeds 0-199 (model dgamma1, seed 156), margin 8x. The §4 rows get no extra slack: the
     # residual of the corrected analytic gradient meets this same limit (SoftmaxWithLoss 1.6e-10 at
-    # SEED, 2.3e-10 over seeds 0-199; model db1, scaled by dW1's scale, 5.4e-11 over seeds 0-199).
-    # The raw §4 error stays above it (2.4e-6 at SEED, at least 3.4e-7 over seeds 0-199), so the
-    # floor is visible and not absorbed into this limit.
+    # SEED, 2.3e-10 over seeds 0-199; model db1, scaled by dW1's scale, 3.4e-17 at SEED, 5.4e-11 over
+    # seeds 0-199). The raw error of the standalone SoftmaxWithLoss rows stays above it (2.4e-6 at
+    # SEED, at least 3.4e-7 over seeds 0-199), so the floor shows there and is not absorbed into this
+    # limit. A model row's floor is the examples' floors summed with their signs and can cancel: its
+    # raw error is 1.3e-5 to 1.9e-5 at SEED but as small as 9.8e-10 over seeds 0-199 (model db2,
+    # seed 68). The limit applies to the residual, which does not depend on the floor's size. A
+    # backward that is wrong by a factor 1 + d shows in a residual as about |d|
+    # (tests/test_ref_gradcheck.py), so this limit does not see |d| below about 1e-7 minus the clean
+    # residual.
     "truncation": 1e-7,
 }
 
@@ -127,6 +149,24 @@ class Row:
     @property
     def passed(self) -> bool:
         return self.crossings == 0 and self.checked <= self.limit
+
+
+def _one_blas_thread(check):
+    """Run check with numpy's BLAS limited to one thread; threadpool_limits restores it on leaving."""
+
+    @functools.wraps(check)
+    def run(*args, **kwargs):
+        with threadpool_limits(limits=1, user_api="blas"):
+            return check(*args, **kwargs)
+
+    return run
+
+
+def blas_libraries():
+    """The BLAS libraries threadpoolctl finds in this process (numpy's among them), one string each."""
+    return [f"{info['internal_api']} {info['version']} ({info['prefix']}, "
+            f"threading layer {info.get('threading_layer', 'unknown')})"
+            for info in threadpool_info() if info["user_api"] == "blas"]
 
 
 def scaled_error(analytic, numerical, scale=None):
@@ -228,6 +268,7 @@ def _floor_row(target, grad, covers, analytic, corrected, numerical, scale=None,
                crossings=crossings, note=note)
 
 
+@_one_blas_thread
 def check_relu(seed=SEED):
     """Relu dx on RELU_SHAPE."""
     rng = np.random.default_rng(seed)
@@ -240,6 +281,7 @@ def check_relu(seed=SEED):
                        pieces=lambda: (layer.mask,))
 
 
+@_one_blas_thread
 def check_pooling(seed=SEED):
     """Max pooling dx on POOL_SHAPE with Pool1's window and stride."""
     rng = np.random.default_rng(seed)
@@ -253,6 +295,7 @@ def check_pooling(seed=SEED):
                        pieces=lambda: (layer.arg_max,))
 
 
+@_one_blas_thread
 def check_affine(seed=SEED):
     """Affine dx, dW, db: the two GEMM forms and the bias gradient."""
     rng = np.random.default_rng(seed)
@@ -270,6 +313,7 @@ def check_affine(seed=SEED):
                         "db": (b, "op03_bias_grad")}, "round_off")
 
 
+@_one_blas_thread
 def check_convolution(seed=SEED):
     """Convolution dx, dW, db with Conv1's filter size, stride and pad (im2col and col2im inside)."""
     rng = np.random.default_rng(seed)
@@ -287,6 +331,7 @@ def check_convolution(seed=SEED):
                         "db": (b, "op03_bias_grad")}, "round_off")
 
 
+@_one_blas_thread
 def check_channel_batch_norm(seed=SEED):
     """ChannelBatchNorm in training mode: dx, dgamma, dbeta."""
     rng = np.random.default_rng(seed)
@@ -304,6 +349,7 @@ def check_channel_batch_norm(seed=SEED):
                         "dbeta": (beta, "op03_bn_bwd")}, "truncation")
 
 
+@_one_blas_thread
 def check_softmax_ce(seed=SEED):
     """SoftmaxWithLoss dx with integer and one-hot labels; the §4 exception (module docstring)."""
     rng = np.random.default_rng(seed)
@@ -328,17 +374,21 @@ class _CorrectedSoftmaxWithLoss(SoftmaxWithLoss):
         return super().backward(dout) * _ce_factor(self.y, self.t)[:, None]
 
 
+@_one_blas_thread
 def check_model(seed=SEED):
     """Every parameter gradient of SimpleConvNetBN at the small sizes, at a generic parameter point.
 
     The parameters are redrawn in place (the layers hold these arrays) instead of kept at the
     initialisation, where gamma1 = 1 would hide a backward that left out gamma, and where W1's std of
-    0.01 makes h a 1 % step of a W1 element (measured there: dW1 error 1e-5, kink crossings).
-    W1 ~ N(0, 1): BatchNorm1 makes the loss invariant to the scale of each W1 filter (apart from
-    the 1e-6 under its square root), so W1's size only sets how small a step h is relative to it;
-    the truncation error goes as (h / |W1|)**2. W2, W3 ~ N(0, 1/fan_in), so the hidden values and the
-    logits are of order 1. gamma1 in [0.5, 1.5]; biases and beta1 ~ N(0, 0.1**2), small and nonzero.
-    Kink crossings: none at SEED; among seeds 0-199, seeds 54, 84, 172 and 184 cross one (and fail).
+    0.01 makes h a 1 % step of a W1 element. W1 ~ N(0, 1): BatchNorm1 makes the loss invariant to the
+    scale of each W1 filter (apart from the 1e-6 under its square root), so W1's size only sets how
+    small a step h is relative to it; the truncation error goes as (h / |W1|)**2, which is 1e-4 at
+    the initialisation's |W1| ~ 0.01 and 1e-8 at |W1| ~ 1. W2, W3 ~ N(0, 1/fan_in), so the hidden
+    values and the logits are of order 1. gamma1 in [0.5, 1.5]; biases and beta1 ~ N(0, 0.1**2),
+    small and nonzero.
+    Kink crossings: none at SEED; over seeds 0-199, 7 rows at seeds 54, 84, 172 and 184 (dW1 at
+    three of them, dbeta1 at all four) have evaluations that cross a kink, and fail
+    (`python -m ref.gradcheck --seeds 200` lists them).
     """
     rng = np.random.default_rng(seed)
     model = SimpleConvNetBN(input_dim=MODEL_INPUT_DIM, filter_num=MODEL_FILTER_NUM,
@@ -403,13 +453,29 @@ def _format(row):
             f"{row.covers}" + (f"  [{'; '.join(extra)}]" if extra else ""))
 
 
-def main():
-    print("Gradient check: analytic backward vs numerical_gradient (central difference, h = 1e-4), float64")
+def _header(seeds):
+    blas = blas_libraries()
+    print("Gradient check: analytic backward vs numerical_gradient (central difference, h = 1e-4), "
+          f"float64, {seeds}")
+    print("numpy BLAS: " + ("; ".join(blas) + ", limited to one thread while each check runs" if blas
+                            else "none found by threadpoolctl, thread count not limited"))
     print("error = max|analytic - numerical| / scale, scale = max(max|analytic|, max|numerical|); "
           "§4 rows: floor = max|analytic - corrected| / scale, the limit applies to the residual "
           "= max|corrected - numerical| / scale")
     print("PROVISIONAL limits: " + ", ".join(f"{name} {value:.0e}" for name, value in PROVISIONAL.items()))
     print()
+
+
+def _margin(limit, largest):
+    """The limit divided by the largest value, as printed."""
+    if largest == 0:
+        return "inf"
+    ratio = limit / largest
+    return f"{ratio:.0f}x" if ratio < 1e4 else f"{ratio:.1e}x"
+
+
+def _run_once():
+    _header(f"seed {SEED}")
     print(f"{'target':<17} {'gradient':<22} {'shape':<14} {'scale':<9} {'error':<9} {'§4 floor':<9} "
           f"{'residual':<9} {'limit':<17} {'result':<33} covers")
     rows, failures = 0, 0
@@ -427,5 +493,104 @@ def main():
     return 1 if failures else 0
 
 
+def sweep(seeds):
+    """Run every check at seeds 0 to seeds - 1: a list of (seed, check, rows), in that order."""
+    return [(seed, check, check(seed)) for seed in range(seeds) for check in CHECKS]
+
+
+def _run_sweep(seeds):
+    """Print, per row and per limit, the largest checked value over seeds 0 to seeds - 1.
+
+    A row whose evaluations crossed a kink is listed as a crossing and left out of the largest
+    values (its numerical gradient is not a derivative there); every other row must pass.
+    """
+    _header(f"seeds 0-{seeds - 1}")
+    results = sweep(seeds)
+
+    largest = {}  # (target, grad) -> (checked value, seed, row), in the order first met
+    smallest_raw = {}  # §4 rows: (target, grad) -> (raw error, seed)
+    by_limit = {name: None for name in PROVISIONAL}  # limit name -> (checked value, seed, row)
+    crossed, failed, empty, row_count = [], [], [], 0
+    for seed, check, rows in results:
+        if not rows:
+            empty.append((seed, check.__name__))
+        for row in rows:
+            row_count += 1
+            key = (row.target, row.grad)
+            if row.crossings:
+                crossed.append((seed, row))
+                continue
+            if not row.passed:
+                failed.append((seed, row))
+            if key not in largest or row.checked > largest[key][0]:
+                largest[key] = (row.checked, seed, row)
+            if by_limit[row.limit_name] is None or row.checked > by_limit[row.limit_name][0]:
+                by_limit[row.limit_name] = (row.checked, seed, row)
+            if row.floor is not None and (key not in smallest_raw or row.error < smallest_raw[key][0]):
+                smallest_raw[key] = (row.error, seed)
+
+    print(f"Largest checked value over seeds 0-{seeds - 1}, per row (the residual for §4 rows); "
+          "for §4 rows also the smallest raw error")
+    print(f"{'target':<17} {'gradient':<22} {'limit':<17} {'largest':<9} {'margin':<9} {'seed':>4}  "
+          f"{'smallest raw':<12} {'seed':>4}")
+    for (target, grad), (value, seed, row) in largest.items():
+        raw = smallest_raw.get((target, grad))
+        raw_text = f"{raw[0]:<12.1e} {raw[1]:>4}" if raw else f"{'-':<12} {'-':>4}"
+        print(f"{target:<17} {grad:<22} {row.limit_name + ' ' + format(row.limit, '.0e'):<17} "
+              f"{value:<9.1e} {_margin(row.limit, value):<9} {seed:>4}  {raw_text}")
+    print()
+    print(f"Per limit: largest checked value over seeds 0-{seeds - 1}, margin = limit / largest")
+    print(f"{'limit':<11} {'value':<7} {'largest':<9} {'margin':<9} where")
+    for name, worst in by_limit.items():
+        if worst is None:
+            print(f"{name:<11} {PROVISIONAL[name]:<7.0e} no rows")
+            continue
+        value, seed, row = worst
+        print(f"{name:<11} {PROVISIONAL[name]:<7.0e} {value:<9.1e} {_margin(PROVISIONAL[name], value):<9} "
+              f"{row.target} {row.grad}, seed {seed}")
+    zero_rows = {("SimpleConvNetBN", "d" + key) for key in ZERO_GRADIENT_PARAMS}
+    raw = {}  # target -> (smallest raw error, seed, grad), §4 rows with a nonzero true gradient
+    for (target, grad), (error, seed) in smallest_raw.items():
+        if (target, grad) not in zero_rows and (target not in raw or error < raw[target][0]):
+            raw[target] = (error, seed, grad)
+    if raw:
+        print()
+        print(f"§4 rows with a nonzero true gradient: smallest raw error over seeds 0-{seeds - 1}, "
+              "against the truncation limit")
+        for target, (error, seed, grad) in raw.items():
+            print(f"{target:<17} {error:.1e} ({grad}, seed {seed}), "
+                  f"{'above' if error > PROVISIONAL['truncation'] else 'below'} the limit "
+                  f"{PROVISIONAL['truncation']:.0e}")
+    print()
+    crossing_seeds = ", ".join(str(seed) for seed in sorted({seed for seed, _ in crossed}))
+    print(f"Kink crossings (rows left out of the largest values): {len(crossed)} rows"
+          + (f", at seeds {crossing_seeds}" if crossed else ""))
+    for seed, row in crossed:
+        print(f"  seed {seed}: {row.target} {row.grad}, {row.crossings} evaluations crossed a kink")
+    for seed, row in failed:
+        print(f"FAIL seed {seed}: " + _format(row))
+    for seed, name in empty:
+        print(f"FAIL seed {seed}: {name}, no rows (nothing compared)")
+    print()
+    print(f"{seeds} seeds, {row_count} rows, {len(crossed)} crossed a kink, "
+          f"{len(failed) + len(empty)} failed")
+    return 1 if failed or empty else 0
+
+
+def main(argv=()):
+    """Run every check at SEED and print the rows; with --seeds N, the sweep over seeds 0 to N-1."""
+    parser = argparse.ArgumentParser(prog="python -m ref.gradcheck", description=__doc__.split("\n")[0])
+    parser.add_argument("--seeds", type=int, metavar="N",
+                        help="run every check at seeds 0 to N-1 and print, per row and per limit, the "
+                             "largest value over them and the limit divided by it (rows that cross a "
+                             "kink are listed and left out; exit 1 if any other row fails)")
+    args = parser.parse_args(argv)
+    if args.seeds is None:
+        return _run_once()
+    if args.seeds < 1:
+        parser.error("--seeds needs N >= 1")
+    return _run_sweep(args.seeds)
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

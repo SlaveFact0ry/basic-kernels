@@ -1,6 +1,9 @@
 # Generated test cases (ref/dump.py) and runner outputs
 cases/
 out/
+# ref/dump.py's staging directories next to cases/ (only a killed dump leaves one behind)
+/.cases.partial-*
+/.cases.old-*
 
 # CMake build trees (build/<preset>/)
 build/

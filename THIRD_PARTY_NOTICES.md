@@ -11,8 +11,9 @@ and how it is obtained.
 - Commit: `4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec`
 - License file: `LICENSE.md`
 - Used in: `ref/dlfs/`, copies of `common/layers.py`, `functions.py`, `optimizer.py`, `util.py` and `gradient.py`;
-  the header of each copied file lists the source, the commit and the modifications. `ref/model.py`, based on
-  `ch07/simple_convnet.py`; its header describes what it keeps and changes.
+  the header of each copied file lists the source, the commit and the modifications. `ref/dlfs_upstream.diff`,
+  the approved differences between those copies and the original files, which quotes lines of the originals.
+  `ref/model.py`, based on `ch07/simple_convnet.py`; its header describes what it keeps and changes.
 
 ```text
 The MIT License (MIT)
