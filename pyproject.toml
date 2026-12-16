@@ -1,0 +1,24 @@
+# uv environment for ref/ and tests/. Exact versions are pinned in uv.lock.
+[project]
+name = "basic-kernels"
+version = "0.1.0"
+description = "Reference, case generator and tests for the basic-kernels harness."
+requires-python = ">=3.12"
+dependencies = ["numpy", "pytest"]
+
+[dependency-groups]
+# CPU-only PyTorch: independent oracle for cross-checking the reference.
+dev = ["torch"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+# Explicit index: only packages pinned to it in [tool.uv.sources] (torch) come from it;
+# everything else resolves from PyPI.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

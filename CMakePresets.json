@@ -1,0 +1,94 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "CMAKE_CXX_COMPILER": "clang++-20",
+        "CMAKE_CUDA_HOST_COMPILER": "g++-12"
+      }
+    },
+    {
+      "name": "ref-only",
+      "inherits": "base",
+      "displayName": "No backend (no GPU toolchain needed)",
+      "cacheVariables": {
+        "BK_CUDA": false,
+        "BK_VULKAN": false,
+        "BK_TT": false
+      }
+    },
+    {
+      "name": "cuda",
+      "inherits": "base",
+      "displayName": "CUDA runner bk_cuda",
+      "cacheVariables": {
+        "BK_CUDA": true,
+        "BK_VULKAN": false,
+        "BK_TT": false
+      }
+    },
+    {
+      "name": "vulkan",
+      "inherits": "base",
+      "displayName": "Vulkan runner bk_vk",
+      "cacheVariables": {
+        "BK_CUDA": false,
+        "BK_VULKAN": true,
+        "BK_TT": false
+      }
+    },
+    {
+      "name": "tt",
+      "inherits": "base",
+      "displayName": "TT-Metalium runner bk_tt",
+      "cacheVariables": {
+        "BK_CUDA": false,
+        "BK_VULKAN": false,
+        "BK_TT": true
+      }
+    },
+    {
+      "name": "all",
+      "inherits": "base",
+      "displayName": "All three runners",
+      "cacheVariables": {
+        "BK_CUDA": true,
+        "BK_VULKAN": true,
+        "BK_TT": true
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "ref-only",
+      "configurePreset": "ref-only"
+    },
+    {
+      "name": "cuda",
+      "configurePreset": "cuda"
+    },
+    {
+      "name": "vulkan",
+      "configurePreset": "vulkan"
+    },
+    {
+      "name": "tt",
+      "configurePreset": "tt"
+    },
+    {
+      "name": "all",
+      "configurePreset": "all"
+    }
+  ]
+}

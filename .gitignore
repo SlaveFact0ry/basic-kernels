@@ -1,0 +1,14 @@
+# Generated test cases (ref/dump.py) and runner outputs
+cases/
+out/
+
+# CMake build trees (build/<preset>/)
+build/
+
+# Python environment and bytecode
+.venv/
+__pycache__/
+.pytest_cache/
+
+# MNIST cache written by the book's loader next to the .gz files
+dataset/mnist.pkl

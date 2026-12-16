@@ -1,0 +1,304 @@
+# basic-kernels — 에이전트 작업 컨텍스트
+
+이 저장소는 『밑바닥부터 시작하는 딥러닝 1』의 op를 CUDA·Vulkan·TT(Tenstorrent p150a) 세 백엔드로 직접 구현하고, 같은 op의 예측·실측·기계어를 백엔드끼리 비교하는 프로젝트입니다. 공개 포트폴리오로 쓸 예정입니다.
+
+**역할 분담**
+
+- **사람**: op 커널과, 커널을 띄우는 op별 호스트 설정을 씁니다.
+- **에이전트(당신)**: 저장소를 세팅하고, 커널을 검증·측정하는 하네스를 만듭니다. 하네스는 레퍼런스, 케이스 생성, 러너 골격, Vulkan 호스트 래퍼, 테스트, 스크립트입니다.
+
+하네스는 커널의 합격·불합격을 판정하는 도구입니다. 하네스가 틀리면 모든 결과가 함께 틀립니다. 그래서 단계마다 하네스 자체를 검증하고, 결과를 보고한 뒤 멈춥니다.
+
+이 파일은 저장소 루트에 `context.md`로 두고, 수정하지 않습니다. 고칠 곳이 보이면 보고서에 적습니다.
+
+---
+
+## 1. 절대 규칙
+
+1. **아래 항목은 쓰지 않습니다.** 사람이 맡은 부분입니다. 해당 자리에는 종료 코드 2("not implemented")를 내는 등록된 스텁만 둡니다.
+   - op 커널: `.cu` 커널, `.comp` 셰이더, TT의 compute·dataflow 커널
+   - 마이크로벤치마크 커널(`bench/`)
+   - op별 호스트 실행 설정
+     - CUDA: grid·block 크기, 공유 메모리 크기
+     - Vulkan: 디스패치를 몇 번으로 나눌지, 배리어를 어디에 둘지, 워크그룹 크기
+     - TT: CB 크기, 코어 범위, 런타임 인자, 커널 배치
+   - **예외는 `op00_saxpy` 하나입니다.** 하네스 점검용 op이며 학습 대상이 아닙니다. 세 백엔드 모두 에이전트가 커널과 호스트 설정까지 씁니다(§5).
+2. **허용 오차 값을 확정하지 않습니다.** `tests/tolerances.py`의 `PROVISIONAL` 블록 안에만 임시값을 두고, 값마다 근거를 주석으로 적어 보고합니다.
+3. **아래 미정 사항은 결정하지 않습니다.** 하네스는 이 사항들을 인자로 받게 만듭니다.
+   - 학습 배치 크기: 100과 128 모두 덤프할 수 있어야 합니다.
+   - CUDA 순전파 GEMM의 경계 처리 방식(패딩 또는 경계 가드)
+   - TT에서 Adam 상태값(m, v)의 정밀도
+   - `int_*` op(통합 학습용)를 누가 쓸지
+   - 저장소 라이선스
+4. **레퍼런스는 정답 기준입니다.** 책 코드의 수식 의미는 §4에 적은 변경 외에는 바꾸지 않습니다. S1이 승인된 뒤 `ref/dlfs/`를 고쳐야 하면 먼저 묻습니다.
+5. **조용한 통과를 금지합니다.** 러너나 케이스가 없어서 건너뛴 테스트는 기본적으로 실패입니다. 구현되지 않은 커널은 통과가 아니라 xfail로 보고합니다.
+6. **API를 지어내지 않습니다.** tt-metal과 Vulkan-Hpp API가 확실하지 않으면 설치된 소스·헤더를 grep해서 확인합니다. 모든 코드는 이 머신에서 실제로 빌드하고 실행해 확인합니다.
+7. **시스템과 공유 자원을 건드리지 않습니다.**
+   - 드라이버, 커널 모듈, apt 저장소 설정은 바꾸지 않습니다. `sudo`가 필요한 일은 먼저 묻습니다.
+   - tt-metal 빌드는 다른 프로젝트와 공유합니다. 다시 빌드하거나 체크아웃을 옮기지 않습니다.
+   - 3090과 p150a는 다른 작업도 씁니다. 실행 전에 `nvidia-smi`와 프로세스 목록으로 사용 중인지 확인하고, 사용 중이면 기다리거나 묻습니다. 카드 리셋(`tt-smi -r` 등)은 하지 않습니다.
+8. **git은 로컬 커밋까지만 합니다.** 원격 저장소 생성, `git push`, `git config` 변경은 하지 않습니다. 커밋 메시지는 `setup: ...`(S0) 또는 `harness: S<n> ...` 형식입니다.
+9. **단계마다 멈춥니다.** 각 단계를 마치면 커밋하고, §10 형식으로 보고한 뒤 승인을 기다립니다.
+10. **사람 소유 파일은 수정하지 않습니다.** `notes/`, `bench/`, 그리고 사람이 쓴 커널·호스트 설정 파일입니다.
+11. **공개될 저장소입니다.** 절대 경로, 사용자 이름, 호스트 이름, 토큰을 커밋에 넣지 않습니다. 머신별 경로는 환경 변수나 CMake 캐시 변수로 받습니다.
+
+## 2. 환경
+
+아래는 알려진 사실입니다. S0에서 실제 값을 확인해 보고합니다.
+
+- **머신**: Ubuntu 22.04, 커널 6.8. RTX 3090(sm_86)과 Tenstorrent p150a가 같은 본체에 있습니다. 사람은 SSH로 접속합니다.
+- **NVIDIA**: 드라이버 580 open 커널 모듈, CUDA 12.4 툴킷. apt의 NVIDIA 저장소 우선순위는 핀되어 있습니다.
+- **Vulkan**: 3090에서 실행합니다. Vulkan 1.3, `vulkan_raii.hpp`(Vulkan-Hpp), `glslc`, `VK_LAYER_KHRONOS_validation`이 필요합니다. Ubuntu 22.04의 apt 패키지에는 `glslc`가 없을 수 있고 기본 CMake는 3.22입니다. 부족한 것은 설치하지 말고 보고합니다.
+- **TT-Metalium**: tt-vggt 포크가 쓰는 것과 같은 고정 커밋을 씁니다. 경로와 커밋은 S0에서 찾아 보고하고, 사람이 확인한 뒤에 씁니다. 연결은 `find_package(TT-Metalium)`이고, 경로는 `TT_METAL_HOME`으로 받습니다.
+- **Python**: uv 환경 하나. numpy, pytest. PyTorch(CPU)는 레퍼런스 교차 검증용 개발 의존성입니다.
+- **C++**: C++20을 기본으로 합니다. 고정 커밋의 tt-metal이 다른 표준을 요구하면 보고합니다.
+- **언어**: 코드, 주석, 커밋 메시지, README는 영어입니다. 보고서는 한국어입니다.
+
+## 3. 저장소 구조
+
+```text
+basic-kernels/
+├── context.md                # this file (read-only)
+├── README.md                 # stub: one-paragraph description, build, layout
+├── THIRD_PARTY_NOTICES.md    # MIT notices for copied code
+├── CMakeLists.txt            # options: BK_CUDA, BK_VULKAN, BK_TT (all OFF by default)
+├── CMakePresets.json         # presets: ref-only, cuda, vulkan, tt, all
+├── pyproject.toml            # uv env for ref/ and tests/
+├── .gitignore  .clang-format  .editorconfig
+├── .github/workflows/ref.yml # CPU-only: S1-S3 checks
+├── cmake/                    # glslc rule, TT-Metalium lookup
+├── third_party/cnpy/         # .npy read/write for C++ (vendored, MIT)
+├── dataset/                  # MNIST .gz copied from the book repo
+├── ref/
+│   ├── dlfs/                 # copied from the book repo common/, provenance header
+│   ├── model.py              # SimpleConvNet + ChannelBatchNorm after Conv1
+│   ├── gradcheck.py          # numerical vs analytic backward, float64
+│   ├── crosscheck_torch.py   # independent oracle, float64
+│   ├── case_spec.py          # op -> list of cases (shapes, params), batch as argument
+│   └── dump.py               # fixed seed -> cases/
+├── cases/                    # generated, gitignored
+├── out/                      # runner outputs, gitignored
+├── common/include/bk/        # tensor.h, npy_io.h, case.h, timer.h, cli.h, registry.h
+├── backends/
+│   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
+│   ├── vulkan/ {vk/, shaders/, host/, runner.cpp}        # -> bk_vk
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, runner.cpp}  # -> bk_tt
+├── bench/                    # human-owned microbenchmarks: cuda/, vulkan/, tt/
+├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
+├── notes/                    # human-owned per-op logs
+└── scripts/
+```
+
+- **이름 규칙**: 바이너리는 `bk_cuda`, `bk_vk`, `bk_tt`, CMake 옵션은 `BK_*`, C++ 네임스페이스는 `bk`입니다. `ref/dlfs/`는 책 코드의 복사본이라 이름을 그대로 둡니다.
+- **파일 이름**: `op번호_이름_변형`입니다(예: `op05_col2im_atomic`). 변형 하나가 파일 하나이고, 세 백엔드·테스트·노트가 같은 이름을 씁니다.
+- **소유**: `kernels/`, `shaders/`, `host/`, `bench/`, `notes/` 안의 op별 파일은 사람이 씁니다. 에이전트는 디렉터리, 빌드 규칙, 등록 장치, `op00_saxpy`만 만듭니다.
+- **host/ 파일의 크기**: 사람이 쓰는 op별 호스트 설정 파일이 짧게 끝나도록 골격을 설계합니다. `op00_saxpy`의 호스트 파일이 그 본보기입니다.
+
+## 4. 레퍼런스 (`ref/`)
+
+**출처**
+
+- 저장소: https://github.com/WegraLee/deep-learning-from-scratch
+- 커밋: `4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec` (MIT, Copyright (c) 2016 Koki Saitoh)
+- 복사 대상: `common/`의 `layers.py`, `functions.py`, `optimizer.py`, `util.py`, `gradient.py` → `ref/dlfs/`
+- 복사한 파일 머리에 저장소 URL, 커밋, 수정 목록을 적고, MIT 고지는 `THIRD_PARTY_NOTICES.md`에 둡니다.
+- MNIST는 책 저장소 `dataset/`의 .gz 네 개를 복사합니다. 책의 로더는 파일이 있으면 내려받기를 건너뛰고 같은 폴더에 `mnist.pkl` 캐시를 씁니다. 캐시는 gitignore에 넣습니다.
+
+**책 코드에서 보존할 의미** (바꾸지 말고 그대로 재현합니다)
+
+- **float64 계산**: 가중치가 `np.random.randn`으로 만들어져 float64이므로 계산이 float64로 올라갑니다. 정답 기준은 float64입니다.
+- **Adam**: 편향 보정을 학습률에 접어 넣은 형태입니다.
+  ```python
+  lr_t = lr * sqrt(1 - beta2**t) / (1 - beta1**t)   # host-side scalar per step
+  m += (1 - beta1) * (g - m)
+  v += (1 - beta2) * (g * g - v)
+  p -= lr_t * m / (sqrt(v) + 1e-7)
+  ```
+- **Softmax + CE**: softmax는 행 최댓값을 뺀 뒤 계산합니다. CE는 `log(y + 1e-7)`를 씁니다. 역전파는 `(y - t) / batch_size`이고 `+1e-7`을 반영하지 않습니다. 그래서 수치 미분 검사에서 이 op만 오차 바닥이 남습니다. 버그가 아니라 예외로 기록합니다.
+- **im2col**: col의 한 행은 출력 위치 하나입니다. 열 순서는 채널 → 필터 행 → 필터 열입니다. conv 출력은 GEMM 뒤에 NHWC → NCHW로 전치합니다.
+- **col2im**: 필터 오프셋 루프를 고정된 순서로 돌며 `+=`로 누적하므로 결과가 결정적입니다.
+- **Pooling 역전파**: 순전파에서 기록한 argmax 위치로 기울기를 보내고 col2im으로 되돌립니다.
+- **수치 미분**: `numerical_gradient`는 중앙 차분, h=1e-4이고 입력 배열을 제자리에서 바꿉니다.
+
+**의도한 변경**
+
+1. **`ChannelBatchNorm` 추가**: 채널별 BN입니다. NCHW 입력의 채널마다 N·H·W 원소에 대해 평균과 분산을 구합니다.
+   - ε, 편향 분산, momentum 규약은 책의 `BatchNormalization`과 같게 둡니다(ε=`10e-7`=1e-6, momentum 0.9).
+   - 책의 `BatchNormalization`은 4차원 입력을 (N, C·H·W)로 펼쳐 원소별로 정규화합니다. 지우지 않고 그대로 둡니다.
+2. **`ref/model.py`**: 1권 7장 SimpleConvNet에 BN을 끼웁니다.
+   - Conv1(필터 30, 5×5, pad 0, stride 1) → ChannelBatchNorm → ReLU → Pool(2×2, stride 2) → Affine(4320→100) → ReLU → Affine(100→10) → SoftmaxWithLoss
+   - 입력은 (B, 1, 28, 28), 가중치 초기화는 책과 같이 std 0.01입니다.
+
+## 5. op와 변형
+
+| op 이름 | 내용 | 백엔드 | 커널 작성 |
+| --- | --- | --- | --- |
+| `op00_saxpy` | y = a·x + y. 하네스 점검용 | 전부 | 에이전트 |
+| `op01_relu_fwd`, `op01_relu_bwd` | ReLU | 전부 | 사람 |
+| `op01_adam` | Adam 갱신(퓨전). 입력 p·g·m·v, 파라미터 lr_t·beta1·beta2 | 전부 | 사람 |
+| `op02_softmax_ce` | 순전파 손실 + 역전파 dx | 전부 | 사람 |
+| `op03_bn_fwd`, `op03_bn_bwd` | 채널별 BN(학습 모드) | 전부 | 사람 |
+| `op03_bias_grad` | bias 기울기(배치 방향 합) | 전부 | 사람 |
+| `op04_gemm_tn` | dW = Xᵀ·dY | 전부 | 사람 |
+| `op04_gemm_nt` | dX = dY·Wᵀ | 전부 | 사람 |
+| `op05_im2col` | im2col | 전부 | 사람 |
+| `op05_col2im` | col2im | CUDA·Vulkan | 사람 |
+| `int_gemm_nn`, `int_maxpool_fwd`, `int_maxpool_bwd`, `int_bias_add` | 통합 학습에만 필요 | 전부 | 미정(스텁만) |
+
+**변형**은 사람이 커널을 쓰면서 정합니다(예: `op05_col2im`의 `atomic`, `gather`). 레지스트리는 (op, variant) 문자열 쌍으로 함수를 찾습니다. 모든 op, 모든 백엔드에 기본 변형 두 개를 둡니다.
+
+- **`passthrough`**: 기대 출력(float32)을 기기에 올렸다가 그대로 내려받습니다. 커널 없이 만듭니다(CUDA `cudaMemcpy`, Vulkan 버퍼 복사, TT 버퍼 쓰기·읽기). 결과는 비트 단위로 같아야 합니다. TT는 Float32 타일 형식으로 왕복시켜 tilize/untilize 경로를 함께 검증하고, `passthrough_bf16`으로 BF16 변환 오차를 참고용으로 보고합니다.
+- **`zeros`**: 0을 내보냅니다. 반드시 불합격이 나와야 합니다.
+
+**`op00_saxpy`의 역할**
+
+`passthrough`는 커널 실행과 타이머 경로를 지나가지 않습니다. `op00_saxpy`가 레지스트리 → 호스트 설정 → 커널 실행 → 기기 타이머 → 출력까지의 전체 경로를 검증하고, 사람이 op를 추가할 때 베끼는 본보기가 됩니다.
+
+- 단순하고 읽기 쉽게 씁니다. 최적화하지 않습니다.
+- TT 판은 고정 커밋의 in-tree 프로그래밍 예제(eltwise 계열)를 바탕으로 하고, 출처 경로를 파일 머리에 적습니다. BF16으로 계산합니다.
+
+## 6. 케이스 (`ref/case_spec.py`, `ref/dump.py`)
+
+- 케이스는 모델 모양에서 뽑습니다. 배치 B는 인자입니다.
+  - saxpy: 길이 N인 x, y와 스칼라 a. 타이머 점검용으로 크기 두 가지(N, 4N)
+  - ReLU: (B,30,24,24), (B,100)
+  - BN: (B,30,24,24)
+  - softmax+CE: 로짓 (B,10), 레이블은 정수 (B,)
+  - `op04_gemm_tn`: Xᵀ(4320×B)·dY(B×100), colᵀ(25×B·576)·dout(B·576×30)
+  - `op04_gemm_nt`: dY(B×100)·W2ᵀ(100×4320), dY(B×10)·W3ᵀ
+  - im2col/col2im: x (B,1,28,28), 필터 5×5
+  - Adam: 모델의 모든 파라미터 모양
+- 성능 측정용 큰 케이스는 사람이 나중에 spec에 추가합니다. 추가하기 쉬운 구조로만 만들어 둡니다.
+- 경로는 `cases/<op>/<case>/`이고, `manifest.json` 형식은 아래와 같습니다.
+  ```json
+  {
+    "op": "op02_softmax_ce", "case": "model_b128", "seed": 0,
+    "ref_commit": "<git hash of this repo>",
+    "layout": "NCHW",
+    "inputs":   {"x": {"file": "x.npy", "dtype": "float32", "shape": [128, 10]}},
+    "expected": {"dx": {"fp64": "dx.f64.npy", "fp32": "dx.f32.npy", "shape": [128, 10]}},
+    "params":   {}
+  }
+  ```
+- **입력**은 float32로 저장합니다. 레퍼런스는 그 값을 float64로 올려서 계산합니다.
+- **기대 출력**은 두 벌입니다. `fp64`는 float64 레퍼런스 결과, `fp32`는 같은 레퍼런스를 float32로 돌린 결과입니다. 두 벌을 두면 정밀도 오차와 알고리즘 오차를 구분할 수 있습니다.
+- **결정성**: 같은 시드로 다시 덤프하면 모든 파일의 해시가 같아야 합니다.
+
+## 7. 러너 규약
+
+```bash
+bk_<backend> run <op> --variant <v> --case <case_dir> --out <out_dir> [--warmup 10 --iters 100]
+bk_<backend> list    # prints registered (op, variant) pairs
+bk_<backend> info    # device facts
+```
+
+`<backend>`는 `cuda`, `vk`, `tt`입니다.
+
+- **출력**: 기대 출력 이름마다 `<name>.npy`(float32, NCHW)와 `timing.json`을 씁니다.
+  ```json
+  {"backend": "cuda", "op": "...", "variant": "...", "case": "...",
+   "timer": "cudaEvent", "warmup": 10, "iters_ms": [], "median_ms": 0.0,
+   "host_wall_ms": 0.0}
+  ```
+- **종료 코드**: 0 성공, 2 not implemented, 1 오류.
+- **시간 측정**은 기기 쪽 타이머로 하고, 호스트↔기기 전송과 레이아웃 변환은 뺍니다. 대조용으로 호스트 벽시계 시간(기기 완료 대기 포함)도 함께 적습니다.
+  - CUDA: `cudaEvent`
+  - Vulkan: 타임스탬프 쿼리. `timestampPeriod`와 큐의 `timestampValidBits`를 읽어서 씁니다.
+  - TT: 디바이스 프로파일러. 고정 커밋에서 켜는 방법과 출력 형식은 소스에서 확인합니다. 지금 빌드로 쓸 수 없으면 재빌드하지 말고 보고합니다.
+- **TT 레이아웃**: .npy(row-major)와 타일 레이아웃 사이의 변환은 호스트에서 합니다. 32 배수로 0을 채우는 패딩도 같이 처리하고, manifest의 shape로 되돌립니다.
+
+### Vulkan 호스트 래퍼 (`backends/vulkan/vk/`)
+
+- **바탕 코드**: https://github.com/Pseudo-Lab/Cross-Platform-AI
+  - 커밋 `410ca1d9c50b0369eda2bf3dc8ed5ec5c7367051`, MIT, Copyright (c) 2026 가짜연구소 (Pseudo Lab)
+  - `examples/13-multiple-dispatches/main.cpp`가 출발점입니다. `vulkan_raii.hpp`, Vulkan 1.3, C++20을 쓰고, 한 파일에 `ComputeApplication` 클래스 하나로 되어 있습니다. 11장(디스패치 동기화)과 12장(스테이징 버퍼)의 README도 읽습니다.
+  - 이 코드를 여러 op가 쓸 수 있는 작은 래퍼로 다시 나눕니다. 파일 머리에 출처와 수정 내용을 적고, 고지는 `THIRD_PARTY_NOTICES.md`에 둡니다.
+  - 그 저장소의 셰이더 빌드 규칙은 `find_package(Vulkan 1.3 COMPONENTS glslc)`이고 CMake 3.24 이상을 요구합니다. `--target-env=vulkan1.3`으로 컴파일합니다.
+- **래퍼가 제공할 것**
+  - 기기 선택: NVIDIA 3090을 벤더 ID로 고릅니다(소프트웨어 구현이 잡히지 않게). compute 큐 하나.
+  - device-local 버퍼와 staging 버퍼, 올리기·내려받기
+  - SPIR-V로 compute 파이프라인 생성, 디스크립터 묶기, push constant
+  - `dispatch`, 배리어, 커맨드 버퍼 제출·대기를 **op별 호스트 파일이 직접 순서대로 부를 수 있는** 낮은 수준의 함수로 노출합니다. 디스패치 분할과 배리어 위치를 래퍼가 대신 정하면 안 됩니다.
+- **바탕 코드에 없어서 덧붙일 것**
+  - 타임스탬프 쿼리
+  - specialization constant: 러너 인자 `--spec <id>=<value>`를 파이프라인 생성에 전달
+  - 기능 켜기: `shaderFloat16`, 16비트 스토리지, subgroup 크기 제어, 그리고 지원되면 `VK_EXT_shader_atomic_float`
+  - validation 스위치: 환경 변수 `BK_VK_VALIDATION=1`이면 `VK_LAYER_KHRONOS_validation`을 동기화 검사까지 켜고, 메시지를 stderr로 냅니다. 사람이 일부러 배리어나 바인딩을 망가뜨려 보는 점검에 씁니다.
+- **`bk_vk info` 출력 항목**
+  - 기기 이름, 드라이버 버전, API 버전
+  - subgroup 크기(최소·최대)와 지원 연산
+  - `shaderBufferFloat32AtomicAdd`, `shaderSharedFloat32AtomicAdd`
+  - `timestampPeriod`, `timestampValidBits`
+  - 워크그룹 최대 크기·호출 수, 공유 메모리 최대 크기
+  - 메모리 타입 목록(heap, property flags)
+
+### CUDA·TT 러너
+
+- **CUDA**: 기기 버퍼 할당, 올리기·내려받기, `cudaEvent` 타이머, 레지스트리. `backends/cuda/gemm/`에는 사람의 cuda-kernels 저장소에서 v4g2b 커널 파일을 복사해 둡니다. 저장소 위치는 S0에서 찾아 보고합니다. 복사만 하고 수정하지 않으며, `int_gemm_nn`에 연결하지 않습니다(경계 처리 미정).
+- **TT**: 기기 열기·닫기, DRAM 버퍼, tilize/untilize, 패딩, 프로파일러 연결, 레지스트리. 커널 소스 경로는 빌드 디렉터리 기준 상대 경로나 CMake 정의로 넘깁니다.
+
+## 8. 테스트 (`tests/`)
+
+- **파라미터화**: 빌드된 러너 × 등록된 변형 × 케이스 조합으로 만듭니다.
+- **`compare.py`** 가 보고할 것
+  - 최대 절대 오차, 최대 상대 오차
+  - 가장 크게 틀린 원소의 다차원 인덱스
+  - 허용 오차를 넘은 원소 수
+  - NaN이나 Inf가 하나라도 있으면 실패
+- **`tolerances.py`**: (backend, 정밀도, 결정성) 키의 표입니다. atomic처럼 덧셈 순서가 바뀌는 변형은 비결정으로 표시합니다. 값은 `PROVISIONAL`입니다.
+- **건너뜀**: 러너나 케이스가 없으면 실패입니다. `--allow-missing-backend`를 줄 때만 skip하고, skip 개수를 요약에 보이게 합니다.
+- **not implemented**(종료 코드 2)는 xfail입니다.
+- **틀린 답 테스트** (`test_harness_negative.py`): 기대 출력을 아래처럼 망가뜨리면 `compare()`가 반드시 실패해야 합니다.
+  - 원소 하나에 허용 오차의 10배 오차
+  - 전치(정사각이 아닌 2차원)
+  - 한 칸 밀기(roll 1)
+  - NaN 하나
+  - 전부 0
+- 모든 러너에서 `zeros`는 실패, `passthrough`는 오차 0이어야 합니다.
+- **CI** (`.github/workflows/ref.yml`): 하드웨어 없이 S1~S3 검증(gradcheck, PyTorch 대조, 덤프 결정성, 가짜 러너 테스트)만 돌립니다. push는 사람이 하므로 로컬에서 같은 명령이 통과하는 것까지 확인합니다.
+
+## 9. 단계와 통과 기준
+
+| 단계 | 만들 것 | 통과 기준 |
+| --- | --- | --- |
+| S0 세팅 | 환경 조사, `git init`(브랜치 `main`), §3의 골격, 최상위 CMake·프리셋, uv 환경, `.gitignore` 등 설정 파일, README 스텁, `THIRD_PARTY_NOTICES.md` | 백엔드를 모두 끈 상태로 CMake configure 성공. `uv sync`와 `uv run pytest` 실행(테스트 0개 수집). 환경 조사표 제출 |
+| S1 레퍼런스 | `ref/dlfs/` 복사·변경, `model.py`, `gradcheck.py`, `crosscheck_torch.py` | 작은 모양(B=2, C=3, H=W=6 등)에서 모든 역전파가 수치 미분과 맞음. softmax+CE는 §4의 예외로 기록. PyTorch 대조표 제출 |
+| S2 케이스 | `case_spec.py`, `dump.py`, manifest | B=100과 B=128 모두 덤프. 재덤프 해시 일치 |
+| S3 테스트 | `compare.py`, `tolerances.py`, conftest, 틀린 답 테스트, CI 워크플로 | numpy 가짜 러너(기대 출력을 그대로 씀)로 전체를 돌렸을 때 passthrough 통과, 틀린 답 전부 실패 |
+| S4 CUDA | `common/`, cnpy, `bk_cuda` 골격, 레지스트리, 모든 op의 스텁·`passthrough`·`zeros`, `op00_saxpy` | `bk_cuda list` 출력. passthrough 전부 통과, zeros 전부 실패, 스텁 xfail. saxpy 통과와 타이머 점검 |
+| S5 Vulkan | 래퍼, glslc 규칙, `bk_vk`(`info` 포함), `op00_saxpy` | S4와 같은 기준. `bk_vk info` 출력 제출. `BK_VK_VALIDATION=1`에서 saxpy가 validation 메시지 없이 실행 |
+| S6 TT | `bk_tt` 골격(기기, DRAM 버퍼, tilize/untilize, 패딩, 프로파일러), `op00_saxpy` | S4와 같은 기준. `passthrough_bf16` 오차 보고 |
+| S7 스크립트 | SASS 덤프, TT TRISC ELF 역어셈블, 프로파일러 실행 래퍼(ncu, TT), `timing.json` 모음 표 | `op00_saxpy`로 각 스크립트 시연 |
+
+통합 학습 러너(`train`)와 손실 곡선 비교는 이번 범위가 아닙니다.
+
+**S0 환경 조사표에 넣을 것**
+
+- `nvidia-smi`의 드라이버·GPU, `nvcc --version`, CMake 버전, 컴파일러 버전
+- `vulkaninfo --summary`: 3090의 API 버전. `glslc --version`, validation layer 유무, `vulkan_raii.hpp` 위치와 헤더 버전
+- tt-vggt 포크의 위치, 그것이 쓰는 tt-metal의 경로·커밋·빌드 종류, `find_package(TT-Metalium)`이 그 빌드를 찾는지, 디바이스 프로파일러를 쓸 수 있는 빌드인지
+- cuda-kernels 저장소의 위치와 v4g2b 파일 경로
+- uv 버전, Python 버전
+- 부족한 것과 해결 방법 후보(설치는 하지 않음)
+
+**타이머 점검(S4~S6)**
+
+`op00_saxpy`를 크기 N과 4N에서 돌려 아래를 보고합니다. 합격선은 두지 않고 수치만 냅니다.
+
+- 기기 타이머 중앙값의 비율(4N / N)
+- 기기 타이머 시간과 호스트 벽시계 시간의 차이
+- 반복 간 편차(최소, 중앙값, 최대)
+
+**PyTorch 대조(S1) 세부**
+
+- 모두 float64, CPU에서 합니다.
+- 대상: relu, softmax+CE(손실은 `+1e-7` 차이를 감안), conv(im2col 경로) 순전파·역전파와 `F.conv2d`, maxpool과 `F.max_pool2d`
+- **ChannelBatchNorm**: `F.batch_norm(training=True, eps=1e-6)`와 대조합니다. 학습 모드의 출력과 기울기만 비교하고 running 통계는 제외합니다. PyTorch는 momentum 표기가 반대(책 0.9 = PyTorch 0.1)이고 running_var에 비편향 분산을 쓰기 때문입니다.
+- **Adam**: 양쪽 모두 ε=0으로 두고 `torch.optim.Adam`과 여러 스텝을 대조합니다. ε 위치가 달라도 ε=0이면 두 식이 같아집니다.
+
+## 10. 보고 형식 (단계마다)
+
+1. 만든 것: 파일 목록
+2. 검증 방법: 실행한 명령과 결과(표 또는 로그 발췌)
+3. 계획과 달라진 점과 그 이유
+4. 사람이 결정해야 할 질문

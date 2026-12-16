@@ -1,0 +1,12 @@
+# C, C++ and CUDA sources. Matches the style of the op00_saxpy host-file examples:
+# 2-space indentation, 4-space continuation, `T* p` / `T& r`, two spaces before trailing comments.
+---
+Language: Cpp
+BasedOnStyle: Google
+Standard: c++20
+IndentWidth: 2
+ContinuationIndentWidth: 4
+ColumnLimit: 120
+DerivePointerAlignment: false
+PointerAlignment: Left
+...

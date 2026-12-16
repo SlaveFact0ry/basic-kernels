@@ -1,0 +1,69 @@
+# basic-kernels
+
+basic-kernels implements the layers of
+[*Deep Learning from Scratch*, vol. 1](https://github.com/WegraLee/deep-learning-from-scratch) as hand-written
+kernels on three backends — CUDA, Vulkan compute, and Tenstorrent TT-Metalium — and compares the predicted cost,
+the measured time, and the machine code of each op across the backends. A harness around the kernels checks every
+kernel against a float64 NumPy reference derived from the book's code: it generates deterministic test cases, runs
+each backend through one runner CLI, compares the outputs under per-backend tolerances, and times the op body with
+device-side timers.
+
+## Build
+
+Requires CMake 3.24 or newer and Ninja. The presets use `clang++-20` as the C++ compiler and `g++-12` as the CUDA
+host compiler. Every backend is off by default; each configure preset has a build preset of the same name.
+
+| Preset | Backends | Runner |
+| --- | --- | --- |
+| `ref-only` | none (no GPU toolchain needed) | — |
+| `cuda` | CUDA | `bk_cuda` |
+| `vulkan` | Vulkan | `bk_vk` |
+| `tt` | TT-Metalium | `bk_tt` |
+| `all` | CUDA, Vulkan, TT-Metalium | all three |
+
+```bash
+cmake --preset <preset>
+cmake --build --preset <preset>
+```
+
+Runners are written to `build/<preset>/bin/`. Machine-specific paths come from environment variables or CMake cache
+variables (for example `TT_METAL_HOME` for the `tt` preset), never from committed files.
+
+## Layout
+
+```text
+basic-kernels/
+├── CONTEXT.md                # project context and rules (read-only)
+├── README.md
+├── THIRD_PARTY_NOTICES.md    # notices for copied third-party code
+├── CMakeLists.txt            # options: BK_CUDA, BK_VULKAN, BK_TT (all OFF by default)
+├── CMakePresets.json         # presets: ref-only, cuda, vulkan, tt, all
+├── pyproject.toml            # uv env for ref/ and tests/
+├── .gitignore  .clang-format  .editorconfig
+├── .github/workflows/ref.yml # CPU-only reference and harness checks
+├── cmake/                    # glslc rule, TT-Metalium lookup
+├── third_party/cnpy/         # .npy read/write for C++ (vendored, MIT)
+├── dataset/                  # MNIST .gz copied from the book repo
+├── ref/
+│   ├── dlfs/                 # copied from the book repo common/, provenance header
+│   ├── model.py              # SimpleConvNet + ChannelBatchNorm after Conv1
+│   ├── gradcheck.py          # numerical vs analytic backward, float64
+│   ├── crosscheck_torch.py   # independent oracle, float64
+│   ├── case_spec.py          # op -> list of cases (shapes, params), batch as argument
+│   └── dump.py               # fixed seed -> cases/
+├── cases/                    # generated, gitignored
+├── out/                      # runner outputs, gitignored
+├── common/include/bk/        # tensor.h, npy_io.h, case.h, timer.h, cli.h, registry.h
+├── backends/
+│   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
+│   ├── vulkan/ {vk/, shaders/, host/, runner.cpp}        # -> bk_vk
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, runner.cpp}  # -> bk_tt
+├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
+├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
+├── notes/                    # per-op logs
+└── scripts/
+```
+
+Per-op kernels and launch settings (the per-op files in `kernels/`, `shaders/` and `host/`), the microbenchmarks in
+`bench/`, and the logs in `notes/` are written by hand. Everything else is the verification and timing harness;
+`op00_saxpy` is its end-to-end example op on every backend.
