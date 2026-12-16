@@ -43,7 +43,7 @@ basic-kernels/
 ├── .github/workflows/ref.yml # CPU-only reference and harness checks
 ├── cmake/                    # glslc rule, TT-Metalium lookup
 ├── third_party/cnpy/         # .npy read/write for C++ (vendored, MIT)
-├── dataset/                  # MNIST .gz copied from the book repo
+├── dataset/                  # MNIST .gz, fetched by scripts/fetch_mnist.sh (gitignored)
 ├── ref/
 │   ├── dlfs/                 # copied from the book repo common/, provenance header
 │   ├── model.py              # SimpleConvNet + ChannelBatchNorm after Conv1

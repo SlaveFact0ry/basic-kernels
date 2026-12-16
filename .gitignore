@@ -10,8 +10,10 @@ build/
 __pycache__/
 .pytest_cache/
 
-# MNIST cache written by the book's loader next to the .gz files
-dataset/mnist.pkl
+# MNIST data is not redistributed: the .gz files fetched by scripts/fetch_mnist.sh and the
+# mnist.pkl cache the book's loader writes next to them stay local; only the placeholder is tracked
+dataset/*
+!dataset/.gitkeep
 
 # Local design documents (not tracked)
 design/

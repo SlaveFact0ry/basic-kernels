@@ -22,3 +22,5 @@ explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The ref package is not installed; tests import it from the repository root.
+pythonpath = ["."]

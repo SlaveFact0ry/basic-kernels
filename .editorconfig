@@ -12,3 +12,7 @@ indent_size = 2
 # Python keeps 4 spaces (PEP 8, the book code copied into ref/dlfs/, and the tests/ examples).
 [*.py]
 indent_size = 4
+
+# The copies keep the upstream text byte-for-byte outside the modifications listed in their headers.
+[ref/dlfs/*.py]
+trim_trailing_whitespace = false
