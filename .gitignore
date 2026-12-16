@@ -12,3 +12,6 @@ __pycache__/
 
 # MNIST cache written by the book's loader next to the .gz files
 dataset/mnist.pkl
+
+# Local design documents (not tracked)
+design/

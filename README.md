@@ -64,6 +64,8 @@ basic-kernels/
 └── scripts/
 ```
 
+Division of roles: the harness is agent-built and human-verified; the kernels are hand-written.
+
 Per-op kernels and launch settings (the per-op files in `kernels/`, `shaders/` and `host/`), the microbenchmarks in
 `bench/`, and the logs in `notes/` are written by hand. Everything else is the verification and timing harness;
 `op00_saxpy` is its end-to-end example op on every backend.
