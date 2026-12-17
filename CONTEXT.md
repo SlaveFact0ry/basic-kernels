@@ -9,7 +9,7 @@
 
 하네스는 커널의 합격·불합격을 판정하는 도구입니다. 하네스가 틀리면 모든 결과가 함께 틀립니다. 그래서 단계마다 하네스 자체를 검증하고, 결과를 보고한 뒤 멈춥니다.
 
-이 파일은 저장소 루트에 `context.md`로 두고, 수정하지 않습니다. 고칠 곳이 보이면 보고서에 적습니다.
+이 파일은 저장소 루트에 `CONTEXT.md`로 두고, 수정하지 않습니다. 고칠 곳이 보이면 보고서에 적습니다.
 
 ---
 
@@ -23,7 +23,7 @@
      - Vulkan: 디스패치를 몇 번으로 나눌지, 배리어를 어디에 둘지, 워크그룹 크기
      - TT: CB 크기, 코어 범위, 런타임 인자, 커널 배치
    - **예외는 `op00_saxpy` 하나입니다.** 하네스 점검용 op이며 학습 대상이 아닙니다. 세 백엔드 모두 에이전트가 커널과 호스트 설정까지 씁니다(§5).
-2. **허용 오차 값을 확정하지 않습니다.** 커널 출력과 기대 출력을 비교하는 임시값은 `tests/tolerances.py`의 `PROVISIONAL` 블록 안에만 두고, 레퍼런스 쪽 검사(수치 미분 검사, PyTorch 대조, fp32 기대 출력 검사)의 한도는 `ref/provisional.py` 한 파일에만 둡니다. 둘 다 임시값입니다. 값마다 근거와, 그 근거를 다시 내는 명령(근거가 산술이면 그 식)을 주석으로 적어 보고합니다.
+2. **허용 오차 값을 확정하지 않습니다.** 커널 출력과 기대 출력을 비교하는 임시값은 `tests/tolerances.py`의 `PROVISIONAL` 블록 안에만 두고, 레퍼런스 쪽 검사(수치 미분 검사, PyTorch 대조, fp32 기대 출력 검사)의 한도는 `ref/provisional.py` 한 파일에만 둡니다. 둘 다 임시값입니다. 값마다 근거와, 그 근거를 다시 내는 명령(근거가 산술이면 그 식)을 주석으로 적어 보고합니다. 변형별 예외 한도(override)에는 명령 대신 이유를 적습니다(§8).
 3. **아래 미정 사항은 결정하지 않습니다.** 하네스는 이 사항들을 인자로 받게 만듭니다.
    - 학습 배치 크기: 100과 128 모두 덤프할 수 있어야 합니다.
    - CUDA 순전파 GEMM의 경계 처리 방식(패딩 또는 경계 가드)
@@ -50,7 +50,7 @@
 - **NVIDIA**: 드라이버 580 open 커널 모듈, CUDA 12.4 툴킷. apt의 NVIDIA 저장소 우선순위는 핀되어 있습니다.
 - **Vulkan**: 3090에서 실행합니다. Vulkan 1.3, `vulkan_raii.hpp`(Vulkan-Hpp), `glslc`, `VK_LAYER_KHRONOS_validation`이 필요합니다. Ubuntu 22.04의 apt 패키지에는 `glslc`가 없을 수 있고 기본 CMake는 3.22입니다. 부족한 것은 설치하지 말고 보고합니다.
 - **TT-Metalium**: tt-vggt 포크가 쓰는 것과 같은 고정 커밋을 씁니다. 경로와 커밋은 S0에서 찾아 보고하고, 사람이 확인한 뒤에 씁니다. 연결은 `find_package(TT-Metalium)`이고, 경로는 `TT_METAL_HOME`으로 받습니다.
-- **Python**: uv 환경 하나. numpy, pytest. PyTorch(CPU)는 레퍼런스 교차 검증용 개발 의존성입니다.
+- **Python**: uv 환경 하나. numpy, pytest. PyTorch(CPU)는 레퍼런스 교차 검증용 개발 의존성입니다. threadpoolctl도 개발 의존성으로, 덤프가 BLAS를 한 스레드로 고정하고 BLAS 라이브러리를 기록하는 데 씁니다.
 - **C++**: C++20을 기본으로 합니다. 고정 커밋의 tt-metal이 다른 표준을 요구하면 보고합니다.
 - **언어**: 코드, 주석, 커밋 메시지, README는 영어입니다. 보고서는 한국어입니다.
 
@@ -58,7 +58,7 @@
 
 ```text
 basic-kernels/
-├── context.md                # this file (read-only)
+├── CONTEXT.md                # this file (read-only)
 ├── README.md                 # stub: one-paragraph description, build, layout
 ├── THIRD_PARTY_NOTICES.md    # MIT notices for copied code, MNIST source (not redistributed)
 ├── CMakeLists.txt            # options: BK_CUDA, BK_VULKAN, BK_TT (all OFF by default)
@@ -136,12 +136,12 @@ basic-kernels/
 | --- | --- | --- | --- |
 | `op00_saxpy` | y = a·x + y. 하네스 점검용 | 전부 | 에이전트 |
 | `op01_relu_fwd`, `op01_relu_bwd` | ReLU | 전부 | 사람 |
-| `op01_adam` | Adam 갱신(퓨전). 입력 p·g·m·v, 파라미터 lr_t·beta1·beta2 | 전부 | 사람 |
+| `op01_adam` | Adam 갱신(퓨전). 입력 p·g·m·v, 파라미터 lr_t·beta1·beta2·one_minus_beta1·one_minus_beta2. 커널은 스칼라 세 개 lr_t·one_minus_beta1·one_minus_beta2를 주어진 그대로 사용(beta1·beta2에서 다시 계산하지 않음, §6) | 전부 | 사람 |
 | `op02_softmax_ce` | 순전파 손실 + 역전파 dx | 전부 | 사람 |
-| `op03_bn_fwd`, `op03_bn_bwd` | 채널별 BN(학습 모드) | 전부 | 사람 |
+| `op03_bn_fwd`, `op03_bn_bwd` | 채널별 BN(학습 모드). fwd는 x·gamma·beta → out·mean·var(편향 분산, ε 전), bwd는 x·gamma·dout·mean·var → dx·dgamma·dbeta | 전부 | 사람 |
 | `op03_bias_grad` | bias 기울기(배치 방향 합) | 전부 | 사람 |
-| `op04_gemm_tn` | dW = Xᵀ·dY | 전부 | 사람 |
-| `op04_gemm_nt` | dX = dY·Wᵀ | 전부 | 사람 |
+| `op04_gemm_tn` | dW = Xᵀ·dY(c = aᵀ·b) | 전부 | 사람 |
+| `op04_gemm_nt` | dX = dY·Wᵀ(c = a·bᵀ) | 전부 | 사람 |
 | `op05_im2col` | im2col | 전부 | 사람 |
 | `op05_col2im` | col2im | CUDA·Vulkan | 사람 |
 | `int_gemm_nn`, `int_maxpool_fwd`, `int_maxpool_bwd`, `int_bias_add` | 통합 학습에만 필요 | 전부 | 미정(스텁만) |
@@ -213,17 +213,19 @@ bk_<backend> info    # device facts
 
 `<backend>`는 `cuda`, `vk`, `tt`입니다.
 
-- **출력**: 기대 출력 이름마다 `<name>.npy`(float32, NCHW)와 `timing.json`을 씁니다.
+- **`list`**: 등록된 (op, variant)마다 `op variant kind precision determinism` 한 줄을 정렬해 출력합니다. kind는 `stub`, `passthrough`, `passthrough_bf16`, `zeros`, `kernel` 중 하나이고, determinism은 `det` 또는 `nondet`입니다. precision과 determinism은 허용 오차 표의 키입니다(§8).
+- **출력**: 기대 출력 이름마다 `<name>.npy`(float32, manifest의 shape. 4차원은 NCHW, 2차원은 행 우선 행렬, §6)와 `timing.json`을 씁니다. 출력을 쓰는 실행은 시작할 때 이 실행이 쓸 출력 파일을 먼저 지우고, `timing.json`은 모든 출력을 쓴 뒤 마지막에 씁니다.
   ```json
   {"backend": "cuda", "op": "...", "variant": "...", "case": "...",
    "timer": "cudaEvent", "warmup": 10, "iters_ms": [], "median_ms": 0.0,
    "host_wall_ms": 0.0}
   ```
-- **종료 코드**: 0 성공, 2 not implemented, 1 오류.
+- **종료 코드**: 0 성공, 2 not implemented, 1 오류(사용법 오류 포함). not implemented는 stderr의 마지막 줄로 `BK_NOT_IMPLEMENTED op=<op> variant=<v>`를 쓰고, `timing.json`은 쓰지 않습니다.
 - **시간 측정**은 기기 쪽 타이머로 하고, 호스트↔기기 전송과 레이아웃 변환은 뺍니다. 대조용으로 호스트 벽시계 시간(기기 완료 대기 포함)도 함께 적습니다.
   - CUDA: `cudaEvent`
-  - Vulkan: 타임스탬프 쿼리. `timestampPeriod`와 큐의 `timestampValidBits`를 읽어서 씁니다.
-  - TT: 디바이스 프로파일러. 고정 커밋에서 켜는 방법과 출력 형식은 소스에서 확인합니다. 지금 빌드로 쓸 수 없으면 재빌드하지 말고 보고합니다.
+  - Vulkan: 타임스탬프 쿼리(`timer`는 `vk_timestamp`). `timestampPeriod`와 큐의 `timestampValidBits`를 읽어서 씁니다.
+  - TT: 디바이스 프로파일러(`timer`는 `tt_device_profiler`). 고정 커밋에서 켜는 방법과 출력 형식은 소스에서 확인합니다. 지금 빌드로 쓸 수 없으면 재빌드하지 말고 보고합니다.
+  - 반복 측정을 하지 않는 실행(커널이 아닌 변형): `timer`는 `none`, `iters_ms`는 `[]`, `median_ms`와 `host_wall_ms`는 `null`
 - **TT 레이아웃**: .npy(row-major)와 타일 레이아웃 사이의 변환은 호스트에서 합니다. 32 배수로 0을 채우는 패딩도 같이 처리하고, manifest의 shape로 되돌립니다.
 
 ### Vulkan 호스트 래퍼 (`backends/vulkan/vk/`)
@@ -264,26 +266,30 @@ bk_<backend> info    # device facts
   - 가장 크게 틀린 원소의 다차원 인덱스
   - 허용 오차를 넘은 원소 수
   - NaN이나 Inf가 하나라도 있으면 실패
-- **`tolerances.py`**: (backend, 정밀도, 결정성) 키의 표입니다. atomic처럼 덧셈 순서가 바뀌는 변형은 비결정으로 표시합니다. 값은 `PROVISIONAL`입니다.
-- **건너뜀**: 러너나 케이스가 없으면 실패입니다. `--allow-missing-backend`를 줄 때만 skip하고, skip 개수를 요약에 보이게 합니다.
-- **not implemented**(종료 코드 2)는 xfail입니다.
-- **틀린 답 테스트** (`test_harness_negative.py`): 기대 출력을 아래처럼 망가뜨리면 `compare()`가 반드시 실패해야 합니다.
+- **`tolerances.py`**: (backend, 정밀도, 결정성) 키마다 (op, 출력)별 허용 오차 표를 `PROVISIONAL` 블록에 둡니다. 형식은 원소마다 |a − e| ≤ atol + rtol·|e|(isclose)이고, BN 출력은 fp64 기대 출력, 나머지는 fp32 기대 출력과 비교합니다. atomic처럼 덧셈 순서가 바뀌는 변형은 비결정으로 표시합니다. 값은 `PROVISIONAL`이고, 알려진 약점을 블록에 함께 적습니다. TT 키에는 별도 표를 둡니다.
+  - 한도를 넓히는 변경은 차이의 원인을 적은 `notes/` 항목을 가리켜야 하고, 바꾼 뒤에도 틀린 답 테스트와 후보 테스트(그럴듯한 틀린 계산)가 모두 통과해야 합니다.
+  - 변형별 예외 한도(override)는 올바르지만 덜 정확한 알고리즘을 변형으로 등록할 때 그 변형에만 씁니다. 이유 문자열이 반드시 있어야 하고, 테스트 요약에 목록으로 나옵니다.
+- **건너뜀**: 러너나 케이스가 없으면 실패입니다. `--allow-missing-backend`를 줄 때만 skip하고, skip 개수를 요약에 보이게 합니다. 기본 백엔드는 `cuda,vk,tt`이고, 러너가 없을 때의 실패 메시지는 하드웨어 없이 돌리는 명령 `uv run pytest --backends=fake`를 알려 줍니다.
+- **환경이 다를 때**: 고정해 둔 측정값과 정확히 비교하는 두 테스트는 환경(numpy 버전, BLAS 등)이 측정 때 기록한 환경과 다르면, 다른 항목을 보이며 skip합니다.
+- **세션과 실행**: pytest 세션은 시작할 때 케이스 디렉터리를 `ref.dump --check`와 같이 검사하고, 위반이 있으면 테스트를 돌리지 않고 멈춥니다. 러너에게는 실행마다 빈 출력 디렉터리를 줍니다.
+- **not implemented**(종료 코드 2)는 stderr의 마지막 줄이 `BK_NOT_IMPLEMENTED op=<op> variant=<v>`일 때만 xfail입니다. 그 줄이 없는 종료 코드 2는 실패입니다.
+- **틀린 답 테스트** (`test_harness_negative.py`): 기대 출력을 아래처럼 망가뜨리면 `compare()`가 반드시 실패해야 합니다. 만들 수 없는 조합(원소가 하나인 출력의 전치와 밀기)은 해당 없음으로 목록에 적습니다.
   - 원소 하나에 허용 오차의 10배 오차
-  - 전치(정사각이 아닌 2차원)
+  - 전치(출력을 정사각이 아닌 2차원으로 보고 전치. 1차원 출력도 같음)
   - 한 칸 밀기(roll 1)
   - NaN 하나
   - 전부 0
 - 모든 러너에서 `zeros`는 실패, `passthrough`는 오차 0이어야 합니다.
-- **CI** (`.github/workflows/ref.yml`): 하드웨어 없이 S1~S3 검증(gradcheck, PyTorch 대조, 덤프 결정성, 가짜 러너 테스트)만 돌립니다. push는 사람이 하므로 로컬에서 같은 명령이 통과하는 것까지 확인합니다.
+- **CI** (`.github/workflows/ref.yml`): 하드웨어 없이 S1~S3 검증(gradcheck, PyTorch 대조, 덤프 결정성, 가짜 러너 테스트)만 돌립니다. 결정성은 같은 러너에서 두 번 덤프해 해시를 비교합니다. 200 seed 스윕과 `scripts/check_upstream.py`(고정 커밋의 책 코드와 `ref/dlfs/` 비교)는 별도 단계이고, 로컬 기본 pytest의 스윕은 2 seed입니다. CPU 코드 경로(BLAS 커널, numpy의 exp·log 대상)는 고정합니다. `scripts/check_public.sh`는 CI가 아니라 push 전 로컬 점검입니다. push는 사람이 하므로 로컬에서 같은 명령이 통과하는 것까지 확인합니다.
 
 ## 9. 단계와 통과 기준
 
 | 단계 | 만들 것 | 통과 기준 |
 | --- | --- | --- |
 | S0 세팅 | 환경 조사, `git init`(브랜치 `main`), §3의 골격, 최상위 CMake·프리셋, uv 환경, `.gitignore` 등 설정 파일, README 스텁, `THIRD_PARTY_NOTICES.md` | 백엔드를 모두 끈 상태로 CMake configure 성공. `uv sync`와 `uv run pytest` 실행(테스트 0개 수집). 환경 조사표 제출 |
-| S1 레퍼런스 | `ref/dlfs/` 복사·변경, `model.py`, `gradcheck.py`, `crosscheck_torch.py` | 작은 모양(B=2, C=3, H=W=6 등)에서 모든 역전파가 수치 미분과 맞음. softmax+CE는 §4의 예외로 기록. PyTorch 대조표 제출 |
-| S2 케이스 | `case_spec.py`, `dump.py`, manifest | B=100과 B=128 모두 덤프. 재덤프 해시 일치 |
-| S3 테스트 | `compare.py`, `tolerances.py`, conftest, 틀린 답 테스트, CI 워크플로 | numpy 가짜 러너(기대 출력을 그대로 씀)로 전체를 돌렸을 때 passthrough 통과, 틀린 답 전부 실패 |
+| S1 레퍼런스 | `ref/dlfs/` 복사·변경, `model.py`, `gradcheck.py`, `crosscheck_torch.py`, `scripts/fetch_mnist.sh`, `scripts/check_upstream.py` | 작은 모양(B=2, C=3, H=W=6 등)에서 모든 역전파가 수치 미분과 맞음. softmax+CE는 §4의 예외로 기록. PyTorch 대조표 제출 |
+| S2 케이스 | `case_spec.py`, `dump.py`(`--check` 포함), manifest, `environment.json` | B=100과 B=128 모두 덤프. 재덤프 해시 일치 |
+| S3 테스트 | `compare.py`, `tolerances.py`, conftest, 가짜 러너, 틀린 답 테스트, 그럴듯한 틀린 계산과 후보 테스트, `ref/provisional.py`, CI 워크플로 | `uv run pytest --backends=fake`: numpy 가짜 러너(기대 출력을 그대로 씀)로 전체를 돌렸을 때 passthrough 통과, 틀린 답 전부 실패, 후보 테스트 통과 |
 | S4 CUDA | `common/`, cnpy, `bk_cuda` 골격, 레지스트리, 모든 op의 스텁·`passthrough`·`zeros`, `op00_saxpy` | `bk_cuda list` 출력. passthrough 전부 통과, zeros 전부 실패, 스텁 xfail. saxpy 통과와 타이머 점검 |
 | S5 Vulkan | 래퍼, glslc 규칙, `bk_vk`(`info` 포함), `op00_saxpy` | S4와 같은 기준. `bk_vk info` 출력 제출. `BK_VK_VALIDATION=1`에서 saxpy가 validation 메시지 없이 실행 |
 | S6 TT | `bk_tt` 골격(기기, DRAM 버퍼, tilize/untilize, 패딩, 프로파일러), `op00_saxpy` | S4와 같은 기준. `passthrough_bf16` 오차 보고 |
