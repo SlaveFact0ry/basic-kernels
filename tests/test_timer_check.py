@@ -2,8 +2,9 @@
 whole script with stand-ins: a stand-in nvidia-smi first on PATH (NVIDIA_SMI: it answers the device check's
 queries, and lists a compute process while the file $BK_STANDIN_BUSY exists) and a stand-in bk_cuda that writes a
 timing.json of chosen times (and, when asked, makes the device busy after its first run). Both log every call to
-$BK_STANDIN_LOG. Also the output directory: only the script's own (its marker file) is written into, and of it only
-the two case directories are removed.
+$BK_STANDIN_LOG. Also the output directory: only the script's own (its marker file) is written into, of it only the
+two case directories are removed, and an --out-dir the script cannot use is refused in one line before the device
+check.
 
 The figures of a real run come from `uv run python scripts/timer_check.py cuda`.
 """
@@ -210,7 +211,7 @@ def test_of_its_own_directory_the_check_removes_only_the_case_directories(stand_
     assert not left.exists() and kept.exists() and beside.exists() and (own / "n4x" / "timing.json").is_file()
 
 
-@pytest.mark.parametrize("layout", ["files-without-the-marker", "a-file", "a-link"])
+@pytest.mark.parametrize("layout", ["files-without-the-marker", "a-file", "a-link", "a-dangling-link"])
 def test_a_directory_that_is_not_the_checks_own_is_refused_and_left_as_it_is(stand_ins, tmp_path, layout):
     """--out-dir . or any directory whose <backend> entry the script did not make: exit 1 before the device check,
     nothing deleted, created or run."""
@@ -222,15 +223,79 @@ def test_a_directory_that_is_not_the_checks_own_is_refused_and_left_as_it_is(sta
         (own / "n1x" / "data.txt").write_text("someone's")
     elif layout == "a-file":
         own.write_text("someone's")
-    else:
+    elif layout == "a-link":
         (tmp_path / "target").mkdir()
         own.symlink_to(tmp_path / "target")
+    else:
+        own.symlink_to(tmp_path / "gone")
     before = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if "calls.log" not in path.name)
     done, calls = stand_ins("free", out=out)
     assert done.returncode == 1 and "give another --out-dir" in done.stderr, done.stdout + done.stderr
     assert calls == []
     assert sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")
                   if "calls.log" not in path.name) == before
+
+
+def _unusable_out_dir(tmp_path, layout):
+    """Makes the layout under tmp_path; returns (--out-dir, the refusal the script prints after "timer_check: ")."""
+    given, link, gone, locked = tmp_path / "elsewhere", tmp_path / "link", tmp_path / "gone", tmp_path / "locked"
+    if layout == "a-file":
+        given.write_text("someone's")
+        return given, f"--out-dir {given}: {given} is not a directory; give another --out-dir"
+    if layout == "a-file-above":
+        given.write_text("someone's")
+        return given / "sub", f"--out-dir {given / 'sub'}: {given} is not a directory; give another --out-dir"
+    if layout in ("a-dangling-link", "a-dangling-link-above"):
+        link.symlink_to(gone)
+        out = link if layout == "a-dangling-link" else link / "sub"
+        return out, f"--out-dir {out}: {link} is a symbolic link to {gone}, which is not there; give another --out-dir"
+    if layout == "a-link-loop":
+        link.symlink_to(link)
+        return link, (f"--out-dir {link}: {link} cannot be looked up (Too many levels of symbolic links); "
+                      f"give another --out-dir")
+    if layout == "a-name-too-long":
+        out = tmp_path / ("x" * 300)
+        return out, f"--out-dir {out}: {out} cannot be looked up (File name too long); give another --out-dir"
+    if layout == "a-directory-above-not-writable":
+        locked.mkdir(mode=0o555)
+        out = locked / "out"
+        return out, (f"{out / 'cuda'} cannot be made or written: this user cannot write in {locked}; "
+                     f"give another --out-dir")
+    own = given / "cuda"  # its own directory, empty, not writable
+    own.mkdir(parents=True, mode=0o555)
+    return given, f"{own} cannot be made or written: this user cannot write in {own}; give another --out-dir"
+
+
+@pytest.mark.parametrize("layout", ["a-file", "a-file-above", "a-dangling-link", "a-dangling-link-above",
+                                    "a-link-loop", "a-name-too-long", "a-directory-above-not-writable",
+                                    "its-own-directory-not-writable"])
+def test_an_out_dir_that_cannot_be_used_is_refused_in_one_line_before_the_device_check(stand_ins, tmp_path, layout):
+    """--out-dir a regular file (once a traceback after the device check), or one whose path holds a file, a symbolic
+    link to nothing or a loop, a name too long, or a directory to write in that this user may not write in: exit 1
+    with one line, before the device check and any runner, nothing made."""
+    if layout.endswith("not-writable") and os.geteuid() == 0:
+        pytest.skip("root may write in any directory")
+    out, refusal = _unusable_out_dir(tmp_path, layout)
+    before = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*") if "calls.log" not in path.name)
+    try:
+        done, calls = stand_ins("free", out=out)
+    finally:
+        for path in (tmp_path / "locked", tmp_path / "elsewhere" / "cuda"):
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o755)
+    assert done.returncode == 1 and done.stdout == "", done.stdout + done.stderr
+    assert done.stderr.splitlines() == [f"timer_check: {refusal}"]
+    assert calls == []
+    assert sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*")
+                  if "calls.log" not in path.name) == before
+
+
+def test_a_symbolic_link_to_a_directory_is_followed(stand_ins, tmp_path):
+    (tmp_path / "target").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "target")
+    done, _ = stand_ins("free", out=tmp_path / "link")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (tmp_path / "target" / "cuda" / "n4x" / "timing.json").is_file()
 
 
 def test_an_empty_directory_is_taken_as_the_checks_own(stand_ins, tmp_path):

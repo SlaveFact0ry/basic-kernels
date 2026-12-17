@@ -105,6 +105,14 @@ def write_timing(drop=(), **changes):
     (out / "timing.json").write_text(json.dumps(timing))
 
 
+def write_envelopes(change=lambda name, key, array: array):
+    """<name>.min.npy and <name>.max.npy of each output, key "min" or "max": its fp32 expected values, through
+    change(name, key, array)."""
+    for name, entry in manifest["expected"].items():
+        for key in ("min", "max"):
+            np.save(out / f"{name}.{key}.npy", change(name, key, np.load(case / entry["fp32"])))
+
+
 def with_nan(array):
     """array with its middle element NaN."""
     array = array.copy()
@@ -466,6 +474,61 @@ def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
     else:
         problems = failure(judge, rc).split("\n`")[0].splitlines()
         assert problems and all(": no tolerance: tests/tolerances.py: no PROVISIONAL key" in line for line in problems)
+
+
+# --- a kernel listed nondet: the envelope files ----------------------------------------------------------------
+
+NONDET = f"{OP} atomic kernel fp32 nondet"  # bk_cuda's key ("cuda", "fp32", "nondet") judges it
+DX_TOL = "Tol(ref='fp32', bound=isclose(rtol=5e-07, atol=1.6e-09))"  # dx's entry
+ENVELOPE_RUNS = {
+    # key: (list line, body after DEVICE_TIMINGS, what the failure says, or None for a run that passes)
+    "nondet-with-its-envelope": (NONDET, "write_outputs()\nwrite_envelopes()\nwrite_timing(**CUDA)", None),
+    # one element of dx's maximum one ulp up: within dx's tolerance, so the envelope need not be the output itself
+    "nondet-envelope-within-the-bound": (
+        NONDET, "write_outputs()\nwrite_envelopes(lambda n, k, a: ulp_up(a) if (n, k) == ('dx', 'max') else a)\n"
+                "write_timing(**CUDA)", None),
+    "nondet-without-its-envelope": (NONDET, "write_outputs()\nwrite_timing(**CUDA)", "missing dx.max.npy"),
+    "nondet-without-one-envelope-file": (
+        NONDET, "write_outputs()\nwrite_envelopes()\n(out / 'loss.min.npy').unlink()\nwrite_timing(**CUDA)",
+        "missing loss.min.npy"),
+    "nondet-maximum-out-of-the-bound": (
+        NONDET, "write_outputs()\nwrite_envelopes(lambda n, k, a: a + np.float32(1e-6) if (n, k) == ('dx', 'max') "
+                "else a)\nwrite_timing(**CUDA)",
+        f"dx.max.npy (the maximum over every launch): compare() under {DX_TOL}: reason 'tolerance'"),
+    "nondet-minimum-nan": (
+        NONDET, "write_outputs()\nwrite_envelopes(lambda n, k, a: with_nan(a) if (n, k) == ('dx', 'min') else a)\n"
+                "write_timing(**CUDA)",
+        f"dx.min.npy (the minimum over every launch): compare() under {DX_TOL}: reason 'nonfinite_actual'"),
+    "nondet-envelope-of-another-shape": (
+        NONDET, "write_outputs()\nwrite_envelopes(lambda n, k, a: a.ravel() if (n, k) == ('dx', 'max') else a)\n"
+                "write_timing(**CUDA)",
+        "dx.max.npy (the maximum over every launch): float32 (12,), not float32 (4, 3)"),
+    "nondet-envelope-not-npy": (
+        NONDET, "write_outputs()\nwrite_envelopes()\n(out / 'dx.min.npy').write_bytes(b'not npy')\n"
+                "write_timing(**CUDA)", "dx.min.npy cannot be read"),
+    "nondet-envelope-newer-than-timing-json": (
+        NONDET, "write_outputs()\nwrite_envelopes()\nwrite_timing(**CUDA)\nlater = time.time_ns() + 10**10\n"
+                "os.utime(out / 'loss.max.npy', ns=(later, later))", "timing.json is older than loss.max.npy"),
+    "det-kernel-with-an-envelope": (KERNEL, "write_outputs()\nwrite_envelopes()\nwrite_timing(**CUDA)",
+                                    "unexpected dx.max.npy"),
+    "passthrough-with-an-envelope": (PASSTHROUGH, "write_outputs()\nwrite_envelopes()\nwrite_timing()",
+                                     "unexpected dx.min.npy"),
+}
+
+
+@pytest.mark.parametrize("line, body, says", ENVELOPE_RUNS.values(), ids=ENVELOPE_RUNS.keys())
+def test_a_nondeterministic_kernel_is_judged_by_its_envelope_files(throwaway, line, body, says):
+    """A kernel listed nondet writes <name>.min.npy and <name>.max.npy next to each output; each of the three files
+    is judged with the output's tolerance and a failure names the file; a missing envelope file fails, and so does
+    one written by a run of any other kind or determinism."""
+    judge, rc = throwaway(f"{DEVICE_TIMINGS}\n{body}", line, "cuda")
+    if says is None:
+        assert outcome(judge.check, rc) == ("passed", "")
+    else:
+        message = failure(judge, rc)
+        assert says in message, message
+        if "compare() under" in says:  # that file alone fails
+            assert len(message.split("\n`")[0].splitlines()) == 1, message
 
 
 # --- the case manifest and the stand-ins -----------------------------------------------------------------
@@ -936,6 +999,52 @@ def test_a_missing_runner_is_one_test_per_module(tmp_path, allow):
     assert output.count("run the CPU-only checks: `uv run pytest --backends=fake`") == 1
 
 
+REGISTRY_BACKEND_TESTS = ("test_list_is_well_formed", "test_listed_ops_are_the_backends_ops",
+                          "test_every_op_has_the_skeleton_variants",
+                          "test_every_op_has_a_stub_or_kernels_with_tolerances")
+
+
+@pytest.mark.parametrize("selection", ["k", "deselect", "k-collect-only"])
+def test_a_selection_without_a_test_of_a_missing_runner_says_so(tmp_path, selection):
+    """--backends=vk with no bk_vk, and a selection that leaves out every test of vk (-k "not vk", or --deselect of
+    each): the other tests of tests/test_registry.py run and the session exits 0, and the summary section "missing
+    runners and cases" says, as a statement and not a failure, that vk's runner is missing and that none of its tests
+    was selected. No test stands for it, so no count of stand-ins is printed; under --collect-only, which runs
+    nothing, the section says that no collected test stands for it and that none of vk's was collected."""
+    build = tmp_path / "no-build"
+    selected = (["-k", "not vk"] if selection.startswith("k") else
+                [f"--deselect=tests/test_registry.py::{name}[vk]" for name in REGISTRY_BACKEND_TESTS])
+    collect_only = selection.endswith("collect-only")
+    done = pytest_session("-v", "--backends=vk", f"--build-dir={build}", f"--cases-dir={tmp_path / 'no-cases'}",
+                          f"--out-dir={tmp_path / 'out'}", "tests/test_registry.py", *selected,
+                          *(["--collect-only"] if collect_only else []))
+    output = done.stdout + done.stderr
+    assert done.returncode == 0 and (" collected" if collect_only else " passed") in output.splitlines()[-1], output
+    assert "missing runners and cases" in output, output
+    none = "none was collected for vk" if collect_only else "nothing ran for vk"
+    assert (f"vk: runner {build / 'bin' / 'bk_vk'} is missing, and the selection (-k, -m or --deselect) left none of "
+            f"its tests: {none} (a statement, not a failure)") in output, output
+    assert "stand for a missing runner" not in output and "stands for a missing runner" not in output.replace(
+        "no collected test stands for a missing runner", ""), output
+    if collect_only:
+        assert ("--collect-only: no test ran, and no collected test stands for a missing runner or missing cases"
+                in output), output
+
+
+def test_under_collect_only_the_summary_counts_the_collected_stand_ins(tmp_path):
+    """--collect-only runs nothing: with no bk_vk, the section counts the tests collected to stand for the missing
+    runner (one per module) instead of saying that none stood for it, next to the number deselected."""
+    done = pytest_session("--collect-only", "-q", "--backends=vk", f"--build-dir={tmp_path / 'no-build'}",
+                          f"--cases-dir={tmp_path / 'no-cases'}", f"--out-dir={tmp_path / 'out'}", *BACKEND_MODULES)
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output
+    assert (f"--collect-only: no test ran; {len(BACKEND_MODULES)} collected tests would stand for a missing runner or "
+            "missing cases") in output, output
+    assert re.search(r"\d+ more tests of a missing runner deselected: one test per module and runner stands for it",
+                     output), output
+    assert "0 tests stand for" not in output, output
+
+
 def test_a_dump_check_violation_stops_the_session_before_the_device_check(stand_ins, tmp_path):
     """A cases directory that fails the dump check (op02_softmax_ce's two cases written here: no environment.json,
     every other case missing): the session stops before collection, so before the device check and any runner."""
@@ -1265,7 +1374,8 @@ def test_a_missing_runner_points_to_the_cpu_only_command(conftest_module, tmp_pa
     assert found.missing and (hint in found.problem) == (backend != "fake"), found.problem
     record = conftest_module.Record(missing=[(f"test_runner_case[{backend}/no-runner]", found.problem, False)])
     reporter = LinesReporter()
-    conftest_module.pytest_terminal_summary(reporter, SimpleNamespace(stash={conftest_module.RECORD: record}))
+    conftest_module.pytest_terminal_summary(reporter, SimpleNamespace(stash={conftest_module.RECORD: record},
+                                                                      getoption={"collectonly": False}.__getitem__))
     summary_line = ("Without a GPU or the Tenstorrent card, run the CPU-only checks: `uv run pytest --backends=fake` "
                     "(the NumPy fake runner; README, \"CPU-only checks\").")
     assert reporter.lines[0] == "== missing runners and cases"

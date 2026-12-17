@@ -25,6 +25,7 @@ trim_trailing_whitespace = false
 [third_party/cnpy/{cnpy.h,cnpy.cpp,LICENSE}]
 trim_trailing_whitespace = false
 
-# The copies of the v4g2b GEMM files keep the original text byte for byte (backends/cuda/gemm/README.md).
+# The copies of the v4g2b GEMM files keep the original text byte for byte below their added origin line and blank
+# line (backends/cuda/gemm/README.md).
 [backends/cuda/gemm/{v4g2b.cu,common.cuh,gemm.h}]
 trim_trailing_whitespace = false

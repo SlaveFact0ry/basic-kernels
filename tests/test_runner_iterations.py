@@ -1,8 +1,12 @@
 """The iteration path of the C++ runners (CONTEXT §7, and tests/conftest.py's runner contract): a kernel, and every
 kind but stub under --selftest skip-op, runs its prepare once and then, for each of the --warmup and --iters iterations,
 a reset outside the device timer (every in-place tensor restored from a device copy of its input, every other output
-filled with 0xFF bytes, a float32 NaN) and the op body inside it, left out under skip-op; the outputs are those of
-the last iteration, and a skip-op run writes timer "none" with no times.
+filled with 0xFF bytes, a float32 NaN), the op body inside it, left out under skip-op, and the checks after the
+launch, outside the timer and the host wall clock (common/include/bk/driver.h): every buffer's guard regions
+(common/include/bk/guard.h), then every output, bit for bit against the first launch's for a kernel registered
+deterministic, into its minimum and maximum over the launches for one registered nondeterministic (written as
+<name>.min.npy and <name>.max.npy and judged with the output's tolerance). The outputs are those of the last
+iteration, and a skip-op run writes timer "none" with no times.
 
 Each test takes one requested backend through the fixture listed (tests/conftest.py: the runner and its `list`, after
 the session's device check). A missing runner fails the first test of the module (a skip with
@@ -24,19 +28,42 @@ that it lists no kernel and refuses --selftest (iteration_command).
   backends/<backend>/checks/iteration_variants.* (a backend without one fails here; its stage adds it). A kernel that
   writes nothing fails the comparison: NaN where its output is not in place, its input where it is. "Not
   implemented" from prepare or launch is exit 2 with the sentinel, an xfail, also under skip-op for prepare. A
-  launch the device refuses, alloc outside prepare, a tensor the case lacks and the wrong element type are exit 1
-  with one line on stderr, "<op> <variant>: " before the reason. Under skip-op a launch that is not implemented is
-  never called (exit 0). The output is the last iteration's: a variant that writes its launch count gives
-  --warmup + --iters. The timed interval, bounded from below: a kernel that keeps the device busy for SPIN_MS has
-  device times of at least that; and from above: on tensors of LARGE elements an empty launch's interval is at most
-  EMPTY_FRACTION of one copy of the in-place tensor and of one fill of the other output, so that a restore or a
-  poison moved into the interval fails.
+  launch the device refuses, alloc outside prepare, a tensor the case lacks (in launch and in prepare) and the wrong
+  element type are exit 1 with one line on stderr, "<op> <variant>: " before the reason. Under skip-op a launch that
+  is not implemented is never called (exit 0). The timed interval, bounded from below: a kernel that keeps the device
+  busy for SPIN_MS has device times of at least that, and one that runs two such kernels of 1 and 2 ms has at least
+  their sum; and from above: on tensors of LARGE elements an empty launch's interval is at most EMPTY_FRACTION of one
+  copy of the in-place tensor and of one fill of the other output, so that a restore or a poison moved into the
+  interval fails, and both its interval and its host wall-clock time are at most EMPTY_FRACTION of the run's time
+  per launch, which the checks after each launch (a download of the output, LARGE elements) dominate.
+- Every launch: a variant that writes its launch count fails at launch 2 when registered deterministic; registered
+  nondeterministic, its output is the last launch's count and its envelope spans 1 to --warmup + --iters, warm-up
+  launches included. Registered deterministic, +0.0 then -0.0, or one NaN then a NaN of another payload, fail at
+  launch 2 (bits, not values, are compared), and so does an op01_adam variant that changes only v, the last of its
+  three outputs. A nondeterministic op00_saxpy whose launches differ within the tolerance passes, envelope files
+  judged; one that is 1 off or NaN in launch 2 only, a warm-up or a timed launch, fails on them although its last
+  launch passes; a nondeterministic op01_adam variant off in m, its second output, in launch 2 alone fails on
+  m.max.npy alone. The runner itself deletes the envelope files an earlier run left, after a kernel run, a built-in
+  run and a run that fails.
+- Guards: on a case of op01_relu_fwd written here whose x has no negative element (so that out = x is its result), a
+  copy passes; the same copy with one element or one block of 256 written just after the end or just before the
+  start of out, one element after the end of the input x or of a scratch buffer, or the copy one element too far
+  (out[n] = x[n], seen because each buffer has a marker of its own), ends the run with exit 1 and the guard's message
+  (the comparison never sees the output); one element read one past the end or one before the start of x fails the
+  comparison as not finite. op00_saxpy without its bound check passes on n1x (a whole number of blocks) and ends
+  with exit 1 on a size that leaves a partial block, by the guard of y.
+- Several operations in one launch: a cudaMemsetAsync zero-fill then a kernel that accumulates into the output passes,
+  and the same kernel without the zero-fill fails as not finite (the poison); op00_saxpy as two kernels through a
+  scratch buffer passes.
 """
 
 import json
+import math
+import re
 import shutil
 import statistics
 import subprocess
+import time
 
 import numpy as np
 import pytest
@@ -52,6 +79,7 @@ TIMEOUT = 120  # seconds; a run here takes about one
 SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"
 POISON = 0xFF  # every byte of an output that is not in place, at the start of every iteration
 SPIN_MS = 2.0  # the device time of the check variant spin_2ms (backends/cuda/checks/iteration_variants.cu)
+SPINS_MS = 3.0  # the device time of spin_1ms_then_2ms: its two kernels' sum
 # The timed interval from above (test_the_timed_interval_holds_neither_restore_nor_poison). Measured on the RTX 3090
 # with CUDA 12.4, median of 20 iterations: an empty launch's interval 0.0031 ms; one device-to-device copy of a
 # tensor of 2**24 float32 (64 MiB) 0.163 ms, one fill of it 0.079 ms: ratios 0.019 and 0.039, so the bound 0.25
@@ -257,6 +285,15 @@ def test_a_missing_param_of_the_kernel_exits_1(listed, tmp_path):
 TAIL_SIZES = {"tail_n1031": 1031, "tail_n97": 97, "tail_n1": 1}
 
 
+def saxpy_case(root, name, n):
+    """root/op00_saxpy/name: x and y random float32 of n elements, a = 2.5, the fp32 expected y = a * x + y in float32
+    (NumPy, two roundings) and the fp64 one in float64."""
+    rng = np.random.default_rng(n)
+    x, y, a = rng.standard_normal(n).astype(np.float32), rng.standard_normal(n).astype(np.float32), np.float32(2.5)
+    fp64 = np.float64(a) * x.astype(np.float64) + y.astype(np.float64)
+    return write_case(root, SAXPY, name, {"x": x, "y": y}, {"y": [n]}, {"a": 2.5}, values={"y": (a * x + y, fp64)})
+
+
 @pytest.mark.parametrize("name", TAIL_SIZES)
 def test_saxpy_writes_the_last_partial_block(listed, harness, tmp_path, name):
     """The dumped cases of op00_saxpy (n1x, n4x: 2**20 and 2**22 elements) are whole multiples of the block, so no
@@ -267,12 +304,7 @@ def test_saxpy_writes_the_last_partial_block(listed, harness, tmp_path, name):
     command = iteration_command(found, tmp_path)
     if command is None:
         return
-    n = TAIL_SIZES[name]
-    rng = np.random.default_rng(n)
-    x, y, a = rng.standard_normal(n).astype(np.float32), rng.standard_normal(n).astype(np.float32), np.float32(2.5)
-    fp64 = np.float64(a) * x.astype(np.float64) + y.astype(np.float64)
-    case = write_case(tmp_path / "cases", SAXPY, name, {"x": x, "y": y}, {"y": [n]}, {"a": 2.5},
-                      values={"y": (a * x + y, fp64)})
+    case = saxpy_case(tmp_path / "cases", name, TAIL_SIZES[name])
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
     rc = judge.runner_case(found.backend, command, line_of(saxpy_naive(found)), case)
     result, message = outcome(judge.check, rc)
@@ -339,18 +371,143 @@ def test_skip_op_never_calls_launch(listed, tmp_path):
 
 @pytest.mark.parametrize("warmup, iters", [(0, 3), (4, 2)])
 def test_the_outputs_are_those_of_the_last_iteration(listed, tmp_path, warmup, iters):
-    """count_launches writes into every element of its output how many launches its run has made. Every iteration
-    starts from the poison, so the output holds the count of the launch that wrote it last: warmup + iters when the
-    outputs are the last iteration's, less when they are an earlier one's."""
+    """count_launches_nondet (registered nondeterministic) writes into every element of its output how many launches
+    its run has made. Every iteration starts from the poison, so the output holds the count of the launch that wrote
+    it last: warmup + iters when the outputs are the last iteration's, less when they are an earlier one's. Its
+    envelope spans every launch, warm-up launches included: minimum 1, maximum warmup + iters."""
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
     out = tmp_path / "out"
-    done = run(check_command(found), RELU, "count_launches", case_dir(RELU, "relu2_b100"), out, "--warmup",
+    done = run(check_command(found), RELU, "count_launches_nondet", case_dir(RELU, "relu2_b100"), out, "--warmup",
                str(warmup), "--iters", str(iters))
     assert done.returncode == 0, describe(done)
-    written = np.load(out / "out.npy")
-    assert written.size > 0 and (written == warmup + iters).all(), np.unique(written)[:5]
+    written = {key: np.load(out / f"out{key}.npy") for key in ("", ".min", ".max")}
+    assert written[""].size > 0 and (written[""] == warmup + iters).all(), np.unique(written[""])[:5]
+    assert (written[".min"] == 1).all() and (written[".max"] == warmup + iters).all(), written
+    assert all(array.dtype == np.float32 and array.shape == written[""].shape for array in written.values())
+
+
+def test_a_deterministic_kernel_whose_output_changes_between_launches_fails(listed, tmp_path):
+    """count_launches, registered deterministic: its second launch writes 2 where the first wrote 1, so the run ends
+    after launch 2 with exit 1, one line naming the op, the variant, the output, both launches and the first element
+    that differs, and writes nothing."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, "count_launches", case_dir(RELU, "relu2_b100"), out, "--warmup", "3",
+               "--iters", "2")
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == (f"bk_{found.backend}: error: {RELU} count_launches: launch 2: output 'out' differs from launch "
+                        "1, but the variant is registered deterministic: first at element [0, 0] (flat index 0), "
+                        "0x40000000 (2) after launch 2, 0x3f800000 (1) after launch 1"), describe(done)
+    assert not out.exists()
+
+
+# variant: the bits of out after launch 1 and after launch 2 (and their values as the message prints them)
+BIT_CHANGES = {
+    "negative_zero_in_launch_2": ("0x00000000 (0)", "0x80000000 (-0)"),
+    "nan_payload_in_launch_2": ("0x7fc00000 (nan)", "0x7fc00001 (nan)"),
+}
+
+
+@pytest.mark.parametrize("variant", BIT_CHANGES)
+def test_a_deterministic_kernel_is_held_to_its_bits(listed, tmp_path, variant):
+    """Registered deterministic, out filled with +0.0 and then -0.0 (equal values), or with one NaN and then a NaN of
+    another payload: the outputs are compared bit for bit, so the run ends after launch 2 with the determinism message
+    naming both bit patterns, before any comparison with the expected output (a NaN would fail that anyway) and
+    without writing a file."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), out, "--warmup", "1", "--iters", "2")
+    first, later = BIT_CHANGES[variant]
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == (f"bk_{found.backend}: error: {RELU} {variant}: launch 2: output 'out' differs from launch 1, "
+                        f"but the variant is registered deterministic: first at element [0, 0] (flat index 0), {later} "
+                        f"after launch 2, {first} after launch 1"), describe(done)
+    assert not out.exists()
+
+
+ADAM_SHAPE = (3, 4)
+ADAM_V = 0.25  # every element of v in adam_case: 0x3e800000, and 1.25 (0x3fa00000) after adding 1
+
+
+def adam_case(root):
+    """root/op01_adam/unchanged: p, g, m random float32 of ADAM_SHAPE, v all ADAM_V, the params of op01_adam, and as
+    expected outputs p, m and v their inputs (fp32 and fp64): the result of a launch that changes nothing, as the
+    check variants of several outputs do in every launch but the second."""
+    rng = np.random.default_rng(3)
+    inputs = {name: rng.standard_normal(ADAM_SHAPE).astype(np.float32) for name in ("p", "g", "m")}
+    inputs["v"] = np.full(ADAM_SHAPE, ADAM_V, np.float32)
+    params = {"lr_t": 0.001, "beta1": 0.9, "beta2": 0.999, "one_minus_beta1": 0.1, "one_minus_beta2": 0.001}
+    return write_case(root, "op01_adam", "unchanged", inputs, {name: ADAM_SHAPE for name in ("p", "m", "v")}, params,
+                      values={name: (inputs[name], inputs[name].astype(np.float64)) for name in ("p", "m", "v")})
+
+
+def test_a_deterministic_kernel_is_held_to_every_output(listed, tmp_path):
+    """last_output_differs_in_launch_2 (op01_adam, registered deterministic) changes only v, the last of the outputs
+    p, m, v, and only in launch 2: the run ends there, naming v."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), "op01_adam", "last_output_differs_in_launch_2", adam_case(tmp_path / "cases"), out,
+               "--warmup", "1", "--iters", "2")
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == (f"bk_{found.backend}: error: op01_adam last_output_differs_in_launch_2: launch 2: output 'v' "
+                        "differs from launch 1, but the variant is registered deterministic: first at element [0, 0] "
+                        "(flat index 0), 0x3fa00000 (1.25) after launch 2, 0x3e800000 (0.25) after launch 1"), \
+        describe(done)
+    assert not out.exists()
+
+
+def test_the_envelope_covers_every_output(listed, harness, tmp_path):
+    """second_output_off_in_launch_2 (op01_adam, registered nondeterministic) leaves every output its input, which
+    is the expected output here, except that launch 2, a timed launch but not the last, adds 1 to m[0, 0]. Every
+    output's own file and the envelopes of p and v pass; m.max.npy alone fails, at [0, 0]."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
+    rc = judge.runner_case(found.backend, check_command(found),
+                           "op01_adam second_output_off_in_launch_2 kernel fp32 nondet", adam_case(tmp_path / "cases"))
+    result, message = outcome(judge.check, rc)
+    assert result == "failed", message
+    problems = message.split("\n`")[0].splitlines()
+    assert [line.split(": compare() under ")[0] for line in problems] == [
+        "m.max.npy (the maximum over every launch)"], message
+    assert "reason 'tolerance': 1 of 12 elements over" in problems[0] and "worst at (0, 0)" in problems[0], message
+
+
+@pytest.mark.parametrize("command, op, variant, case, code", [
+    ("runner", SAXPY, "naive", "n1x", 0),
+    ("runner", RELU, "passthrough", "relu2_b100", 0),
+    ("checks", RELU, "count_launches", "relu2_b100", 1),
+], ids=["deterministic-kernel", "built-in-kind", "failing-run"])
+def test_a_run_deletes_the_envelope_files_an_earlier_run_left(listed, tmp_path, command, op, variant, case, code):
+    """The runner itself, not the harness, which empties the output directory first: <name>.min.npy and
+    <name>.max.npy of every output, left in --out by an earlier run, are gone after a run of a deterministic kernel,
+    of a built-in kind, and after a run that fails (count_launches, registered deterministic, ends on launch 2); a
+    file of another name stays."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    source, out = case_dir(op, case), tmp_path / "out"
+    stale = [f"{name}.{key}.npy" for name in manifest_of(source)["expected"] for key in ("min", "max")]
+    out.mkdir()
+    for name in [*stale, "notes.txt"]:
+        (out / name).write_bytes(b"left by an earlier run")
+    runner = found.command if command == "runner" else check_command(found)
+    done = run(runner, op, variant, source, out, "--warmup", "1", "--iters", "2")
+    assert done.returncode == code, describe(done)
+    left = sorted(path.name for path in out.iterdir())
+    assert not set(stale) & set(left) and "notes.txt" in left, left
 
 
 HOST_FUNCTION_ERRORS = {
@@ -358,6 +515,7 @@ HOST_FUNCTION_ERRORS = {
     "alloc_in_launch": "alloc 'scratch' outside prepare",
     "unknown_tensor": "the case has no input 'no_such_tensor' (its inputs: 'x')",
     "wrong_type": "tensor 'x' is float32, not int32",
+    "unknown_tensor_in_prepare": "the case has no input 'no_such_tensor' (its inputs: 'x')",
 }
 
 
@@ -423,3 +581,219 @@ def test_the_timed_interval_holds_neither_restore_nor_poison(listed, tmp_path, o
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     assert median["empty_launch"] <= EMPTY_FRACTION * median[work], median
+
+
+def test_the_device_time_covers_every_kernel_of_a_launch(listed, tmp_path):
+    """spin_1ms_then_2ms launches two kernels that keep the device busy for 1 ms and then 2 ms: every device time is
+    at least their sum, SPINS_MS (5 % below for the two clocks), not either kernel's alone."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, "spin_1ms_then_2ms", case_dir(RELU, "relu2_b100"), out, "--warmup", "1",
+               "--iters", "3")
+    assert done.returncode == 0, describe(done)
+    timing = timing_of(out)
+    assert len(timing["iters_ms"]) == 3 and min(timing["iters_ms"]) >= 0.95 * SPINS_MS, timing
+
+
+# --- every launch: determinism and envelopes -----------------------------------------------------------------------
+
+
+def judged_dir(found, judge_root, op, variant, case):
+    return judge_root / found.backend / op / variant / case
+
+
+def test_a_nondeterministic_kernel_within_the_bound_in_every_launch_passes(listed, harness, tmp_path):
+    """nondet_within_bound (op00_saxpy n1x, registered nondeterministic) alternates a fused multiply-add and two
+    roundings, both within the tolerance: Harness.check passes it, with y.min.npy and y.max.npy there and judged. They
+    are not one launch's output (they differ somewhere), and the last launch's output lies between them."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
+    rc = judge.runner_case(found.backend, check_command(found), f"{SAXPY} nondet_within_bound kernel fp32 nondet",
+                           case_dir(SAXPY, "n1x"))
+    result, message = outcome(judge.check, rc)
+    assert result == "passed", message
+    out = judged_dir(found, tmp_path / "judged", SAXPY, "nondet_within_bound", "n1x")
+    y, low, high = (np.load(out / f"y{key}.npy") for key in ("", ".min", ".max"))
+    assert (low <= y).all() and (y <= high).all() and (low < high).any()
+
+
+@pytest.mark.parametrize("variant, files, reason", [
+    ("nondet_off_in_launch_2", ("y.max.npy (the maximum over every launch)",), "tolerance"),
+    ("nondet_nan_in_launch_2", ("y.min.npy (the minimum over every launch)",
+                                "y.max.npy (the maximum over every launch)"), "nonfinite_actual"),
+], ids=["one-off", "nan"])
+@pytest.mark.parametrize("warmup, iters", [(3, 2), (0, 3)], ids=["in-a-warm-up-launch", "in-a-timed-launch"])
+def test_a_nondeterministic_kernel_out_of_the_bound_in_one_launch_fails(listed, harness, tmp_path, variant, files,
+                                                                         reason, warmup, iters):
+    """op00_saxpy n1x, correct in every launch but launch 2, where the middle element of y is 1 off or NaN; launch 2
+    is a warm-up launch or a timed one, never the last. The last launch's output passes (no problem names y.npy);
+    the envelope files fail, each named: the case the judgement of the last launch alone missed."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    judge = harness.isolated(tmp_path / "judged", warmup=warmup, iters=iters)
+    rc = judge.runner_case(found.backend, check_command(found), f"{SAXPY} {variant} kernel fp32 nondet",
+                           case_dir(SAXPY, "n1x"))
+    result, message = outcome(judge.check, rc)
+    assert result == "failed", message
+    problems = message.split("\n`")[0].splitlines()
+    assert [line.split(": compare() under ")[0] for line in problems] == list(files), message
+    middle = (np.load(case_dir(SAXPY, "n1x") / "x.npy").size // 2,)
+    assert all(f"reason {reason!r}: 1 of " in line and f"worst at {middle}" in line for line in problems), message
+
+
+# --- guards --------------------------------------------------------------------------------------------------------
+
+POSITIVE = 1000  # the elements of the op01_relu_fwd case of the guard tests
+
+
+def positive_relu_case(root):
+    """root/op01_relu_fwd/positive: x of POSITIVE float32 elements, none of them negative, so that op01_relu_fwd's
+    result is x itself (out, fp32 and fp64): the result of the check variants that copy or add x into out."""
+    x = (np.abs(np.random.default_rng(POSITIVE).standard_normal(POSITIVE)) + 0.5).astype(np.float32)
+    return write_case(root, RELU, "positive", {"x": x}, {"out": [POSITIVE]}, {},
+                      values={"out": (x, x.astype(np.float64))})
+
+
+def kernel_outcome(found, harness, tmp_path, op, variant, case):
+    """Harness.check of the check runner's kernel variant (registered fp32 det) on case."""
+    judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
+    line = f"{op} {variant} kernel fp32 det"
+    return outcome(judge.check, judge.runner_case(found.backend, check_command(found), line, case))
+
+
+def test_the_copy_of_the_guard_tests_passes(listed, harness, tmp_path):
+    """copy_x, out = x, passes on the positive case: the output the out-of-range variants write in range is right."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    assert kernel_outcome(found, harness, tmp_path, RELU, "copy_x", positive_relu_case(tmp_path / "cases")) == (
+        "passed", "")
+
+
+# variant: (the buffer, its guard, the index named, the elements changed, the buffer's marker, the bits found there)
+GUARD_WRITES = {
+    "write_after_end_1": ("output 'out' (1000 elements)", "after the end of", 1000, 1, 0x7FC5A001, 0),
+    "write_after_end_block": ("output 'out' (1000 elements)", "after the end of", 1000, 256, 0x7FC5A001, 0),
+    "write_before_start_1": ("output 'out' (1000 elements)", "before the start of", -1, 1, 0x7FC5A001, 0),
+    "write_before_start_block": ("output 'out' (1000 elements)", "before the start of", -1, 256, 0x7FC5A001, 0),
+    "write_after_input": ("input 'x' (1000 elements)", "after the end of", 1000, 1, 0x7FC5A000, 0),
+    "write_after_scratch": ("scratch buffer 'scratch' (16 elements)", "after the end of", 16, 1, 0x7FC5A002, 0),
+    # out[n] = x[n]: x's marker copied over out's, which differs from it
+    "copy_one_past_end": ("output 'out' (1000 elements)", "after the end of", 1000, 1, 0x7FC5A001, 0x7FC5A000),
+}
+
+
+@pytest.mark.parametrize("variant", GUARD_WRITES)
+def test_a_write_out_of_range_ends_the_run_by_the_guard(listed, tmp_path, variant):
+    """copy_x's output, right, and zeros written out of range, or the copy one element too far (out[n] = x[n]): the
+    run ends after launch 1 with exit 1 and one line naming the op, the variant, the buffer, the side and the index of
+    the changed element nearest it, and writes nothing (the comparison never sees the output). The markers count the
+    buffers from 0: x, out, then scratch; that each buffer has its own is what copy_one_past_end needs to be seen."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, variant, positive_relu_case(tmp_path / "cases"), out, "--warmup", "1",
+               "--iters", "1")
+    buffer, side, index, changed, marker, holds = GUARD_WRITES[variant]
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == (f"bk_{found.backend}: error: {RELU} {variant}: launch 1: the guard {side} {buffer} changed, a "
+                        f"write out of range: index {index} holds {holds:#010x}, not the marker {marker:#010x}; "
+                        f"{changed} of its 4096 elements changed"), describe(done)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("variant, index", [("read_after_end", POSITIVE - 1), ("read_before_start", 0)])
+def test_a_read_out_of_range_fails_the_comparison_as_not_finite(listed, harness, tmp_path, variant, index):
+    """copy_x's output but one element read one past the end (out[n - 1] = x[n]) or one before the start (out[0] =
+    x[-1]) of x: the guard there is NaN, so exactly that element is not finite and the comparison fails it."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    result, message = kernel_outcome(found, harness, tmp_path, RELU, variant, positive_relu_case(tmp_path / "cases"))
+    assert result == "failed" and f"reason 'nonfinite_actual': 1 of {POSITIVE} elements over" in message, message
+    assert f"worst at ({index},): actual nan" in message, message
+
+
+def test_saxpy_without_its_bound_check_ends_the_run_by_the_guard(listed, harness, tmp_path):
+    """no_bound_check, op00_saxpy launched on whole blocks of 256 without the bound check: it passes on n1x (2**20
+    elements, a whole number of blocks); on 1031 elements its last block computes 249 elements past the end of y,
+    from x's and y's guards (NaN), and the guard of y ends the run."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    assert kernel_outcome(found, harness, tmp_path, SAXPY, "no_bound_check", case_dir(SAXPY, "n1x")) == ("passed", "")
+    out = tmp_path / "out"
+    done = run(check_command(found), SAXPY, "no_bound_check", saxpy_case(tmp_path / "cases", "tail_n1031", 1031), out,
+               "--warmup", "1", "--iters", "1")
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert re.fullmatch(rf"bk_{found.backend}: error: {SAXPY} no_bound_check: launch 1: the guard after the end of "
+                        r"in-place tensor 'y' \(1031 elements\) changed, a write out of range: index 1031 holds "
+                        r"0x[0-9a-f]{8}, not the marker 0x7fc5a001; 249 of its 4096 elements changed", lines[0]), \
+        describe(done)
+
+
+# --- several operations in one launch ------------------------------------------------------------------------------
+
+
+def test_a_zero_fill_then_an_accumulation_in_one_launch_passes(listed, harness, tmp_path):
+    """zero_fill_then_accumulate: cudaMemsetAsync(out, 0) on the launch's stream, then out += x: passes on the
+    positive case. accumulate_without_zero_fill, the same kernel alone, adds x to the poison (NaN) and fails."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    case = positive_relu_case(tmp_path / "cases")
+    assert kernel_outcome(found, harness, tmp_path, RELU, "zero_fill_then_accumulate", case) == ("passed", "")
+    result, message = kernel_outcome(found, harness, tmp_path, RELU, "accumulate_without_zero_fill", case)
+    assert result == "failed" and f"reason 'nonfinite_actual': {POSITIVE} of {POSITIVE} elements over" in message, \
+        message
+
+
+def test_two_kernels_through_a_scratch_buffer_in_one_launch_pass(listed, harness, tmp_path):
+    """two_pass, op00_saxpy as a first kernel writing a * x into a scratch buffer and a second adding it to y (the
+    shape of a two-pass reduction): passes on n1x."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    assert kernel_outcome(found, harness, tmp_path, SAXPY, "two_pass", case_dir(SAXPY, "n1x")) == ("passed", "")
+
+
+EXTRA_LAUNCHES = 20  # test_the_checks_after_each_launch_are_outside_the_timer: the launches between the two runs
+
+
+@pytest.mark.parametrize("variant", ["empty_launch", "empty_launch_nondet"])
+def test_the_checks_after_each_launch_are_outside_the_timer(listed, tmp_path, variant):
+    """On a case of LARGE zeros (x, and out not in place), each launch of an empty kernel is followed by the checks:
+    every guard, and a download of out (LARGE elements, 64 MiB) compared with the first launch's (empty_launch,
+    deterministic) or folded into its envelope (empty_launch_nondet). The time per launch, from the process wall
+    times of runs of 2 and 2 + EXTRA_LAUNCHES launches (the shorter of two runs each), is dominated by them; the
+    median device time and the median host wall-clock time, which the runner takes around the launch alone, are at
+    most EMPTY_FRACTION of it."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    work_dir = tmp_path / "large"  # removed at the end: about 0.3 GB of files
+    try:
+        case = write_case(work_dir / "cases", RELU, "large", {"x": np.zeros(LARGE, np.float32)}, {"out": [LARGE]}, {})
+        seconds, timing = {}, None
+        for iters in (2, 2 + EXTRA_LAUNCHES):
+            seconds[iters] = math.inf
+            for attempt in range(2):
+                out = work_dir / f"{iters}-{attempt}"
+                started = time.monotonic()
+                done = run(check_command(found), RELU, variant, case, out, "--warmup", "0", "--iters", str(iters))
+                seconds[iters] = min(seconds[iters], time.monotonic() - started)
+                assert done.returncode == 0, describe(done)
+                timing = timing_of(out)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    per_launch_ms = (seconds[2 + EXTRA_LAUNCHES] - seconds[2]) / EXTRA_LAUNCHES * 1000
+    assert timing["median_ms"] <= EMPTY_FRACTION * per_launch_ms, (timing, per_launch_ms)
+    assert timing["host_wall_ms"] <= EMPTY_FRACTION * per_launch_ms, (timing, per_launch_ms)

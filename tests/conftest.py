@@ -102,10 +102,11 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
   timing.json left by an exit 2.
 - exit 2 without that sentinel as the last stderr line, exit 1, any other exit code, death by a signal: fails.
 - exit 0 of kind stub: fails.
-- exit 0 otherwise: the output directory holds exactly <name>.npy for every expected output of the manifest and
-  timing.json (backend tt may also leave the directory tt_profiler, where bk_tt points the device profiler's
-  files, TT_METAL_PROFILER_DIR, so that they stay with the run); timing.json meets the schema (timing_problems)
-  and is not older than any output; then by kind:
+- exit 0 otherwise: the output directory holds exactly <name>.npy for every expected output of the manifest,
+  timing.json, and for a kernel listed nondet <name>.min.npy and <name>.max.npy for every output (ENVELOPES; a
+  missing one fails, and so does one from any other run) (backend tt may also leave the directory tt_profiler,
+  where bk_tt points the device profiler's files, TT_METAL_PROFILER_DIR, so that they stay with the run);
+  timing.json meets the schema (timing_problems) and is not older than any of those files; then by kind:
   - passthrough: every output equals the fp32 expected output bit for bit (compare with EXACT);
   - zeros: every output is float32 of the manifest shape and all zero, and compare() fails it as "tolerance"
     under the runner's own key (lookup with the list's precision and determinism, per output; BatchNorm's
@@ -115,15 +116,25 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
   - kernel: compare() passes for every output under lookup(backend, precision, determinism, op, output,
     variant=<variant>): the variant's override in tests/tolerances.py's OVERRIDES where it has one for that
     output, else the table's entry (a failure under an override names it and the entry it replaces); a missing
-    key or table entry fails. The skeleton kinds never use an override.
+    key or table entry fails. For a kernel listed nondet the same Tol judges <name>.npy (the last launch's output),
+    <name>.min.npy and <name>.max.npy (each element's minimum and maximum over every launch, NaN where a launch
+    gave a value that is not finite), and a failure names the file. A kernel's tolerance is an isclose bound (EQUAL
+    included; never EXACT, which is bitwise and passthrough's alone): it accepts, per element, an interval of values
+    around the expected one, so every launch is within it exactly when the minimum and the maximum are: the
+    envelope judges every launch, warm-up launches included, where <name>.npy alone judges the last. (A
+    kernel listed det is held to the same by the runner itself, which fails a launch whose output differs from the
+    first launch's in any bit.) The skeleton kinds never use an override.
 
 The case manifest is read before the run and must have exactly CONTEXT §6's eight keys (a missing or any other
 key fails the parameter), name the op and the case directory, and have expected-output entries of exactly the
 keys fp64, fp32, shape.
 
 The summary (SUMMARY_SECTIONS, each printed only when it has something to report): "missing runners and cases" (the
-parameters that stand for them, skipped or failed, the number of tests deselected for a missing runner, and the
-CPU-only command, once, when a hardware runner is missing); "passthrough_bf16 error"; "dump check notes" (step 0);
+parameters that stand for them, skipped or failed, the number of tests deselected for a missing runner, each
+requested backend whose runner is missing and of which the selection (-k, -m, --deselect) left no test, as a
+statement and not a failure, and the CPU-only command, once, when a hardware runner is missing; under
+--collect-only, which runs nothing, the number of collected tests that would stand for them);
+"passthrough_bf16 error"; "dump check notes" (step 0);
 "tolerance overrides", in every session in which tests/tolerances.py has one (tolerances.overrides()), whether or
 not a test of its variant ran: per override its key, op, variant and output, its bound and the table's entry it
 replaces, its reason; whether a runner of this session lists the variant as a kernel under that key ("used"; "not
@@ -151,7 +162,10 @@ of this harness, which the outcomes above judge and which the runners and other 
   kind "none". With "none", iters_ms is [], median_ms and host_wall_ms are null; with a device timer, iters_ms
   holds --iters finite times >= 0, median_ms is their median (within MEDIAN_TOLERANCE_MS), host_wall_ms a
   finite number >= 0. timing.json is written after every output: it marks a complete run.
-- The output directory holds exactly <name>.npy per expected output and timing.json; bk_tt may add tt_profiler.
+- The output directory holds exactly <name>.npy per expected output and timing.json, and for a kernel listed
+  nondet <name>.min.npy and <name>.max.npy per output (float32, the output's shape: the minimum and the maximum of
+  each element over every launch, warm-up launches included, NaN where any launch gave a value that is not
+  finite); bk_tt may add tt_profiler.
 
 Known limits (not changed here): collecting tests/test_runner_case.py starts the device
 check and each present runner's `list`, which its parameters need, even when -k or --collect-only selects no
@@ -241,6 +255,7 @@ DUMP_CHECK_SHOWN = 20  # the violations a session stopped by the dump check prin
 MANIFEST_KEYS = ("op", "case", "seed", "ref_commit", "layout", "inputs", "expected", "params")  # CONTEXT §6
 EXPECTED_KEYS = ("fp64", "fp32", "shape")
 TIMING_FILE = "timing.json"
+ENVELOPES = {"min": "the minimum over every launch", "max": "the maximum over every launch"}  # <name>.<key>.npy
 TIMING_KEYS = ("backend", "op", "variant", "case", "timer", "warmup", "iters_ms", "median_ms", "host_wall_ms")
 DEVICE_TIMERS = {"cuda": "cudaEvent", "vk": "vk_timestamp", "tt": "tt_device_profiler"}  # CONTEXT §7's timers
 SPEC_BACKENDS = ("vk",)  # timing.json has "spec" (its specialization constants, --spec) for bk_vk only
@@ -683,6 +698,32 @@ def missing_runners(config):
     return {backend for backend in options.backends if not runner_path(backend, options).is_file()}
 
 
+def _backend_of(item):
+    """The backend a test runs on or stands for: its registry_backend parameter, or its test_runner_case parameter's
+    backend; None for a test that takes neither."""
+    callspec = getattr(item, "callspec", None)
+    if callspec is None:
+        return None
+    if "registry_backend" in callspec.params:
+        return callspec.params["registry_backend"]
+    rc = callspec.params.get("runner_case")
+    return (rc.backend or None) if isinstance(rc, RunnerCase) else None
+
+
+def _stands_for_missing(item, missing):
+    """Whether item stands for a missing runner (its backend's runner file is missing) or for missing cases."""
+    rc = getattr(getattr(item, "callspec", None), "params", {}).get("runner_case")
+    return _backend_of(item) in missing or (isinstance(rc, RunnerCase) and rc.missing)
+
+
+def pytest_deselected(items):
+    """The backends of the tests that a selection (-k, -m, --deselect) leaves out, for the summary section "missing
+    runners and cases" (pytest_collection_modifyitems)."""
+    if items:
+        items[0].config.stash[RECORD].deselected_backends.update(
+            backend for backend in map(_backend_of, items) if backend is not None)
+
+
 def one_stand_in_per_module(config, items):
     """The tests that take a backend through the fixture registry_backend (one parameter per requested backend):
     for a backend whose runner is missing, keep the first of each module and deselect the others. The one kept
@@ -710,13 +751,21 @@ def one_stand_in_per_module(config, items):
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """After every other selection (-k, -m), so that the test kept for a missing runner is one that runs: a device
-    check that stopped the session while test_runner_case was collected (runner_cases) ends the session here,
-    before any test runs, with the check's reason; otherwise one_stand_in_per_module."""
+    """After every other selection (-k, -m, --deselect), so that the test kept for a missing runner is one that runs:
+    a device check that stopped the session while test_runner_case was collected (runner_cases) ends the session
+    here, before any test runs, with the check's reason; otherwise the requested backends whose runner is missing
+    and of which the selection left no test (their tests were all deselected) are recorded for the summary, then
+    one_stand_in_per_module, then the number of collected tests that stand for something missing."""
     stopped = config.stash.get(DEVICE_STOP, None)
     if stopped is not None:
         pytest.exit(stopped, returncode=pytest.ExitCode.INTERRUPTED)
+    record, missing = config.stash[RECORD], missing_runners(config)
+    selected = {_backend_of(item) for item in items}
+    record.unselected_missing = [backend for backend in config.stash[OPTIONS].backends
+                                 if backend in missing and backend in record.deselected_backends
+                                 and backend not in selected]
     one_stand_in_per_module(config, items)
+    record.collected_stand_ins = sum(1 for item in items if _stands_for_missing(item, missing))
 
 
 @pytest.fixture(scope="session")
@@ -942,6 +991,9 @@ class Record:
 
     missing: list = field(default_factory=list)
     deselected_for_missing: int = 0  # the tests one_stand_in_per_module left out for a missing runner
+    deselected_backends: set = field(default_factory=set)  # the backends of the tests a selection left out
+    unselected_missing: list = field(default_factory=list)  # backends with a missing runner and no test selected
+    collected_stand_ins: int = 0  # the collected tests that stand for a missing runner or missing cases
     bf16: list = field(default_factory=list)
     dump_notes: list = field(default_factory=list)
     admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
@@ -1087,8 +1139,14 @@ class Harness:
             fail("\n".join(problems))
 
     @staticmethod
-    def _file_problems(rc, case, out):
+    def _envelope(rc):
+        """Whether the run writes envelope files: a kernel listed nondet."""
+        return rc.row.kind == "kernel" and rc.row.determinism == "nondet"
+
+    def _file_problems(self, rc, case, out):
         wanted = {f"{name}.npy" for name in case.outputs} | {TIMING_FILE}
+        if self._envelope(rc):
+            wanted |= {f"{name}.{key}.npy" for name in case.outputs for key in ENVELOPES}
         present = {path.name for path in out.iterdir()}
         missing = sorted(wanted - present)
         extra = sorted(present - wanted - set(OUTPUT_DIRECTORIES.get(rc.backend, ())))
@@ -1096,7 +1154,8 @@ class Harness:
         problems = [f"missing {name} in {out}" for name in missing]
         problems += [f"{name} is not a regular file, in {out}" for name in not_files]
         problems += [f"unexpected {name} in {out} (a run writes <output>.npy per expected output and "
-                     f"{TIMING_FILE})" for name in extra]
+                     f"{TIMING_FILE}, and a kernel listed nondet <output>.min.npy and <output>.max.npy per output)"
+                     for name in extra]
         if not (missing or not_files):
             # The strict order (timing.json written after every output) is not observable here: see the module
             # docstring. A timing.json older than an output was certainly written before it.
@@ -1107,22 +1166,29 @@ class Harness:
         return problems
 
     def _output_problems(self, rc, case, out):
+        """Each output's file judged by its kind; for a kernel listed nondet also its two envelope files, by the same
+        Tol (the module docstring: the envelope of every launch is within an interval exactly when every launch is),
+        each problem naming its file."""
+        files = [(name, f"{name}.npy", name) for name in case.outputs]
+        if self._envelope(rc):
+            files += [(name, f"{name}.{key}.npy", f"{name}.{key}.npy ({what})") for name in case.outputs
+                      for key, what in ENVELOPES.items()]
         problems = []
-        for name in case.outputs:
-            path = out / f"{name}.npy"
+        for name, file, label in files:
+            path = out / file
             if not path.is_file():
                 continue  # reported by _file_problems
             try:
                 actual = np.load(path, allow_pickle=False)
             except (OSError, ValueError) as error:
-                problems.append(f"{name}.npy cannot be read: {error}")
+                problems.append(f"{file} cannot be read: {error}")
                 continue
             try:
                 refs = case_files.refs(case, name)
             except (OSError, ValueError) as error:
                 problems.append(f"{name}: the expected output cannot be read: {error}")
                 continue
-            problems += [f"{name}: {problem}" for problem in self._judge_output(rc, name, actual, refs)]
+            problems += [f"{label}: {problem}" for problem in self._judge_output(rc, name, actual, refs)]
         return problems
 
     def _judge_output(self, rc, name, actual, refs):
@@ -1237,17 +1303,31 @@ def listed(request, registry_backend, runner_lists, harness):
 
 
 def _missing_section(reporter, config, record):
-    if not (record.missing or record.deselected_for_missing):
+    collect_only = config.getoption("collectonly")
+    if not (record.missing or record.deselected_for_missing or record.unselected_missing
+            or (collect_only and record.collected_stand_ins)):
         return
-    skipped = sum(1 for _, _, skip in record.missing if skip)
-    failed = len(record.missing) - skipped
     reporter.section("missing runners and cases")
-    tests = "1 test stands" if len(record.missing) == 1 else f"{len(record.missing)} tests stand"
-    reporter.write_line(f"{tests} for a missing runner or missing cases: {skipped} skipped "
-                        f"(--allow-missing-backend), {failed} failed")
+    if collect_only and record.collected_stand_ins:  # nothing ran: count what was collected, not what failed
+        tests = _plural(record.collected_stand_ins, "collected test")
+        reporter.write_line(f"--collect-only: no test ran; {tests} would stand for a missing runner or missing cases")
+    elif collect_only:
+        reporter.write_line("--collect-only: no test ran, and no collected test stands for a missing runner or "
+                            "missing cases")
+    elif record.missing:
+        skipped = sum(1 for _, _, skip in record.missing if skip)
+        failed = len(record.missing) - skipped
+        tests = "1 test stands" if len(record.missing) == 1 else f"{len(record.missing)} tests stand"
+        reporter.write_line(f"{tests} for a missing runner or missing cases: {skipped} skipped "
+                            f"(--allow-missing-backend), {failed} failed")
     if record.deselected_for_missing:
         reporter.write_line(f"{_plural(record.deselected_for_missing, 'more test')} of a missing runner "
                             f"deselected: one test per module and runner stands for it")
+    for backend in record.unselected_missing:
+        path = runner_path(backend, config.stash[OPTIONS])
+        none = f"none was collected for {backend}" if collect_only else f"nothing ran for {backend}"
+        reporter.write_line(f"{backend}: runner {path} is missing, and the selection (-k, -m or --deselect) left none "
+                            f"of its tests: {none} (a statement, not a failure)")
     by_problem = {}
     for id, problem, skip in record.missing:
         by_problem.setdefault(problem, []).append(f"{'SKIPPED' if skip else 'FAILED'} {id}")

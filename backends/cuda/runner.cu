@@ -2,7 +2,6 @@
 // case files, the iteration rules and the exit codes; this file is the CUDA backend. The per-op host files (host/)
 // and kernels (kernels/) are sources of this executable as well (backends/cuda/CMakeLists.txt).
 #include <array>
-#include <deque>
 #include <memory>
 
 #include "bk/driver.h"
@@ -34,11 +33,12 @@ auto& find_tensor(Tensors& tensors, std::string_view name, const char* role) {
   throw Error("the case has no " + std::string(role) + " " + quote(name) + " (its " + role + "s: " + names + ")");
 }
 
-// The OpCtx of one run: the case's tensors on the device, its params, and the scratch buffers of alloc. Its errors
-// get the variant's name from CudaIterations, which calls the host functions.
+// The OpCtx of one run: the case's tensors on the device, its params, and the scratch buffers of alloc (each one of
+// the run's guarded buffers, RunBuffers). Its errors get the variant's name from CudaIterations, which calls the host
+// functions.
 class Context final : public OpCtx {
  public:
-  Context(const Case& case_, RunBuffers& buffers) : case_(case_) {
+  Context(const Case& case_, RunBuffers& buffers) : case_(case_), buffers_(buffers) {
     for (const InputEntry& entry : case_.inputs()) {
       inputs_.emplace_back(entry.name, entry.dtype, entry.shape, buffers.input(entry.name).data());
     }
@@ -53,36 +53,38 @@ class Context final : public OpCtx {
   int64_t param_i64(std::string_view name) const override { return case_.param_i64(name); }
 
   void* alloc(std::string_view name, size_t bytes) override {
-    for (auto& [scratch, buffer] : scratch_) {
+    for (const auto& [scratch, buffer] : scratch_) {
       if (scratch != name) continue;
-      if (buffer.bytes() != bytes) {
+      if (buffer->bytes() != bytes) {
         throw Error("alloc " + quote(name) + " of " + std::to_string(bytes) + " bytes, created with " +
-                    std::to_string(buffer.bytes()));
+                    std::to_string(buffer->bytes()));
       }
-      return buffer.data();
+      return buffer->data();
     }
     if (!preparing) {
       throw Error("alloc " + quote(name) +
                   " outside prepare: scratch buffers are created in prepare, outside the timer");
     }
-    scratch_.emplace_back(std::string(name), DeviceBuffer(bytes));
-    return scratch_.back().second.data();
+    scratch_.emplace_back(std::string(name), &buffers_.add_scratch(name, bytes));
+    return scratch_.back().second->data();
   }
 
   bool preparing = false;  // set while the host file's prepare runs
 
  private:
   const Case& case_;
+  RunBuffers& buffers_;
   std::vector<Tensor> inputs_;   // in the order of case_.inputs()
   std::vector<Tensor> outputs_;  // in the order of case_.expected()
-  // A deque, so that the buffers alloc has returned stay where they are.
-  std::deque<std::pair<std::string, DeviceBuffer>> scratch_;
+  // The scratch buffers by name, each owned by buffers_.
+  std::vector<std::pair<std::string, GuardedBuffer*>> scratch_;
 };
 
 // The iteration path of bk_cuda (bk::Iterations): restore and poison with asynchronous copies and fills on the
 // default stream, then a stream synchronisation, all outside the timer; the op body between two events recorded
-// on the same stream, then cudaGetLastError for the launch and cudaEventSynchronize for its completion. Every error
-// of prepare and of the op body (the host function's own, its OpCtx's, its launch's) starts with "<op> <variant>: ".
+// on the same stream, then cudaGetLastError for the launch and cudaEventSynchronize for its completion; the guards
+// and the outputs downloaded with cudaMemcpy, after that synchronisation and outside the timer. Every error of
+// prepare and of the op body (the host function's own, its OpCtx's, its launch's) starts with "<op> <variant>: ".
 class CudaIterations final : public Iterations {
  public:
   CudaIterations(const Case& case_, const Variant& variant, const std::vector<HostTensor>& inputs)
@@ -93,7 +95,7 @@ class CudaIterations final : public Iterations {
         entry_(variant.kind == Kind::Kernel ? &static_cast<const Registration*>(variant.registration)->entry
                                             : nullptr) {
     for (const ExpectedEntry& entry : case_.expected()) {
-      DeviceBuffer& output = buffers_.output(entry.name);
+      GuardedBuffer& output = buffers_.output(entry.name);
       if (!case_.in_place(entry.name)) {
         poisoned_.push_back(&output);
         continue;
@@ -127,7 +129,7 @@ class CudaIterations final : public Iterations {
                             cudaMemcpyDeviceToDevice, kStream),
             "cudaMemcpyAsync (restore of an in-place tensor)");
     }
-    for (DeviceBuffer* output : poisoned_) {
+    for (GuardedBuffer* output : poisoned_) {
       if (output->bytes() == 0) continue;
       check(cudaMemsetAsync(output->data(), 0xFF, output->bytes(), kStream), "cudaMemsetAsync (poison of an output)");
     }
@@ -153,12 +155,10 @@ class CudaIterations final : public Iterations {
     return ms;
   }
 
-  std::vector<HostTensor> outputs() override {
-    std::vector<HostTensor> outputs;
-    for (const ExpectedEntry& entry : case_.expected()) {
-      outputs.push_back(HostTensor{Dtype::F32, entry.shape, buffers_.output(entry.name).download()});
-    }
-    return outputs;
+  std::vector<GuardRegions> guards() override { return buffers_.guards(); }
+
+  void download(size_t index, std::vector<std::byte>& bytes) override {
+    buffers_.output(case_.expected().at(index).name).download(bytes);
   }
 
  private:
@@ -173,8 +173,8 @@ class CudaIterations final : public Iterations {
   }
 
   struct Restore {
-    DeviceBuffer* tensor;  // the in-place tensor's buffer
-    DeviceBuffer input;    // a copy of its input
+    GuardedBuffer* tensor;  // the in-place tensor's buffer
+    DeviceBuffer input;     // a copy of its input
   };
 
   // The members are destroyed in reverse order: everything is freed before the device is closed.
@@ -182,7 +182,7 @@ class CudaIterations final : public Iterations {
   const Case& case_;
   RunBuffers buffers_;
   std::vector<Restore> restored_;
-  std::vector<DeviceBuffer*> poisoned_;  // the outputs that are not in place
+  std::vector<GuardedBuffer*> poisoned_;  // the outputs that are not in place
   Event start_, stop_;
   Context context_;
   std::string what_;    // "<op> <variant>", for the messages
@@ -230,7 +230,7 @@ class CudaBackend final : public Backend {
     const Device device;  // declared first: closed after the buffers are freed
     RunBuffers buffers(case_, inputs);
     for (size_t i = 0; i < case_.expected().size(); ++i) {
-      DeviceBuffer& output = buffers.output(case_.expected()[i].name);
+      GuardedBuffer& output = buffers.output(case_.expected()[i].name);
       if (kind == Kind::Passthrough) {
         output.upload(expected[i].data);
       } else {
@@ -239,7 +239,8 @@ class CudaBackend final : public Backend {
     }
     std::vector<HostTensor> outputs;
     for (const ExpectedEntry& entry : case_.expected()) {
-      outputs.push_back(HostTensor{Dtype::F32, entry.shape, buffers.output(entry.name).download()});
+      outputs.push_back(HostTensor{Dtype::F32, entry.shape, {}});
+      buffers.output(entry.name).download(outputs.back().data);
     }
     return outputs;
   }

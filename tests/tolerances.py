@@ -221,6 +221,14 @@ PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # revision rule above, with its own basis; a key whose values differ from FP32 needs a derivation of its own that
     # tests/test_tolerances.py covers.
     ("cuda", "fp32", "det"): FP32,
+    # bk_cuda's nondeterministic float32 kernels (registered .deterministic = false: atomics, whose order of
+    # additions can change between runs). The owner accepted FP32 for them as well, so this key names the same table
+    # object and none of its values is a nondeterministic kernel's own. Basis: FP32's must-pass computations already
+    # include several summation orders (tests/fp32_candidates.py: sequential and pairwise sums, scatter-add with the
+    # offsets in order and reversed); the orders an atomic kernel actually takes have not been measured, so the
+    # first such kernel revisits this under the revision rule above. Every launch of such a kernel is judged by this
+    # table, through the minimum and maximum over its launches that the runner writes (tests/conftest.py).
+    ("cuda", "fp32", "nondet"): FP32,
 }
 
 # Per-variant overrides: {runner key: {(op, variant, output): Override(tol, reason)}}, a limit in place of the

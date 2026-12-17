@@ -19,9 +19,13 @@ Usage: uv run python scripts/timer_check.py BACKEND [--build-dir DIR] [--cases-d
                  build/<preset>/bin/bk_<backend> (cuda: cuda, vk: vulkan, tt: tt): the tests' rule
                  (tests/conftest.py, runner_path), mirrored in runner_path below
     --cases-dir  the cases: without it $BK_CASES_DIR, else cases/ (tests/case_files.py, cases_dir)
-    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/. The script marks
-                 <out-dir>/<backend> as its own (MARKER) and removes only those two directories in it before it runs
-                 again; it refuses (exit 1, nothing deleted) a <out-dir>/<backend> that holds files and no MARKER.
+    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/, making the directories
+                 that are missing. The script marks <out-dir>/<backend> as its own (MARKER) and removes only those two
+                 directories in it before it runs again. It refuses (exit 1, nothing deleted or made) a
+                 <out-dir>/<backend> that holds files and no MARKER or is not a directory of its own, and an --out-dir
+                 it cannot use: a part of its path that is not a directory (a file, a symbolic link to nothing) or
+                 cannot be looked up (a symbolic link loop, a name too long), or a directory it would write in that
+                 this user may not write in.
 
 Before each of the two runs, scripts/device_check.py BACKEND (CONTEXT §1.7): when the device is not available, that
 run and the ones after it are not started and the check's output is printed as the reason. (A missing runner or
@@ -38,6 +42,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -163,6 +168,33 @@ def device_available(backend):
     return done.returncode == 0, (done.stdout + done.stderr).rstrip()
 
 
+def refuse_unusable(out_dir):
+    """CheckError if out_dir (--out-dir as given) cannot be used: a part of its path is there and is not a directory
+    (a file, a symbolic link to nothing) or cannot be looked up (a symbolic link loop, no permission, a name too
+    long). Symbolic links to directories are followed; the parts that are not there yet are made later. Nothing is
+    changed."""
+    path = out_dir.absolute()
+    for depth in range(1, len(path.parts) + 1):
+        part = Path(*path.parts[:depth])
+        try:
+            part.lstat()
+        except FileNotFoundError:
+            return  # this part and those below it are not there: prepare_own makes them
+        except OSError as error:
+            raise CheckError(f"--out-dir {out_dir}: {part} cannot be looked up ({error.strerror}); "
+                             f"give another --out-dir") from error
+        try:
+            mode = part.stat().st_mode
+        except FileNotFoundError as error:  # lstat found it, so it is a symbolic link to nothing
+            raise CheckError(f"--out-dir {out_dir}: {part} is a symbolic link to {os.readlink(part)}, which is not "
+                             f"there; give another --out-dir") from error
+        except OSError as error:
+            raise CheckError(f"--out-dir {out_dir}: {part} cannot be looked up ({error.strerror}); "
+                             f"give another --out-dir") from error
+        if not stat.S_ISDIR(mode):
+            raise CheckError(f"--out-dir {out_dir}: {part} is not a directory; give another --out-dir")
+
+
 def refuse_foreign(own):
     """CheckError if own (<out-dir>/<backend>) is there and is not this script's to write into: not a directory of
     its own, or holding files without MARKER. Nothing is changed."""
@@ -171,6 +203,15 @@ def refuse_foreign(own):
     if own.is_dir() and not (own / MARKER).is_file() and any(own.iterdir()):
         raise CheckError(f"{own} holds files that this script did not write (no {MARKER} there); nothing was deleted "
                          f"or run; give another --out-dir")
+
+
+def refuse_unwritable(own):
+    """CheckError if this user cannot write where the run writes first: in own (<out-dir>/<backend>) when it is there,
+    else in the nearest directory above it, where the missing directories are made. Nothing is changed."""
+    writable = next(path for path in (own, *own.parents) if path.exists())
+    if not os.access(writable, os.W_OK | os.X_OK):
+        raise CheckError(f"{own} cannot be made or written: this user cannot write in {writable}; "
+                         f"give another --out-dir")
 
 
 def prepare_own(own):
@@ -206,7 +247,8 @@ def run_case(runner, case_dir, out):
 
 
 def check(backend, build_dir, cases, out_dir):
-    """Run both cases and return the lines to print; CheckError when the figures cannot be had."""
+    """Run both cases and return the lines to print; CheckError when the figures cannot be had. out_dir is --out-dir
+    as given: it is checked before it is resolved, as resolving follows the symbolic links that it refuses."""
     runner = runner_path(backend, build_dir)
     if not runner.is_file():
         raise CheckError(f"runner {runner} is missing (cmake --preset {PRESETS[backend]} && "
@@ -216,18 +258,23 @@ def check(backend, build_dir, cases, out_dir):
     if missing:
         raise CheckError(f"missing cases: {', '.join(missing)} (uv run python -m ref.dump --batch 100 --batch 128 "
                          f"--out cases, or --cases-dir or ${CASES_DIR_VARIABLE})")
-    own = out_dir / backend
+    refuse_unusable(out_dir)
+    own = out_dir.resolve() / backend
     refuse_foreign(own)
+    refuse_unwritable(own)
     timings, paths = {}, {}
     for case, case_dir in case_dirs.items():
         available, output = device_available(backend)
         if not available:
             raise CheckError(f"the device is not available, so the run of {case} was not started (CONTEXT §1.7):\n"
                              f"{output}")
-        if not timings:
-            prepare_own(own)
         out = own / case
-        out.mkdir()
+        try:
+            if not timings:
+                prepare_own(own)
+            out.mkdir()
+        except OSError as error:  # changed since the checks above, or a failure they cannot see (a full disk)
+            raise CheckError(f"{own} cannot be written: {error}") from error
         timings[case] = run_case(runner, case_dir, out)
         paths[case] = out / "timing.json"
     return report(backend, timings[CASE_N].get("timer"), paths, figures(timings))
@@ -241,8 +288,7 @@ def main(argv=None):
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT), help="the runs' outputs (default: out/timer_check)")
     arguments = parser.parse_args(argv)
     try:
-        lines = check(arguments.backend, arguments.build_dir, cases_dir(arguments.cases_dir),
-                      Path(arguments.out_dir).resolve())
+        lines = check(arguments.backend, arguments.build_dir, cases_dir(arguments.cases_dir), Path(arguments.out_dir))
     except CheckError as error:
         print(f"timer_check: {error}", file=sys.stderr)
         return EXIT_NOT_MEASURED

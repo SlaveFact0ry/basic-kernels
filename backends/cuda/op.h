@@ -1,7 +1,7 @@
 // What a per-op CUDA host file (host/<op>_<variant>.cu) includes: the context its host functions are given, the
 // entry a kernel variant registers and the macro that registers it. The host file says how to launch the op (grid,
-// block, shared memory, kernel order); the runner does everything else (buffers, transfers, restoring and
-// poisoning between iterations, the timer, the launch error check).
+// block, shared memory, kernel order); the runner does everything else (buffers and their guard regions, transfers,
+// restoring and poisoning between iterations, the timer, the launch error check, the checks after every launch).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -19,7 +19,13 @@
 
 namespace bk::cuda {
 
-// A tensor of the case in device memory: its manifest name, element type and shape, and its buffer.
+// A tensor of the case in device memory: its manifest name, element type and shape, and its buffer. The buffer has
+// guard regions before and after it (bk/guard.h): the 4096 elements on each side hold a NaN marker, so that a read
+// there reads NaN and a write there ends the run with exit 1 when the runner checks the guards after the launch.
+// Only those 4096 elements on each side are covered. An access farther out of range lands in another allocation,
+// where it goes unnoticed (a write there may change another buffer, and with it a result, or nothing that is
+// checked), or in none, and then the device reports an illegal address: the run exits 1 with the error, and the
+// process ends (the card stays usable).
 class Tensor {
  public:
   Tensor(std::string name, Dtype dtype, Shape shape, void* data)
@@ -42,7 +48,7 @@ class Tensor {
   std::string name_;
   Dtype dtype_;
   Shape shape_;
-  void* data_;  // nullptr for a tensor without elements
+  void* data_;  // the first element; a tensor without elements has an address too, between its guards
 };
 
 // What prepare and launch are given. A name that the case does not have, a param that is missing or of another
@@ -55,7 +61,11 @@ class OpCtx {
 
   // An output by its manifest name, float32. At the start of every iteration an in-place output holds its input's
   // values and every other output holds 0xFF bytes (a float32 NaN): the op writes all of its outputs, and any
-  // initialisation they need (zero-filling before an accumulation) is part of the op, inside the timer.
+  // initialisation they need (zero-filling before an accumulation) is part of the op, inside the timer (launch,
+  // below). After every launch the runner downloads every output, outside the timer: a variant registered
+  // .deterministic = true must give the same bits in every launch as in the first (exit 1 otherwise; a run of one
+  // launch, --warmup 0 --iters 1, has nothing to compare); for one registered false the runner writes, next to the
+  // last launch's output, its minimum and maximum over all launches, which the tests judge as well.
   virtual Tensor& out(std::string_view name) = 0;
 
   // A param of the manifest as float32 (an integer or a real number within its range) or as int64 (an integer).
@@ -63,8 +73,8 @@ class OpCtx {
   virtual int64_t param_i64(std::string_view name) const = 0;
 
   // A scratch device buffer of `bytes` bytes under name, zero-filled when created and then left as the op leaves
-  // it (no restore, no poison). Created in prepare only, so that no allocation is timed; launch gets the same
-  // buffer by the same name and size.
+  // it (no restore, no poison), with guard regions as a Tensor's. Created in prepare only, so that no allocation is
+  // timed; launch gets the same buffer by the same name and size.
   virtual void* alloc(std::string_view name, size_t bytes) = 0;
 
   // The stream to launch on: the default stream, 0, on which the runner records its timer events, so that a launch
@@ -79,6 +89,26 @@ class OpCtx {
 // and is required; prepare, when given, runs once before the iterations, outside it. NotImplemented from either
 // ends the run like a stub (exit 2). Under --selftest skip-op, a check of the harness that leaves the op body out,
 // prepare still runs but launch is never called: a launch that is not implemented does not show there (exit 0).
+//
+// What a launch may contain. The runner records one event on c.stream() just before launch is called and one just
+// after it returns, then waits for the second: the device time is everything the device does on that stream
+// between the two, so every operation a launch enqueues on c.stream() is timed, in the order enqueued, and the
+// device time is their sum (with the gaps between them). A launch may therefore hold any number of them:
+// - several kernels, e.g. a two-pass reduction whose second kernel reads a scratch buffer (alloc, in prepare) that
+//   the first wrote; stream order makes the first finish before the second starts;
+// - cudaMemsetAsync(p, 0, bytes, c.stream()) before a kernel that accumulates into an output, which starts every
+//   iteration as NaN; a device-to-device cudaMemcpyAsync(..., c.stream()). cudaMemset without a stream argument
+//   goes to the legacy default stream, which c.stream() (0) is, so it is ordered and timed the same; the Async form
+//   with c.stream() says so explicitly and stays right if the stream ever changes.
+// Not in a launch:
+// - allocation (cudaMalloc, cudaFree, which also waits for the device): alloc in prepare;
+// - transfers between host and device (cudaMemcpy to or from host memory): the timer leaves transfers out
+//   (CONTEXT §7), and the runner does them;
+// - waiting or host work between device operations (cudaDeviceSynchronize, cudaStreamSynchronize, a blocking
+//   copy, computing on the host): the device idles while the host waits, and the idle time between the events is
+//   timed too;
+// - work on another stream: whether the events enclose it depends on how the stream was made; use c.stream();
+// - cudaGetLastError: the runner checks the launch after it returns, and a call in launch would clear the error.
 struct Entry {
   Status (*prepare)(OpCtx&) = nullptr;
   Status (*launch)(OpCtx&) = nullptr;

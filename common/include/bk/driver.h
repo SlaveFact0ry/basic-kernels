@@ -1,14 +1,17 @@
 // The driver shared by the runners: a runner's main() names its backend, gives its device side, and hands over its
 // command line. The driver implements the command line, the registry checks, the case I/O, the iteration rules
-// (counts, --selftest skip-op, the times and their medians) and the outputs; the backend does the device work only.
+// (counts, --selftest skip-op, the times and their medians), the checks after every launch (guards, determinism,
+// envelopes) and the outputs; the backend does the device work only.
 #pragma once
 
+#include <cstddef>
 #include <memory>
 #include <ostream>
 #include <string_view>
 #include <vector>
 
 #include "bk/case.h"
+#include "bk/guard.h"
 #include "bk/registry.h"
 #include "bk/status.h"
 #include "bk/tensor.h"
@@ -27,9 +30,13 @@ struct Runner {
 // The device side of one run on the iteration path: a kernel, or any kind but stub under --selftest skip-op. The
 // backend opens it with the device and the buffers of the run (one per input and per output, each zero-filled when
 // allocated, an in-place output sharing its input's buffer, CONTEXT §6; the inputs uploaded) and a device copy of
-// every in-place tensor's input; destroying it frees them and closes the device, on every path. The driver calls
-// prepare once, then for every iteration, warm-up and timed, reset and (unless --selftest skip-op leaves the op body
-// out) body and device_ms, then outputs.
+// every in-place tensor's input; destroying it frees them and closes the device, on every path. Every buffer the op
+// can reach (the inputs, the outputs, the scratch buffers it creates) has guard regions before and after it
+// (bk/guard.h): the backend allocates the room, fills the guards with guard_word(i), i counting the buffers of the
+// run from 0 in the order they are created, and hands the op the payload's address. The driver calls prepare once,
+// then for every iteration, warm-up and timed, reset and (unless --selftest skip-op leaves the op body out) body,
+// device_ms, guards and download of every output (the checks after each launch, outside the timer); a skip-op run
+// calls guards and download once, after its last reset.
 class Iterations {
  public:
   virtual ~Iterations() = default;
@@ -52,8 +59,13 @@ class Iterations {
   // The device time of the last body, in milliseconds.
   virtual double device_ms() = 0;
 
-  // The outputs as the last iteration left them, float32, in the order of case_.expected().
-  virtual std::vector<HostTensor> outputs() = 0;
+  // Every guarded buffer with its two guard regions as the device holds them now, in the order the buffers were
+  // created (the scratch buffers of prepare last).
+  virtual std::vector<GuardRegions> guards() = 0;
+
+  // Output `index` (of case_.expected()) as the device holds it now, float32: bytes is resized to the output's size
+  // and overwritten, so that its memory is reused from one launch to the next.
+  virtual void download(size_t index, std::vector<std::byte>& bytes) = 0;
 };
 
 // The device side of a runner. Each call opens the device and closes it again before it returns (open_iterations:
@@ -70,7 +82,9 @@ class Backend {
   // one device buffer per input and per output, each zero-filled when allocated, an in-place output sharing its
   // input's buffer (CONTEXT §6); the inputs uploaded; then every output buffer filled, with its fp32 expected
   // values (passthrough, expected in the order of case_.expected()) or with zeros, and downloaded. Returns the
-  // outputs, float32, in the order of case_.expected().
+  // outputs, float32, in the order of case_.expected(). No op runs, so nothing is checked after it: no launch,
+  // and the guards a backend may place (sharing the buffers of the iteration path) are written by nothing but the
+  // runner's own fills of exactly the payload.
   virtual std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
                                              const std::vector<HostTensor>& expected) = 0;
 
@@ -84,8 +98,18 @@ class Backend {
 // Runs the command line of CONTEXT §7 and returns the exit code: 0 success; 2 not implemented (a stub, or a
 // kernel whose prepare or launch says so), with "BK_NOT_IMPLEMENTED op=<op> variant=<v>" as the last line of
 // stderr; 1 any other outcome (a registration problem found at start-up, a usage error, an unregistered (op,
-// variant), a case that fails its checks, a device or file error), with "<runner>: error: <reason>" as the last
-// line of stderr.
+// variant), a case that fails its checks, a device or file error, a check after a launch that fails: a changed
+// guard, or a deterministic kernel's output that differs between launches), with "<runner>: error: <reason>" as
+// the last line of stderr.
+//
+// The checks after every launch of a kernel run, warm-up launches included, outside the device timer and the host
+// wall clock (launch_checks.h): every guard (bk/guard.h), then every output downloaded. The output of a kernel
+// registered deterministic must be bit-identical to its output after the first launch (a run of a single launch,
+// --warmup 0 --iters 1, has nothing to compare it with). For a nondeterministic one the driver keeps, per output
+// element, the minimum and the maximum over all launches, NaN where any launch gave a value that is not finite, and
+// writes them as <name>.min.npy and <name>.max.npy (float32, the output's shape) next to <name>.npy, the last
+// launch's output, before timing.json. A run without launches (passthrough, zeros, and every kind under --selftest
+// skip-op) writes no envelope; a skip-op run checks its guards once, after its last reset.
 int run_runner(int argc, char** argv, const Runner& runner, Backend& backend);
 
 }  // namespace bk

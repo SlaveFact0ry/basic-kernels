@@ -1,0 +1,59 @@
+// Guard regions around the device buffers that a kernel run hands to the op: the policy every runner follows (their
+// size, their contents, their check and its message). The backend places and downloads them (CUDA: device.cu); the
+// driver checks them after every launch, outside the timer (driver.h).
+//
+// A kernel run allocates every buffer the op can reach, each input, each output (an in-place tensor once) and each
+// scratch buffer, with kGuardElements elements before and after its payload, and hands the op the payload's
+// address. Every element of both guards holds the buffer's marker, guard_word(i): a float32 quiet NaN whose payload
+// is i, the buffer's place in the run. So
+// - a read of up to kGuardElements elements before the start or after the end of a buffer reads NaN, which
+//   arithmetic and copies carry into an output, where the comparison fails it as not finite (CONTEXT §8);
+// - a write there changes a marker, and the driver's check after the launch ends the run with exit 1
+//   (guard_problem). Each buffer has a marker of its own, so a kernel that copies another buffer's guard into this
+//   one (an off-by-one gather) changes it as well.
+//
+// The size: an off-by-one bound reads or writes one element past either end; a grid rounded up to whole blocks
+// without a bound check reaches up to one block past the end, at most 1024 threads of a few elements each (4 with
+// float4 accesses). kGuardElements = 4096 covers both, so such an access is caught by the marker check itself and not
+// by the accident of what the allocator placed next. Not caught: an access farther away (a wrong stride, a wrong
+// base offset), which lands in another allocation or in none (the latter an illegal address that the backend
+// reports, exit 1); a write of the marker's own bits; a read whose NaN the kernel drops (fmaxf(x, 0) and
+// x > 0 ? x : 0 are 0 for a NaN x); a write into an input's payload (no check compares the inputs after a run).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "bk/tensor.h"
+
+namespace bk {
+
+inline constexpr size_t kGuardElements = 4096;
+inline constexpr size_t kGuardBytes = kGuardElements * kElementBytes;  // 16 KiB on each side of a payload
+
+// The marker of the index-th guarded buffer of a run: the quiet NaN 0x7fc5a000 + index % 4096. It is none of the NaNs
+// that float32 arithmetic produces (0x7fffffff on CUDA devices, 0x7fc00000, 0xffc00000) nor the poison of the
+// outputs (0xffffffff), so a NaN written over it changes it.
+uint32_t guard_word(size_t index);
+
+// One guard region of word: kGuardBytes bytes, each element word in little-endian order.
+std::vector<std::byte> guard_region(uint32_t word);
+
+// A guarded buffer and its two guard regions as the device holds them now (Iterations::guards, driver.h).
+struct GuardRegions {
+  std::string role;                      // "input", "output", "in-place tensor" or "scratch buffer"
+  std::string name;                      // its manifest name, or the name given to alloc
+  int64_t elements;                      // of the payload
+  uint32_t word;                         // the marker the guards were filled with
+  std::vector<std::byte> before, after;  // kGuardBytes each
+};
+
+// Empty when both regions hold only the marker; otherwise the problem in one line, e.g. "the guard after the end of
+// output 'out' (1000 elements) changed, a write out of range: index 1000 holds 0x00000000, not the marker
+// 0x7fc5a001; 1 of its 4096 elements changed". The index is the tensor's, negative before its start; of the changed
+// elements of a guard it names the one nearest the payload. A region of the wrong size is an Error.
+std::string guard_problem(const GuardRegions& regions);
+
+}  // namespace bk

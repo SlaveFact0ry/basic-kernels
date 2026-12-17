@@ -115,7 +115,7 @@ def test_isclose_form():
 
 def test_lookup_has_no_default():
     """A key or an (op, output) that is not in PROVISIONAL is a KeyError naming it; the tables are plain dicts."""
-    assert list(PROVISIONAL) == [("fake", "fp32", "det"), ("cuda", "fp32", "det")]
+    assert list(PROVISIONAL) == [("fake", "fp32", "det"), ("cuda", "fp32", "det"), ("cuda", "fp32", "nondet")]
     for key, table in PROVISIONAL.items():
         assert type(table) is dict, key
     with pytest.raises(KeyError, match="fp64"):

@@ -25,7 +25,9 @@ add_library(bk_common STATIC
   src/driver.cpp
   src/error.cpp
   src/files.cpp
+  src/guard.cpp
   src/json.cpp
+  src/launch_checks.cpp
   src/npy_io.cpp
   src/registry.cpp
   src/tensor.cpp

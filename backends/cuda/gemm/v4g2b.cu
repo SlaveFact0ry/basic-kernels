@@ -1,3 +1,5 @@
+// copied from the author's cuda-kernels repository, commit 1a6ffdccacc89d811663a9493e8a0ecc7a21f099
+
 #include "common.cuh"
 #include "gemm.h"
 

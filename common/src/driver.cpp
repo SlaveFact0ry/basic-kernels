@@ -19,6 +19,7 @@
 #include "bk/registry.h"
 #include "bk/timer.h"
 #include "files.h"
+#include "launch_checks.h"
 
 namespace bk {
 namespace {
@@ -68,16 +69,18 @@ double median(std::vector<double> values) {
 }
 
 // The iteration path: prepare once, then --warmup untimed and --iters timed iterations, each a reset (restore and
-// poison, outside the timer) and the op body (inside it). The device timer times the op body alone, and the host
-// wall clock the same span from the host, device wait included (CONTEXT §7); each is the median over the timed
-// iterations. --selftest skip-op leaves the body out, so nothing is timed and timing keeps timer "none". Returns the
-// outputs of the last iteration, or nullopt when prepare or the body is not implemented.
-std::optional<std::vector<HostTensor>> iterate(Backend& backend, const Case& case_, const Variant& variant,
-                                               const std::vector<HostTensor>& inputs, const RunArgs& args,
-                                               const Runner& runner, Timing& timing) {
+// poison, outside the timer), the op body (inside it) and the checks after the launch (outside it, and outside the
+// host wall clock: LaunchChecks). The device timer times the op body alone, and the host wall clock the same span
+// from the host, device wait included (CONTEXT §7); each is the median over the timed iterations. --selftest skip-op
+// leaves the body out, so nothing is timed, timing keeps timer "none", and the guards are checked once, after the
+// last reset. Returns the outputs to write, or nullopt when prepare or the body is not implemented.
+std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Variant& variant,
+                                  const std::vector<HostTensor>& inputs, const RunArgs& args, const Runner& runner,
+                                  Timing& timing) {
   const std::unique_ptr<Iterations> device = backend.open_iterations(case_, variant, inputs);
   if (device->prepare() == Status::NotImplemented) return std::nullopt;
   const bool skip_op = args.selftest == Selftest::SkipOp;
+  LaunchChecks checks(case_, variant);
   std::vector<double> wall_ms;
   const int64_t count = int64_t{args.warmup} + args.iters;
   for (int64_t i = 0; i < count; ++i) {
@@ -87,16 +90,20 @@ std::optional<std::vector<HostTensor>> iterate(Backend& backend, const Case& cas
     const Status status = device->body();
     const auto stop = std::chrono::steady_clock::now();
     if (status == Status::NotImplemented) return std::nullopt;
-    if (i < args.warmup) continue;
-    timing.iters_ms.push_back(device->device_ms());
-    wall_ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+    if (i >= args.warmup) {
+      timing.iters_ms.push_back(device->device_ms());
+      wall_ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+    }
+    checks.after_launch(*device, i + 1);
   }
-  if (!skip_op) {
+  if (skip_op) {
+    checks.after_reset(*device);
+  } else {
     timing.timer = runner.device_timer;
     timing.median_ms = median(timing.iters_ms);
     timing.host_wall_ms = median(wall_ms);
   }
-  return device->outputs();
+  return checks.take();
 }
 
 int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner& runner, Backend& backend) {
@@ -127,11 +134,16 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   }
 
   // The outputs of this run are deleted first (CONTEXT §7): timing.json, the mark of a complete run, before
-  // anything can fail, then the outputs the manifest names, so that no file of an earlier run survives a failure.
+  // anything can fail, then the outputs the manifest names and their envelope files (written by a nondeterministic
+  // kernel's run only, deleted by every run), so that no file of an earlier run survives a failure.
   const std::filesystem::path timing_file = args.out_dir / "timing.json";
   remove_file_if_present(timing_file);
   const Case case_ = Case::read(args.case_dir, args.op);
-  for (const ExpectedEntry& entry : case_.expected()) remove_file_if_present(args.out_dir / (entry.name + ".npy"));
+  for (const ExpectedEntry& entry : case_.expected()) {
+    for (const char* suffix : {".npy", ".min.npy", ".max.npy"}) {
+      remove_file_if_present(args.out_dir / (entry.name + suffix));
+    }
+  }
 
   // Every file is checked before the device is opened. Only a direct passthrough run reads expected values: under
   // --selftest skip-op the body that would write them is left out.
@@ -146,21 +158,25 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   timing.variant = found->variant;
   timing.case_name = case_.name();
   timing.warmup = args.warmup;
-  std::vector<HostTensor> outputs;
+  RunOutputs outputs;
   if (iterated) {
-    std::optional<std::vector<HostTensor>> last = iterate(backend, case_, *found, inputs, args, runner, timing);
-    if (!last) {  // nothing is written: the device is closed and the outputs of this run were deleted above
+    std::optional<RunOutputs> written = iterate(backend, case_, *found, inputs, args, runner, timing);
+    if (!written) {  // nothing is written: the device is closed and the outputs of this run were deleted above
       print_not_implemented(*found);
       return 2;
     }
-    outputs = std::move(*last);
+    outputs = std::move(*written);
   } else {
-    outputs = backend.run_direct(case_, found->kind, inputs, expected);
+    outputs.last = backend.run_direct(case_, found->kind, inputs, expected);
   }
 
   std::filesystem::create_directories(args.out_dir);
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    write_npy_f32(args.out_dir / (case_.expected()[i].name + ".npy"), outputs[i]);
+  for (size_t i = 0; i < outputs.last.size(); ++i) {
+    write_npy_f32(args.out_dir / (case_.expected()[i].name + ".npy"), outputs.last[i]);
+  }
+  for (size_t i = 0; i < outputs.min.size(); ++i) {
+    write_npy_f32(args.out_dir / (case_.expected()[i].name + ".min.npy"), outputs.min[i]);
+    write_npy_f32(args.out_dir / (case_.expected()[i].name + ".max.npy"), outputs.max[i]);
   }
   write_timing_json(timing_file, timing);
   return 0;
