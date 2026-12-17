@@ -23,7 +23,7 @@
      - Vulkan: 디스패치를 몇 번으로 나눌지, 배리어를 어디에 둘지, 워크그룹 크기
      - TT: CB 크기, 코어 범위, 런타임 인자, 커널 배치
    - **예외는 `op00_saxpy` 하나입니다.** 하네스 점검용 op이며 학습 대상이 아닙니다. 세 백엔드 모두 에이전트가 커널과 호스트 설정까지 씁니다(§5).
-2. **허용 오차 값을 확정하지 않습니다.** `tests/tolerances.py`의 `PROVISIONAL` 블록 안에만 임시값을 두고, 값마다 근거를 주석으로 적어 보고합니다.
+2. **허용 오차 값을 확정하지 않습니다.** 커널 출력과 기대 출력을 비교하는 임시값은 `tests/tolerances.py`의 `PROVISIONAL` 블록 안에만 두고, 레퍼런스 쪽 검사(수치 미분 검사, PyTorch 대조, fp32 기대 출력 검사)의 한도는 `ref/provisional.py` 한 파일에만 둡니다. 둘 다 임시값입니다. 값마다 근거와, 그 근거를 다시 내는 명령(근거가 산술이면 그 식)을 주석으로 적어 보고합니다.
 3. **아래 미정 사항은 결정하지 않습니다.** 하네스는 이 사항들을 인자로 받게 만듭니다.
    - 학습 배치 크기: 100과 128 모두 덤프할 수 있어야 합니다.
    - CUDA 순전파 GEMM의 경계 처리 방식(패딩 또는 경계 가드)
@@ -60,7 +60,7 @@
 basic-kernels/
 ├── context.md                # this file (read-only)
 ├── README.md                 # stub: one-paragraph description, build, layout
-├── THIRD_PARTY_NOTICES.md    # MIT notices for copied code
+├── THIRD_PARTY_NOTICES.md    # MIT notices for copied code, MNIST source (not redistributed)
 ├── CMakeLists.txt            # options: BK_CUDA, BK_VULKAN, BK_TT (all OFF by default)
 ├── CMakePresets.json         # presets: ref-only, cuda, vulkan, tt, all
 ├── pyproject.toml            # uv env for ref/ and tests/
@@ -68,12 +68,13 @@ basic-kernels/
 ├── .github/workflows/ref.yml # CPU-only: S1-S3 checks
 ├── cmake/                    # glslc rule, TT-Metalium lookup
 ├── third_party/cnpy/         # .npy read/write for C++ (vendored, MIT)
-├── dataset/                  # MNIST .gz copied from the book repo
+├── dataset/                  # MNIST .gz fetched by scripts/fetch_mnist.sh, gitignored
 ├── ref/
 │   ├── dlfs/                 # copied from the book repo common/, provenance header
 │   ├── model.py              # SimpleConvNet + ChannelBatchNorm after Conv1
 │   ├── gradcheck.py          # numerical vs analytic backward, float64
 │   ├── crosscheck_torch.py   # independent oracle, float64
+│   ├── provisional.py        # limits of the reference-side checks (provisional)
 │   ├── case_spec.py          # op -> list of cases (shapes, params), batch as argument
 │   └── dump.py               # fixed seed -> cases/
 ├── cases/                    # generated, gitignored
@@ -102,7 +103,7 @@ basic-kernels/
 - 커밋: `4fafa7151783f31c9ebc8fb24a4193dfb0e0a2ec` (MIT, Copyright (c) 2016 Koki Saitoh)
 - 복사 대상: `common/`의 `layers.py`, `functions.py`, `optimizer.py`, `util.py`, `gradient.py` → `ref/dlfs/`
 - 복사한 파일 머리에 저장소 URL, 커밋, 수정 목록을 적고, MIT 고지는 `THIRD_PARTY_NOTICES.md`에 둡니다.
-- MNIST는 책 저장소 `dataset/`의 .gz 네 개를 복사합니다. 책의 로더는 파일이 있으면 내려받기를 건너뛰고 같은 폴더에 `mnist.pkl` 캐시를 씁니다. 캐시는 gitignore에 넣습니다.
+- MNIST는 책 저장소 `dataset/`의 .gz 네 개를 쓰되 커밋하지 않습니다(재배포하지 않음). `scripts/fetch_mnist.sh`가 위 커밋에서 `dataset/`으로 받아 SHA-256을 확인합니다. `THIRD_PARTY_NOTICES.md`의 MNIST 항목에는 재배포하지 않는다는 것과 출처 URL을 적습니다. 책의 로더는 파일이 있으면 내려받기를 건너뛰고 같은 폴더에 `mnist.pkl` 캐시를 씁니다. `dataset/`의 .gz와 캐시는 gitignore에 넣습니다.
 
 **책 코드에서 보존할 의미** (바꾸지 말고 그대로 재현합니다)
 
@@ -162,12 +163,17 @@ basic-kernels/
 - 케이스는 모델 모양에서 뽑습니다. 배치 B는 인자입니다.
   - saxpy: 길이 N인 x, y와 스칼라 a. 타이머 점검용으로 크기 두 가지(N, 4N)
   - ReLU: (B,30,24,24), (B,100)
-  - BN: (B,30,24,24)
+  - BN: (B,30,24,24). 입력 분포에 따라 온순(`benign_b<B>`)과 스트레스(`stress_b<B>`) 두 케이스
+  - `op03_bias_grad`: dout(B·576×30), dout(B×100), dout(B×10)을 축 0으로 더한 열별 합 db (30), (100), (10)
   - softmax+CE: 로짓 (B,10), 레이블은 정수 (B,)
-  - `op04_gemm_tn`: Xᵀ(4320×B)·dY(B×100), colᵀ(25×B·576)·dout(B·576×30)
-  - `op04_gemm_nt`: dY(B×100)·W2ᵀ(100×4320), dY(B×10)·W3ᵀ
-  - im2col/col2im: x (B,1,28,28), 필터 5×5
+  - `op04_gemm_tn`: a=X(B×4320), b=dY(B×100) → c=Xᵀ·dY(4320×100); a=col(B·576×25), b=dout(B·576×30) → c=colᵀ·dout(25×30)
+  - `op04_gemm_nt`: a=dY(B×100), b=W2(4320×100) → c=dY·W2ᵀ(B×4320); a=dY(B×10), b=W3(100×10) → c=dY·W3ᵀ(B×100)
+  - im2col: x (B,1,28,28), 필터 5×5
+  - col2im: dcol(B·576×25) → dx (B,1,28,28), 필터 5×5; Pool1 역전파 모양 dcol(B·144×120) → dx (B,30,24,24), 필터 2×2, stride 2
   - Adam: 모델의 모든 파라미터 모양
+  - `int_gemm_nn`: a=col(B·576×25), b=col_W(25×30) → c=col·col_W(B·576×30)(conv 순전파 곱); a=X(B×4320), b=W2(4320×100) → c=X·W2(B×100); a=X(B×100), b=W3(100×10) → c=X·W3(B×10)
+  - `int_bias_add`: (B·576×30), (B×100), (B×10)에 bias 더하기
+  - `int_maxpool_fwd`, `int_maxpool_bwd`: x (B,30,24,24), 창 2×2, stride 2. 최댓값이 동점인 창 포함
 - 성능 측정용 큰 케이스는 사람이 나중에 spec에 추가합니다. 추가하기 쉬운 구조로만 만들어 둡니다.
 - 경로는 `cases/<op>/<case>/`이고, `manifest.json` 형식은 아래와 같습니다.
   ```json
@@ -180,9 +186,22 @@ basic-kernels/
     "params":   {}
   }
   ```
+- **manifest 키**는 위 8개(`op`, `case`, `seed`, `ref_commit`, `layout`, `inputs`, `expected`, `params`)뿐입니다. `python -m ref.dump --check`(`ref/dump_check.py`)는 그 밖의 키를 위반으로 보고하고, 러너 쪽 manifest 파서도 그 밖의 키를 오류로 거부해야 합니다. 덤프 환경(Python·numpy 버전, BLAS 종류·버전 등)은 케이스마다 적지 않고 `cases/` 맨 위의 `environment.json` 한 파일에 적습니다.
+- **텐서 이름**은 op마다 고정이고 그 op의 모든 케이스에서 같습니다. GEMM op(`op04_gemm_tn`, `op04_gemm_nt`, `int_gemm_nn`)만 일반 이름 a, b, c를 씁니다. 나머지 op는 레퍼런스 호출에서 책 코드가 쓰는 이름(x, out, dout, dx, gamma, dcol 등)을 쓰되, BN의 배치 통계는 mean·var, Adam은 p·g·m·v, saxpy는 x·y입니다. 이름 규칙과 케이스 이름 규칙은 `ref/case_spec.py` docstring에, op별 이름은 그 파일의 케이스 정의와 `python -m ref.dump --check` 출력의 표 2(Inputs and outputs per op)에 있습니다.
+- **제자리 텐서**: `inputs`와 `expected`에 같은 이름이 있으면 커널은 그 버퍼를 읽고 같은 버퍼에 덮어씁니다(saxpy y, Adam p·m·v).
 - **입력**은 float32로 저장합니다. 레퍼런스는 그 값을 float64로 올려서 계산합니다.
 - **기대 출력**은 두 벌입니다. `fp64`는 float64 레퍼런스 결과, `fp32`는 같은 레퍼런스를 float32로 돌린 결과입니다. 두 벌을 두면 정밀도 오차와 알고리즘 오차를 구분할 수 있습니다.
 - **결정성**: 같은 시드로 다시 덤프하면 모든 파일의 해시가 같아야 합니다.
+- **op별 계약**: manifest에 드러나지 않지만 커널이 지켜야 할 것의 주요 항목입니다. 전체 목록(im2col/col2im의 행·열 순서, params에 없는 책 수식의 상수 등)은 `ref/dump.py` 모듈 docstring의 "Contract notes"에, 자세한 내용은 `ref/case_spec.py`에 있습니다.
+  - 4차원 텐서는 NCHW, 2차원 텐서는 책의 `np.dot`이 보는 행 우선 행렬이고, Pool1 모양 col2im의 dcol(B·144×120)은 행이 (n, h, w) 순서의 창, 열이 (채널, 창 행, 창 열) 순서입니다. (B·576×30) 텐서는 NCHW 텐서를 NHWC로 바꿔 행으로 펼친 것으로 행 (n·24 + h)·24 + w가 NCHW의 [n, :, h, w], 열이 채널인데, 케이스에서는 이 텐서가 4차원 텐서와 이어지지 않아(입력을 행렬로 바로 뽑음) 이 순서를 검사하지 못하므로 통합 학습을 위한 계약입니다.
+  - `op01_relu_bwd`는 책의 마스크(x <= 0)대로 x = 0인 위치의 기울기도 0으로 둡니다.
+  - BN(`op03_bn_fwd`, `op03_bn_bwd`)의 온순·스트레스 케이스는 둘 다 fp64 기대 출력으로 판정합니다.
+  - BN 케이스의 x는 사람이 결정한 대로 정확한 격자 위에 두어서, 채널의 float32 합이 어떤 순서로 더해도 정확합니다. 그 대가로 올바른 Welford 방식 커널이 불합격할 수 있고, `op03_bn_bwd`가 주어진 통계 대신 x에서 통계를 다시 계산해도 가려낼 수 없으며, 스트레스 케이스는 B ≤ 148까지만 만들 수 있습니다.
+  - `op03_bn_fwd`는 out과 채널별 mean, var를 내보냅니다. var는 편향 분산이고 ε을 더하기 전 값입니다.
+  - `op03_bn_bwd`는 x, gamma, dout, mean, var를 받고, 주어진 mean·var를 통계로 쓰며 x에서 다시 계산하지 않습니다(std = sqrt(var + 1e-6)).
+  - GEMM: `op04_gemm_tn`은 c = aᵀ·b, `op04_gemm_nt`는 c = a·bᵀ, `int_gemm_nn`은 c = a·b입니다. a, b는 모델이 저장한 모양 그대로이고, 전치해서 쓰는 피연산자도 전치해 저장하지 않습니다.
+  - `int_maxpool_bwd`는 책과 같이 창마다 dout 값 하나를 그 창의 첫 최댓값 위치(창 안의 행 우선 순서, `np.argmax`)에만 보내고, 창의 다른 위치는 0입니다. 최댓값이 동점인 창에서도 같습니다.
+  - Adam의 `params`는 `lr_t`, `beta1`, `beta2`, `one_minus_beta1`, `one_minus_beta2`입니다. 커널은 `lr_t`, `one_minus_beta1`, `one_minus_beta2`를 float32로 주어진 그대로 쓰고, `beta1`·`beta2`에서 다시 계산하지 않습니다.
 
 ## 7. 러너 규약
 
