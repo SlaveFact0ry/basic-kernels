@@ -29,6 +29,17 @@ cmake --build --preset <preset>
 Runners are written to `build/<preset>/bin/`. Machine-specific paths come from environment variables or CMake cache
 variables (for example `TT_METAL_HOME` for the `tt` preset), never from committed files.
 
+## CPU-only checks
+
+```bash
+uv sync --locked
+uv run python -m ref.dump --batch 100 --batch 128   # writes cases/
+uv run pytest --backends=fake
+```
+
+By default `pytest` tests the runners `cuda,vk,tt` and a missing runner is a failure; `--backends=fake` uses the
+NumPy fake runner (`tests/fake_runner.py`) instead.
+
 ## Layout
 
 ```text
@@ -49,6 +60,7 @@ basic-kernels/
 │   ├── model.py              # SimpleConvNet + ChannelBatchNorm after Conv1
 │   ├── gradcheck.py          # numerical vs analytic backward, float64
 │   ├── crosscheck_torch.py   # independent oracle, float64
+│   ├── provisional.py        # limits of the reference-side checks (provisional)
 │   ├── case_spec.py          # op -> list of cases (shapes, params), batch as argument
 │   └── dump.py               # fixed seed -> cases/
 ├── cases/                    # generated, gitignored

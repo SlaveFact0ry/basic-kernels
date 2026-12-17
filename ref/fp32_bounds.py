@@ -10,11 +10,11 @@ element by element.
 
 The model. Every float32 +, -, *, / and sqrt is correctly rounded: it returns v (1 + d) with |d| <= u =
 2**-24, v the exact result of the operation on its (computed) operands. NumPy's float32 exp and log are
-vectorised approximations, not correctly rounded; their error is taken as at most PROVISIONAL "exp" and
-"log" times u |v|. To first order, an output's error is the sum over the run's roundings r of c_r d_r v_r,
-with c_r the output's sensitivity to the r-th computed value; this module evaluates the v_r and c_r in
-float64 from the stored inputs (and the fp64 outputs), following the reference's lines (named at each
-op), and bounds the sum in one of two ways:
+vectorised approximations, not correctly rounded; their error is taken as at most FP32_BOUND "exp" and
+"log" (ref/provisional.py) times u |v|. To first order, an output's error is the sum over the run's
+roundings r of c_r d_r v_r, with c_r the output's sensitivity to the r-th computed value; this module
+evaluates the v_r and c_r in float64 from the stored inputs (and the fp64 outputs), following the
+reference's lines (named at each op), and bounds the sum in one of two ways:
 
 - worst case: u * sum |c_r v_r|. Used for the roundings that are few and fixed per element (an
   elementwise formula; the divisions and square roots that turn a channel's sums into statistics).
@@ -43,15 +43,17 @@ the float64 run's 1 - beta, the constants 1e-7 and 1e-6, BatchNorm's 2.0 / batch
 float64 run's by an amount the model adds exactly (|a32 - a| |x|, ...), or bounds by u times the value
 where the float64 value is not in the manifest (Adam's float64 lr_t, whose float32 rounding lr_t is).
 
-The bounds are first order: they leave out terms of order u**2 times the number of roundings, which the
-PROVISIONAL "slack" covers, and they assume that no float32 value underflows or overflows (true for the
-cases of ref/case_spec.py; a subnormal intermediate would make the bound too small, so the check would
-fail rather than pass).
+The bounds are first order: they leave out terms of order u**2 times the number of roundings, which
+FP32_BOUND "slack" (ref/provisional.py) covers, and they assume that no float32 value underflows or
+overflows (true for the cases of ref/case_spec.py; a subnormal intermediate would make the bound too
+small, so the check would fail rather than pass).
 
 Exact outputs (EXACT): the output is the input values moved, selected or zeroed (ReLU, im2col, max
 pooling, and col2im or max-pooling backward when the windows do not overlap, so that every output
 element is 0 + one value), or one correctly rounded operation on float32 operands (int_bias_add's
-x + b). In both cases the float32 run gives exactly float32(fp64): for one operation because float64
+x + b). Tied maxima in a pooling window (ref/case_spec.py's POOL_X) do not change this: both runs see
+the same float32 values, so np.argmax picks the same first maximum in both, and the gradient is moved,
+not divided. In both cases the float32 run gives exactly float32(fp64): for one operation because float64
 has at least 2 * 24 + 2 significand bits, so rounding to float64 first and then to float32 gives the
 correctly rounded float32 result (Figueroa, "When is double rounding innocuous?", SIGNUM Newsl. 30
 (1995)). The check then requires fp32 == float32(fp64) bit for bit.
@@ -62,19 +64,29 @@ not check that the computation is right: both files come from the same reference
 rests on S1 (the gradient check, the PyTorch cross-check, the upstream bit comparison). And it cannot
 see what is smaller than the bound:
 - a change of algorithm whose effect stays within the float32 error of the reference. The bound of
-  BatchNorm's channels with large |mean| / std is dominated by the error of the float32 mean (see
-  _BatchStats): about lambda u (|m| / sd) sqrt(n / 3) times |gamma| in out, which for |m| / sd = 200
-  and n = 128 * 576 is 1.5e-2 |gamma|, so a relative change in those channels' out below roughly
-  2e-3 of the output's scale is not visible there. dgamma's bound in those channels is |dbeta| / sd
-  times the same mean error, lambda u (|m| / sd) sqrt(n / 3) |dbeta|, and |dbeta| and |dgamma| are
-  both of order sqrt(n): of order 1e-2 of dgamma there. At B = 128 a float32 BatchNorm with the
-  unbiased variance, or with epsilon 0 or 1e-5 instead of 1e-6, stays within the out bound, while a
-  one-pass variance, global statistics or a missing gamma fail it (tests/test_dump.py,
-  test_bn_bound_cannot_tell_some_wrong_batchnorms_from_rounding). The report's table shows, per
+  BatchNorm's forward outputs in the channels with large |mean| / std is dominated by the error of
+  the float32 mean (see _batch_statistics): about lambda u (|m| / sd) sqrt(n / 3) times |gamma| in
+  out, which for |m| / sd = 45 (the stress case's largest, ref/case_spec.py) and n = 128 * 576 is
+  3.4e-3 |gamma|, so a change of out in those channels below about that is not visible there. (The
+  backward pass takes mean and var as inputs, so its bounds carry no error of the statistics.) For the
+  wrong float32 BatchNorm forward passes that `python -m tests.fp32_candidates` measures, its "÷ bound"
+  column (per output) shows, at B = 100 and 128, which bound catches which (tests/test_fp32_candidates.py,
+  test_bn_bound_cannot_tell_some_wrong_batchnorms_from_rounding):
+  - out's bound catches epsilon 1e-5, epsilon 0 (benign case only), the one-pass variance with
+    sequential sums (stress), statistics over all channels or per feature, a missing gamma and a missing
+    mean subtraction; it lets through the unbiased variance, a var output with epsilon added, and in the
+    stress case epsilon 0 and the one-pass variance with pairwise sums;
+  - var's bound catches the one-pass variance with sequential sums (stress), with pairwise sums only
+    marginally (÷ bound 1.1 to 2.2 at B = 100 and 128 over seeds 0 to 4, `python -m tests.fp32_candidates --op op03_bn_fwd --seed 0 --seed 1 --seed 2 --seed 3 --seed 4`), a var
+    output with epsilon added (benign only) and statistics over all channels or per feature; it lets
+    through the unbiased variance;
+  - mean's bound catches only statistics over all channels: every other one leaves mean exact.
+  So no bound tells the unbiased variance from rounding, nor, in the stress case, epsilon 0 or a var
+  output with epsilon added. (In the benign case a one-pass variance is exact, the sums being exact.)
+  The report's table shows, per
   output, "its bound" (the loosest elements' bound relative to the output's largest value) and the
   minimum and median of bound / |fp64| over the elements: a relative change below the minimum is
-  visible at no element (a change of dgamma by 1e-4 is not visible), one below the median is not
-  visible at a typical element;
+  visible at no element, one below the median is not visible at a typical element;
 - whether an fp32 file was computed in float32 at all: the fp64 result rounded to float32 differs
   from fp64 by at most u |fp64|, which every bound allows (and, for EXACT outputs, is the required
   value), so a file cast from fp64 passes. test_fp32_files_are_not_rounded_float64_results in
@@ -86,31 +98,13 @@ import sys
 
 import numpy as np
 
+from ref import provisional
 from ref.dlfs.optimizer import Adam
 
 U = 2.0**-24  # unit roundoff of float32 (round to nearest)
 
-# Tolerance-like values of the bound. PROVISIONAL (CONTEXT §1.2): reported with S2, not final, and
-# separate from the kernel tolerances in tests/tolerances.py.
-PROVISIONAL = {
-    # Multiplier of the probabilistic bound: under the model above, one element exceeds it with
-    # probability at most 2 exp(-lambda**2 / 2) = 2.5e-14 for 8, so even a union bound over the 4.1e7
-    # expected-output elements of the B = 100 and 128 dump stays at 1e-6. A larger lambda only makes
-    # the check blind to larger errors; a smaller one makes a correct float32 run fail now and then.
-    "lambda": 8.0,
-    # Error of NumPy's float32 exp and log in units of u |result|: they are vectorised approximations,
-    # not correctly rounded. Measured by `python -m ref.fp32_bounds` over every float32 input of the
-    # ranges the softmax uses (EXP_LOG_RANGES: exp on [-87.3, 0], where the result is a normal float32;
-    # log on [1e-7, 2]) against float64 exp and log, with this machine's NumPy 2.5 (AVX2 code): exp at
-    # most 3.57 u (2.54 ULP), log at most 4.58 u (3.83 ULP). 6 and 8 allow about 1.7 times these;
-    # another NumPy or CPU may run other code, which the same command measures.
-    "exp": 6.0,
-    "log": 8.0,
-    # The bounds are first order; the left-out second-order terms are below (number of roundings)
-    # * u = 2e-6 of the bound, and the float64 run's own error about 2**-29 of it. 1.001 covers both
-    # and nothing else (a rounding the model misses is not covered).
-    "slack": 1.001,
-}
+# The bound's tolerance-like parameters (lambda, exp, log, slack) are provisional (CONTEXT §1.2) and kept
+# with their basis in ref/provisional.py (FP32_BOUND), not here.
 
 # Constants of the book's formulas that the float32 run rounds to float32 (not params; ref/case_spec.py).
 ADAM_EPS = Adam().eps  # 1e-7, Adam.__init__'s default, which the reference uses
@@ -143,7 +137,7 @@ def _accumulation(terms, axis=0, rounded=False, local=None):
     if local is not None:
         worst = worst + np.sum(local[0], axis=axis)
         squares = squares + np.sum(local[1], axis=axis)
-    return np.minimum(worst, PROVISIONAL["lambda"] * np.sqrt(squares))
+    return np.minimum(worst, provisional.FP32_BOUND["lambda"] * np.sqrt(squares))
 
 
 def _gemm(a, b):
@@ -162,7 +156,7 @@ def _gemm(a, b):
         partial = np.cumsum(a.T[start:stop, :, None] * b[start:stop, None, :], axis=0) + carry
         squares += np.sum(np.square(partial), axis=0)
         carry = partial[-1]
-    return np.minimum(worst, PROVISIONAL["lambda"] * np.sqrt(squares))
+    return np.minimum(worst, provisional.FP32_BOUND["lambda"] * np.sqrt(squares))
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -237,14 +231,14 @@ def _softmax_ce(inputs, params, fp64):
     y = e / s
     rows = np.arange(batch)
 
-    bound_e = e * (np.abs(xs) + PROVISIONAL["exp"])
+    bound_e = e * (np.abs(xs) + provisional.FP32_BOUND["exp"])
     bound_s = _accumulation(e, axis=1)[:, None] + np.sum(bound_e, axis=1, keepdims=True)
     bound_y = y + bound_e / s + y * bound_s / s
 
     z = y[rows, t] + CE_DELTA
     logs = np.log(z)
     bound_z = bound_y[rows, t] + z + abs(_f32(CE_DELTA) - CE_DELTA) / U
-    bound_logs = bound_z / z + PROVISIONAL["log"] * np.abs(logs)
+    bound_logs = bound_z / z + provisional.FP32_BOUND["log"] * np.abs(logs)
     loss = fp64["loss"]
     bound_loss = (_accumulation(logs) + np.sum(bound_logs)) / batch + np.abs(loss)
 
@@ -264,70 +258,108 @@ def _bn_nchw(rows, shape):
     return rows.reshape(n, h, w, c).transpose(0, 3, 1, 2)
 
 
-class _BatchStats:
-    """ChannelBatchNorm's forward statistics of x (N, C, H, W) in float64, and bounds on the errors of
-    the float32 run's mu and std, per channel.
+class _Statistics:
+    """ChannelBatchNorm's per-channel statistics for x (N, C, H, W), in float64, and bounds on the float32
+    run's errors in them (absolute, not divided by u), per channel: mu, var and std = sqrt(var + 1e-6),
+    with xc = X - mu and xn = xc / std over the channel's n = N*H*W rows X.
 
-    The float32 run (ChannelBatchNorm.__forward, train_flg=True) computes, per channel over its
-    n = N*H*W values X_k:
+    std's error: the + 1e-6 rounding (and float32(1e-6) for 1e-6) and var's error, both through
+    d std / d var = 1 / (2 std), and the sqrt rounding.
+    """
+
+    def __init__(self, x, mu, var, mu_err, var_err):
+        self.shape = x.shape
+        rows = _bn_rows(x)
+        self.n = rows.shape[0]
+        self.mu, self.var = mu, var
+        self.xc = rows - mu
+        self.std = np.sqrt(var + BN_EPS)
+        self.xn = self.xc / self.std
+        self.mu_err, self.var_err = mu_err, var_err
+        eps_err = abs(_f32(BN_EPS) - BN_EPS)
+        self.std_err = U * self.std + (var_err + U * (var + BN_EPS) + eps_err) / (2 * self.std)
+
+
+def _batch_statistics(x):
+    """_Statistics of the batch x itself, as ChannelBatchNorm.__forward (train_flg=True) computes them.
+
+    The float32 run computes, per channel over its n = N*H*W values X_k:
         mu = sum_k X_k / n          (x.mean: a sum in index order, then one division)
         xc = X - mu                 var = sum_k xc_k**2 / n          std = sqrt(var + 1e-6)
 
     Error of mu: the sum's roundings are an accumulation of the X_k. For a channel with mean m and
     standard deviation sd, |m| >> sd, the partial sums grow like k m, so sum_k s_k**2 = m**2 n**3 / 3 and
     the probabilistic term is lambda u |m| sqrt(n / 3) (the worst case u sum|X| = u n |m| is larger). The
-    rounding errors are independent here (the X_k vary by sd, more than the partial sum's ULP), so the
-    float32 mean is off by about u |m| sqrt(n) / 3 (one standard deviation, d uniform on [-u, u]), and
-    every xc_k of the channel by the same amount: relative to sd, u (|m| / sd) sqrt(n) / 3, which is
-    1.1e-3 for |m| / sd = 200 (ref/case_spec.py's BN_X draws 50 to 200 for a third of the channels)
-    and n = 128 * 576, and grows with both. out moves by gamma / sd times that (d out / d mu =
-    -gamma / std), dgamma by |dbeta| / sd times it. The bound allows lambda sqrt(3) = 13.9 times
-    that standard deviation.
+    rounding errors are independent, with mean zero, as long as the X_k vary by more than the partial
+    sums' ULP, at most 2 u n |m|. That holds for sure while |m| / sd is below 1 / (2 u n) (114 at
+    n = 128 * 576), a conservative limit: the roundings become biased, and the error grows like n rather
+    than sqrt(n), only somewhat higher (several times this limit, as observed), but the model does not
+    know where, so beyond the limit it gives no bound: such a case raises ModelError. Within it the
+    float32 mean is off by about u |m| sqrt(n) / 3 (one standard deviation, d
+    uniform on [-u, u]), and every xc_k of the channel by the same amount: relative to sd,
+    u (|m| / sd) sqrt(n) / 3, which is 2.4e-4 for |m| / sd = 45 (the stress case's largest,
+    ref/case_spec.py) and n = 128 * 576, and grows with both. (On the stress case's grid the sums are
+    exact, so the actual error is 0 there; the bound does not assume that.) out moves by gamma / sd
+    times that (d out / d mu = -gamma / std). The bound allows lambda sqrt(3) = 13.9 times that
+    standard deviation. The forward
+    pass's output mean is this mu (ChannelBatchNorm with momentum 0 returns it unchanged,
+    ref/case_spec.py), so mu's bound is also mean's.
 
     Error of var: xc enters squared, so mu's error changes var only in second order (sum_k xc_k = 0):
-    by mu_err**2, added here; the roundings of xc_k, xc_k**2, the sum and the division make the rest.
-    std: the + 1e-6 and sqrt roundings and var's error / (2 std).
+    by mu_err**2, added here; the roundings of xc_k (2 q_k in q_k = xc_k**2), of q_k itself, the sum of
+    the q_k (an accumulation) and the division make the rest. This is also the bound of the output var.
+    Where |m| / sd is large, the mu_err**2 term can be a large part of the var bound, while the square
+    of mu's actual error is typically 13.9**2 = 190 times smaller than that term (the probabilistic
+    bound on mu's error allows 13.9 standard deviations); so the var bound is looser in those channels
+    than in the others.
     """
+    rows = _bn_rows(x)
+    n = rows.shape[0]
+    mu = np.mean(rows, axis=0)
+    q = np.square(rows - mu)
+    var = np.mean(q, axis=0)
+    biased = 2 * U * n * np.abs(mu) >= np.sqrt(var)
+    if biased.any():
+        raise ModelError(f"BatchNorm channel {int(np.argmax(biased))}: |mean| / std is beyond 1 / (2 u n), where "
+                         "a float32 sum's roundings are biased and the model has no bound")
+    mu_err = U * (_accumulation(rows) / n + np.abs(mu))
+    var_sum = _accumulation(q, local=(3 * q, 5 * np.square(q)))
+    var_err = U * (var_sum / n + var) + np.square(mu_err)
+    return _Statistics(x, mu, var, mu_err, var_err)
 
-    def __init__(self, x):
-        self.shape = x.shape
-        rows = _bn_rows(x)
-        self.n = rows.shape[0]
-        self.mu = np.mean(rows, axis=0)
-        self.xc = rows - self.mu
-        q = np.square(self.xc)
-        self.var = np.mean(q, axis=0)
-        self.std = np.sqrt(self.var + BN_EPS)
-        self.xn = self.xc / self.std
 
-        # Bounds on the float32 run's mu and std errors (absolute, not divided by u).
-        self.mu_err = U * (_accumulation(rows) / self.n + np.abs(self.mu))
-        # xc_k rounding (2 q_k in q) and q_k's own rounding, then the sum.
-        var_sum = _accumulation(q, local=(3 * q, 5 * np.square(q)))
-        var_err = U * (var_sum / self.n + self.var) + np.square(self.mu_err)
-        eps_err = abs(_f32(BN_EPS) - BN_EPS)
-        self.std_err = U * self.std + (var_err + U * (self.var + BN_EPS) + eps_err) / (2 * self.std)
+def _supplied_statistics(x, mean, var):
+    """_Statistics with mean and var given as inputs (op03_bn_bwd): both runs use the same float32
+    values (raised exactly to float64 in the fp64 run), so mu and var have no error; only std's
+    + 1e-6 and sqrt roundings remain. The float32 run's xc = x - mean is rounded per element, which
+    _bn_bwd counts with the other per-element roundings."""
+    zero = np.zeros_like(mean)
+    return _Statistics(x, mean, var, zero, zero)
 
 
 def _bn_fwd(inputs, params, fp64):
     """out = gamma * xn + beta, xn = xc / std (ChannelBatchNorm.__forward). Per element: xc_k, xn_k,
     gamma * xn_k and + beta are rounded; mu's and std's errors are common to the channel:
-    d out / d mu = -gamma / std, d out / d std = -gamma xn / std."""
-    stats = _BatchStats(inputs["x"])
+    d out / d mu = -gamma / std, d out / d std = -gamma xn / std. mean and var: mu's and var's bounds
+    (_batch_statistics)."""
+    stats = _batch_statistics(inputs["x"])
     gamma = inputs["gamma"]
     g_xn = np.abs(gamma * stats.xn)
     out = _bn_rows(fp64["out"])
     bound = (np.abs(gamma) / stats.std * stats.mu_err + g_xn / stats.std * stats.std_err) / U \
         + 3 * g_xn + np.abs(out)
-    return {"out": _bn_nchw(bound, stats.shape)}
+    return {"out": _bn_nchw(bound, stats.shape), "mean": stats.mu_err / U, "var": stats.var_err / U}
 
 
 def _bn_bwd(inputs, params, fp64):
-    """ChannelBatchNorm.__backward after __forward, per channel over its n rows (D = dout's rows):
+    """ChannelBatchNorm.__backward with the given mean and var (ref/case_spec.py sets up xc = x - mean,
+    std = sqrt(var + 1e-6), xn = xc / std from them), per channel over its n rows (D = dout's rows):
         dbeta = sum D                     dgamma = sum xn * D
         a = gamma * D   b = a / std   G = sum (a * xc) / (std * std)   dvar = -G / (2 std)
         dxc = b + (2.0 / n) * xc * dvar   dmu = sum dxc   dx = dxc - dmu / n
 
+    The statistics are inputs (_supplied_statistics), so mu has no error and std only its own two
+    roundings; the general sensitivities to both are kept below (an error of mu enters with 0).
     Channel-common errors enter each output with the sensitivity derived by hand from these lines
     (first order, xc_k -> xc_k - e for an error e of mu, std -> std + e for an error of std):
     - mu: dgamma by -dbeta / std; dx_k by xc_k A / (n std**3), A = sum a (the shifts of xc cancel
@@ -339,7 +371,7 @@ def _bn_bwd(inputs, params, fp64):
     (2/n) xc_k, (.) dvar (3 |e2_k|, e2 = (2/n) xc dvar) and b + e2; on dx_k itself also dvar's
     division (|e2_k|), dmu / n and the final subtraction. The float32 run's 2.0 / n is float32(2/n).
     """
-    stats = _BatchStats(inputs["x"])
+    stats = _supplied_statistics(inputs["x"], inputs["mean"], inputs["var"])
     gamma = inputs["gamma"]
     rows, std, xc, xn = stats.n, stats.std, stats.xc, stats.xn
     D = _bn_rows(inputs["dout"])
@@ -380,18 +412,18 @@ def _bias_grad(inputs, params, fp64):
 
 
 def _gemm_tn(inputs, params, fp64):
-    """dW = x.T @ dout (BLAS)."""
-    return {"dW": _gemm(inputs["x"].T, inputs["dout"])}
+    """c = a.T @ b (BLAS)."""
+    return {"c": _gemm(inputs["a"].T, inputs["b"])}
 
 
 def _gemm_nt(inputs, params, fp64):
-    """dx = dout @ W.T (BLAS)."""
-    return {"dx": _gemm(inputs["dout"], inputs["W"].T)}
+    """c = a @ b.T (BLAS)."""
+    return {"c": _gemm(inputs["a"], inputs["b"].T)}
 
 
 def _gemm_nn(inputs, params, fp64):
-    """out = x @ W (BLAS)."""
-    return {"out": _gemm(inputs["x"], inputs["W"])}
+    """c = a @ b (BLAS)."""
+    return {"c": _gemm(inputs["a"], inputs["b"])}
 
 
 def _col2im(inputs, params, fp64):
@@ -418,12 +450,13 @@ def _col2im(inputs, params, fp64):
             count[window] += 1
     crop = (slice(None), slice(None), slice(pad, h + pad), slice(pad, w + pad))
     worst = np.maximum(count[crop] - 1, 0) * abs_sum[crop]
-    return {"dx": np.minimum(worst, PROVISIONAL["lambda"] * np.sqrt(squares[crop]))}
+    return {"dx": np.minimum(worst, provisional.FP32_BOUND["lambda"] * np.sqrt(squares[crop]))}
 
 
 def _maxpool_bwd(inputs, params, fp64):
-    """Pooling.backward: dout scattered to the argmax positions, then col2im. Without overlap every
-    element is 0 + one value (dout or 0): EXACT; the model has nothing for overlapping windows."""
+    """Pooling.backward: dout scattered to the argmax positions (the first maximum of each window, also
+    where maxima are tied), then col2im. Without overlap every element is 0 + one value (dout or 0):
+    EXACT; the model has nothing for overlapping windows."""
     if not _non_overlapping(params["pool_h"], params["pool_w"], params["stride"]):
         raise ModelError("overlapping pooling windows (stride < pool_h or pool_w): no error model")
     return {"dx": EXACT}
@@ -468,17 +501,18 @@ def bounds(op, inputs, params, fp64):
         if isinstance(value, str):
             result[name] = value
         else:
-            result[name] = PROVISIONAL["slack"] * U * np.asarray(value, dtype=np.float64)
+            result[name] = provisional.FP32_BOUND["slack"] * U * np.asarray(value, dtype=np.float64)
     if set(result) != set(fp64):
         raise ModelError(f"the model of {op} bounds {sorted(result)}, the case expects {sorted(fp64)}")
     return result
 
 
 # ---------------------------------------------------------------------------------------------------
-# The basis of PROVISIONAL "exp" and "log": `python -m ref.fp32_bounds` measures NumPy's float32 exp and
-# log over every float32 input of these ranges (sign, smallest and largest magnitude): the arguments
-# the softmax gives them, exp(x - max) <= 1 with a normal float32 result (exp(-87.3) = 1.2e-38 is just
-# above the smallest normal; the bounds assume no underflow), and log(y + 1e-7) of a probability.
+# The basis of FP32_BOUND "exp" and "log" (ref/provisional.py): `python -m ref.fp32_bounds` measures
+# NumPy's float32 exp and log over every float32 input of these ranges (sign, smallest and largest
+# magnitude): the arguments the softmax gives them, exp(x - max) <= 1 with a normal float32 result
+# (exp(-87.3) = 1.2e-38 is just above the smallest normal; the bounds assume no underflow), and
+# log(y + 1e-7) of a probability.
 EXP_LOG_RANGES = {"exp": (np.exp, -1, 0.0, 87.3), "log": (np.log, 1, 1e-7, 2.0)}
 
 
@@ -510,18 +544,20 @@ def max_error(name, low=None, high=None, block=1 << 24):
 
 
 def main(argv=None):
-    """Measure NumPy's float32 exp and log (EXP_LOG_RANGES) against PROVISIONAL; exit 1 if above it."""
+    """Measure NumPy's float32 exp and log (EXP_LOG_RANGES) against ref/provisional.py's FP32_BOUND; exit 1
+    if above it."""
     parser = argparse.ArgumentParser(prog="python -m ref.fp32_bounds", description=main.__doc__)
     parser.parse_args(argv)
     status = 0
     for name, (_, sign, low, high) in EXP_LOG_RANGES.items():
         in_u, in_ulp, count = max_error(name)
-        allowed = PROVISIONAL[name]
+        allowed = provisional.FP32_BOUND[name]
         verdict = "within" if in_u <= allowed else "ABOVE"
         status = status or int(in_u > allowed)
         first, last = (-high, -low) if sign < 0 else (low, high)
         print(f"{name} on [{first:g}, {last + 0.0:g}] ({count} float32 inputs): at most "
-              f"{in_u:.3f} u |{name}| ({in_ulp:.3f} ULP); PROVISIONAL[{name!r}] = {allowed:g} u: {verdict}")
+              f"{in_u:.3f} u |{name}| ({in_ulp:.3f} ULP); "
+              f"ref/provisional.py FP32_BOUND[{name!r}] = {allowed:g} u: {verdict}")
     return status
 
 

@@ -1,7 +1,8 @@
 """Tests for ref/case_spec.py (CONTEXT §5, §6, §1.3): the op table is §5's, every op has cases at any
 batch size and their shapes follow it (no batch size is built in), names are unique and safe as file
-names, the declared interface is what the reference computes and the model's shapes, and Adam's params
-are the scalars the float32 reference uses (decided 2026-12-16)."""
+names and fixed per op, the declared interface is what the reference computes and the model's shapes
+(the GEMM operands a, b, c per case), Adam's params are the scalars the float32 reference uses (decided
+2026-12-16), and BatchNorm's statistics are the layer's own (decided 2026-12-17)."""
 
 import json
 import math
@@ -48,8 +49,7 @@ def _tensors(case):
 
 
 def _draw(case, seed=0):
-    rng = np.random.default_rng(seed)
-    return {name: spec.draw(rng) for name, spec in case.inputs.items()}
+    return case.draw_inputs(np.random.default_rng(seed))
 
 
 def _as_float64(inputs):
@@ -100,18 +100,41 @@ def test_case_names_per_section6_and_q7_q8():
         "op01_relu_bwd": ["relu1", "relu2"],
         "op01_adam": ["W1", "b1", "gamma1", "beta1", "W2", "b2", "W3", "b3"],
         "op02_softmax_ce": ["model"],
-        "op03_bn_fwd": ["model"],
-        "op03_bn_bwd": ["model"],
+        "op03_bn_fwd": ["benign", "stress"],  # decided 2026-12-17 (condition A)
+        "op03_bn_bwd": ["benign", "stress"],
         "op03_bias_grad": ["conv1", "affine1", "affine2"],  # Q8
         "op04_gemm_tn": ["conv1", "affine1"],
         "op04_gemm_nt": ["affine1", "affine2"],
         "op05_im2col": ["model"],
         "op05_col2im": ["conv1", "pool1"],  # Q7: pool1 added
-        "int_gemm_nn": ["affine1", "affine2"],  # Q8
+        "int_gemm_nn": ["conv1", "affine1", "affine2"],  # Q8; conv1 added 2026-12-17
         "int_maxpool_fwd": ["model"],
         "int_maxpool_bwd": ["model"],
         "int_bias_add": ["conv1", "affine1", "affine2"],
     }
+
+
+# The interface of the ops whose tensor names the owner decided on 2026-12-17: (inputs, outputs).
+DECIDED_NAMES = {
+    "op03_bn_fwd": (["x", "gamma", "beta"], ["out", "mean", "var"]),
+    "op03_bn_bwd": (["x", "gamma", "dout", "mean", "var"], ["dx", "dgamma", "dbeta"]),
+    "op04_gemm_tn": (["a", "b"], ["c"]),
+    "op04_gemm_nt": (["a", "b"], ["c"]),
+    "int_gemm_nn": (["a", "b"], ["c"]),
+    "int_maxpool_fwd": (["x"], ["out"]),
+    "int_maxpool_bwd": (["x", "dout"], ["dx"]),
+}
+
+
+@pytest.mark.parametrize("op", SECTION5_OPS)
+def test_tensor_names_are_fixed_per_op(op):
+    """Every case of an op, at any batch size, has the same input and output names in the same order;
+    for the ops decided on 2026-12-17, the decided ones."""
+    names = {(tuple(case.inputs), tuple(case.expected)) for case in collect_cases(BATCHES)[op]}
+    assert len(names) == 1, names
+    if op in DECIDED_NAMES:
+        inputs, outputs = DECIDED_NAMES[op]
+        assert names == {(tuple(inputs), tuple(outputs))}
 
 
 @pytest.mark.parametrize("op", sorted(set(SECTION5_OPS) - BATCH_INDEPENDENT))
@@ -213,6 +236,90 @@ def test_distinct_values():
     assert np.array_equal(big.astype(np.float32), big) and np.unique(big).size == size
     with pytest.raises(ValueError):
         case_spec.Distinct().draw(np.random.default_rng(0), (2**24 + 1,))
+
+
+def _pool_windows(x, pool):
+    """x (N, C, H, W) as its pool x pool windows, one row per window in the C order of the pooling
+    output (n, c, i, j), the row in row-major window order."""
+    n, c, h, w = x.shape
+    return x.reshape(n, c, h // pool, pool, w // pool, pool).transpose(0, 1, 2, 4, 3, 5).reshape(-1, pool * pool)
+
+
+def test_tied_windows_plant_the_ties_in_every_period_th_window():
+    """Window w has a tie exactly when w % period == 0, the pattern POOL_TIES[(w // period) % 8]: the
+    positions equal to the window's maximum are the pattern's (all four 0 for the first); the values
+    are exact in float32; the random numbers are Distinct's, so what is drawn next is unchanged."""
+    shape, period = (3, 7, 6, 8), 5
+    dist = case_spec.TiedWindows(2, period)
+    rng, plain = np.random.default_rng(0), np.random.default_rng(0)
+    values = dist.draw(rng, shape)
+    base = case_spec.Distinct().draw(plain, shape)
+    assert rng.standard_normal(3).tolist() == plain.standard_normal(3).tolist()
+    assert np.array_equal(values.astype(np.float32), values) and values.shape == shape
+    windows, untouched = _pool_windows(values, 2), _pool_windows(base, 2)
+    for w, window in enumerate(windows):
+        at_max = tuple(int(p) for p in np.flatnonzero(window == window.max()))
+        if w % period:
+            assert len(at_max) == 1 and np.array_equal(window, untouched[w]), w
+        else:
+            pattern = case_spec.POOL_TIES[(w // period) % len(case_spec.POOL_TIES)]
+            assert at_max == pattern, (w, at_max, pattern)
+            if len(pattern) == 4:
+                assert not window.any()
+            else:  # the window's own values, rearranged: the largest at the tie, the next ones elsewhere
+                assert window.max() == untouched[w].max() and len(set(window.tolist())) == 5 - len(pattern)
+                assert set(window.tolist()) <= set(untouched[w].tolist())
+    with pytest.raises(ValueError):
+        dist.draw(np.random.default_rng(0), (1, 1, 5, 4))  # 2 x 2 windows do not tile 5 rows
+
+
+def _sequential(a):
+    return np.add.accumulate(a, axis=0)[-1]
+
+
+def _pairwise(a):
+    return np.ascontiguousarray(a.T).sum(axis=1)
+
+
+@pytest.mark.parametrize("label", ["benign", "stress"])
+@pytest.mark.parametrize("batch", [100, 128])
+def test_bn_grid_makes_the_float32_statistics_exact(label, batch):
+    """The BatchNorm cases' x (ChannelGrid): in float32, each channel's sum and sum of squared deviations,
+    added in order or pairwise, is the exact one; so the mean is exact (shift * grid) and a two-pass
+    variance differs from the exact one only by the rounding of the division."""
+    case = next(c for c in OPS["op03_bn_fwd"].cases(batch) if c.name == f"{label}_b{batch}")
+    x = case.draw_inputs(np.random.default_rng(0))["x"]
+    rows = np.ascontiguousarray(x.transpose(0, 2, 3, 1).reshape(-1, x.shape[1]))
+    n = rows.shape[0]
+    exact = rows.astype(np.float64)  # integers times powers of 2: float64 sums of them are exact
+    exact_mean = exact.sum(axis=0) / n
+    exact_squares = np.square(exact - exact_mean).sum(axis=0)
+    assert np.array_equal(exact_mean, exact_mean.astype(np.float32))  # the mean is a float32 value
+    for total in (_sequential, _pairwise):
+        mean = total(rows) / np.float32(n)
+        assert np.array_equal(mean.astype(np.float64), exact_mean), total.__name__
+        squares = total(np.square(rows - mean))
+        assert np.array_equal(squares.astype(np.float64), exact_squares), total.__name__
+        assert np.array_equal(squares / np.float32(n), (exact_squares / n).astype(np.float32))
+
+
+def test_channel_grid_refuses_sums_it_cannot_keep_exact():
+    """A batch size whose sums could pass 2**24 grid units raises, as does an odd count per channel."""
+    stress = case_spec.BN_X["stress"]
+    stress.draw(np.random.default_rng(0), (148, 30, 24, 24))  # the largest stress batch (ref/case_spec.py)
+    with pytest.raises(ValueError, match="exact"):
+        stress.draw(np.random.default_rng(0), (149, 30, 24, 24))
+    with pytest.raises(ValueError, match="even"):
+        stress.draw(np.random.default_rng(0), (1, 2, 3, 3))
+
+
+def test_pooling_input_ties_follow_pool1():
+    """POOL_X plants its ties in Pool1's windows: 2 x 2, stride 2, no pad, every 5th window."""
+    case = OPS["int_maxpool_bwd"].cases(1)[0]
+    p = case.params
+    assert case.inputs["x"].init == case_spec.POOL_X == case_spec.TiedWindows(2, 5)
+    assert (p["pool_h"], p["pool_w"], p["stride"], p["pad"]) == (case_spec.POOL_X.pool,) * 3 + (0,)
+    assert OPS["int_maxpool_fwd"].cases(1)[0].inputs["x"].init == case_spec.POOL_X
 
 
 def test_cyclic_places_parts_by_flat_index():
@@ -334,10 +441,22 @@ def test_layer_cases_have_the_model_shapes(model_run):
         ("op01_relu_bwd", "relu2", "dout", L["Relu2"].mask.shape),
         ("op02_softmax_ce", "model", "x", model.last_layer.y.shape),
         ("op02_softmax_ce", "model", "t", model.last_layer.t.shape),
-        ("op03_bn_fwd", "model", "x", conv_out),
-        ("op03_bn_fwd", "model", "gamma", model.params["gamma1"].shape),
-        ("op03_bn_fwd", "model", "beta", model.params["beta1"].shape),
-        ("op03_bn_bwd", "model", "dout", conv_out),
+        ("op03_bn_fwd", "benign", "x", conv_out),
+        ("op03_bn_fwd", "benign", "gamma", model.params["gamma1"].shape),
+        ("op03_bn_fwd", "benign", "beta", model.params["beta1"].shape),
+        ("op03_bn_fwd", "benign", "mean", model.params["gamma1"].shape),
+        ("op03_bn_fwd", "benign", "var", model.params["gamma1"].shape),
+        ("op03_bn_bwd", "benign", "dout", conv_out),
+        ("op03_bn_bwd", "benign", "mean", model.params["gamma1"].shape),
+        ("op03_bn_bwd", "benign", "var", model.params["gamma1"].shape),
+        ("op03_bn_fwd", "stress", "x", conv_out),
+        ("op03_bn_fwd", "stress", "gamma", model.params["gamma1"].shape),
+        ("op03_bn_fwd", "stress", "beta", model.params["beta1"].shape),
+        ("op03_bn_fwd", "stress", "mean", model.params["gamma1"].shape),
+        ("op03_bn_fwd", "stress", "var", model.params["gamma1"].shape),
+        ("op03_bn_bwd", "stress", "dout", conv_out),
+        ("op03_bn_bwd", "stress", "mean", model.params["gamma1"].shape),
+        ("op03_bn_bwd", "stress", "var", model.params["gamma1"].shape),
         ("int_maxpool_fwd", "model", "x", L["Pool1"].x.shape),
         ("int_maxpool_bwd", "model", "dout", L["Affine1"].original_x_shape),
     ]
@@ -362,6 +481,164 @@ def test_layer_cases_have_the_model_shapes(model_run):
     assert (col, *geometry, im2col_x) == pool1_col2im
     pool = _case("int_maxpool_fwd", "model").params
     assert (pool["pool_h"], pool["pool_w"], pool["stride"], pool["pad"]) == pool1_im2col[1:5]
+
+
+def _shapes(case):
+    return {**{name: spec.shape for name, spec in case.inputs.items()}, **case.expected}
+
+
+def test_gemm_operands_are_the_model_tensors_of_each_case(model_run):
+    """a, b, c of every GEMM case have the shapes of the model tensors the module docstring maps them to."""
+    model, _ = model_run
+    conv, affine1, affine2 = (model.layers[name] for name in ("Conv1", "Affine1", "Affine2"))
+    conv_dout = (conv.col.shape[0], conv.col_W.shape[1])  # Conv1's dout, NHWC-flattened to rows
+    mapping = {
+        ("op04_gemm_tn", "conv1"): (conv.col, conv_dout, conv.col_W),
+        ("op04_gemm_tn", "affine1"): (affine1.x, (MODEL_BATCH, affine1.W.shape[1]), affine1.W),
+        ("op04_gemm_nt", "affine1"): ((MODEL_BATCH, affine1.W.shape[1]), affine1.W, affine1.x),
+        ("op04_gemm_nt", "affine2"): ((MODEL_BATCH, affine2.W.shape[1]), affine2.W, affine2.x),
+        ("int_gemm_nn", "conv1"): (conv.col, conv.col_W, conv_dout),
+        ("int_gemm_nn", "affine1"): (affine1.x, affine1.W, (MODEL_BATCH, affine1.W.shape[1])),
+        ("int_gemm_nn", "affine2"): (affine2.x, affine2.W, (MODEL_BATCH, affine2.W.shape[1])),
+    }
+    assert {(op, case.name.removesuffix(f"_b{MODEL_BATCH}")) for op in ("op04_gemm_tn", "op04_gemm_nt",
+            "int_gemm_nn") for case in OPS[op].cases(MODEL_BATCH)} == set(mapping)
+    for (op, label), tensors in mapping.items():
+        shapes = [getattr(t, "shape", t) for t in tensors]
+        assert [_shapes(_case(op, label))[n] for n in ("a", "b", "c")] == shapes, (op, label)
+
+
+def test_conv_forward_product_is_convolution_forward_before_bias_and_transpose(model_run):
+    """int_gemm_nn conv1: c = a @ b with a = col, b = col_W is Conv1's output before the bias add and
+    the NHWC -> NCHW transpose, bit for bit (float64, as the model runs)."""
+    model, _ = model_run
+    conv = model.layers["Conv1"]
+    out = conv.forward(conv.x)
+    case = _case("int_gemm_nn", "conv1")
+    c = OPS["int_gemm_nn"].reference({"a": conv.col, "b": conv.col_W}, case)["c"]
+    n, filters, h, w = out.shape
+    assert np.array_equal((c + conv.b).reshape(n, h, w, filters).transpose(0, 3, 1, 2), out)
+
+
+# --- BatchNorm's statistics --------------------------------------------------------------------------
+
+
+def _bn_case(op, batch=2):
+    """A BatchNorm case with x replaced by generic float32 values (and, for the backward pass, mean and var
+    computed from that x as the case computes them): the cases' own x lies on a grid whose float32 sums are
+    exact, which would hide a difference in how the statistics are obtained."""
+    case = OPS[op].cases(batch)[0]
+    rng = np.random.default_rng(batch)
+    inputs = _draw(case)
+    shape = case.inputs["x"].shape
+    inputs["x"] = (3.0 + 2.0 * rng.standard_normal(shape)).astype(np.float32)
+    for name in ("mean", "var"):
+        if name in inputs:
+            inputs[name] = case.inputs[name].draw(rng, inputs)
+    return case, inputs
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_bn_forward_statistics_are_the_ones_the_layer_normalized_with(dtype):
+    """mean and var are ChannelBatchNorm's own: out rebuilt from them with __forward's lines is the
+    layer's out bit for bit, and so are its xc and std; momentum 0 (which makes the running statistics
+    the batch's) leaves out as with the default 0.9."""
+    case, inputs = _bn_case("op03_bn_fwd")
+    x, gamma, beta = (inputs[name].astype(dtype) for name in ("x", "gamma", "beta"))
+    outputs = OPS["op03_bn_fwd"].reference({"x": x, "gamma": gamma, "beta": beta}, case)
+    mean, var = outputs["mean"], outputs["var"]
+    assert mean.dtype == var.dtype == dtype
+    bn = layers.ChannelBatchNorm(gamma, beta)  # momentum 0.9
+    out = bn.forward(x, train_flg=True)
+    assert np.array_equal(outputs["out"], out)
+    rows = x.transpose(0, 2, 3, 1).reshape(-1, x.shape[1])
+    assert np.array_equal(rows - mean, bn.xc)
+    assert np.array_equal(np.sqrt(var + case_spec.BN_EPS), bn.std)
+    rebuilt = gamma * ((rows - mean) / np.sqrt(var + 10e-7)) + beta
+    assert np.array_equal(rebuilt.reshape(x.shape[0], *x.shape[2:], -1).transpose(0, 3, 1, 2), out)
+    assert np.all(var > 0) and not np.array_equal(var, np.square(bn.std))  # before epsilon
+
+
+def test_bn_backward_statistics_are_the_forward_fp64_ones_rounded():
+    """op03_bn_bwd's mean and var inputs are op03_bn_fwd's fp64 mean and var of the same x, rounded to
+    float32; computing them takes no random numbers (the generator ends where it ends after x, gamma,
+    dout alone), so nothing drawn is changed by them."""
+    case, inputs = _bn_case("op03_bn_bwd")
+    fwd = OPS["op03_bn_fwd"].cases(2)[0]
+    x64 = inputs["x"].astype(np.float64)
+    stats = OPS["op03_bn_fwd"].reference({"x": x64, "gamma": np.ones(30), "beta": np.zeros(30)}, fwd)
+    for name in ("mean", "var"):
+        assert inputs[name].dtype == np.float32 and case.inputs[name].init == case_spec.BatchStatistic(name)
+        assert np.array_equal(inputs[name], stats[name].astype(np.float32)), name
+    everything, three, drawn = np.random.default_rng(0), np.random.default_rng(0), {}
+    case.draw_inputs(everything)
+    for name in ("x", "gamma", "dout"):
+        drawn[name] = case.inputs[name].draw(three, drawn)
+    assert everything.bit_generator.state == three.bit_generator.state
+
+
+def _forward_backward(x, gamma, dout):
+    """ChannelBatchNorm's ordinary training-mode forward + backward: (dx, dgamma, dbeta, mean, var)."""
+    bn = layers.ChannelBatchNorm(gamma, np.zeros_like(gamma), momentum=0.0)
+    bn.forward(x, train_flg=True)
+    dx = bn.backward(dout)
+    return dx, bn.dgamma, bn.dbeta, bn.running_mean, bn.running_var
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_bn_backward_with_the_batch_statistics_is_forward_plus_backward(dtype):
+    """Given x's own statistics (as the layer computes them, in the same precision), the backward
+    reference is the layer's forward + backward bit for bit: only the source of the statistics differs."""
+    case, inputs = _bn_case("op03_bn_bwd")
+    x, gamma, dout = (inputs[name].astype(dtype) for name in ("x", "gamma", "dout"))
+    dx, dgamma, dbeta, mean, var = _forward_backward(x, gamma, dout)
+    outputs = OPS["op03_bn_bwd"].reference({"x": x, "gamma": gamma, "dout": dout, "mean": mean, "var": var},
+                                           case)
+    for name, value in (("dx", dx), ("dgamma", dgamma), ("dbeta", dbeta)):
+        assert outputs[name].dtype == dtype and np.array_equal(outputs[name], value), name
+
+
+def test_bn_backward_differs_from_forward_plus_backward_only_by_the_rounded_statistics():
+    """In float64, the backward reference on the case's float32 mean and var differs from the layer's
+    forward + backward on x by what the rounding of the statistics predicts to first order: with
+    e = mean - mu, d = var - var_x, s = std, m1 = mean(dout), M = mean(dout * xc) per channel,
+    d dgamma = -dbeta e / s - dgamma d / (2 s**2) and d dx = gamma xc m1 e / s**3
+    + (-(gamma / s**2) (dout - m1) + 3 gamma xc M / s**4) d / (2 s); dbeta is the same. So dx is still
+    the full training-mode gradient (the paths through mean and var are there)."""
+    case, inputs = _bn_case("op03_bn_bwd", batch=3)
+    raised = {name: array.astype(np.float64) for name, array in inputs.items()}
+    x, gamma, dout = raised["x"], raised["gamma"], raised["dout"]
+    outputs = OPS["op03_bn_bwd"].reference(raised, case)
+    dx, dgamma, dbeta, mu, var_x = _forward_backward(x, gamma, dout)
+    e, d = raised["mean"] - mu, raised["var"] - var_x
+    assert np.any(e != 0) and np.any(d != 0)  # premise: the rounding changed the statistics
+    channel = lambda v: v[None, :, None, None]  # noqa: E731
+    s = np.sqrt(var_x + 1e-6)
+    xc = x - channel(mu)
+    m1, big_m = dout.mean(axis=(0, 2, 3)), (dout * xc).mean(axis=(0, 2, 3))
+    predicted = {
+        "dbeta": np.zeros_like(dbeta),
+        "dgamma": -dbeta * e / s - dgamma * d / (2 * s**2),
+        "dx": channel(gamma * m1 * e / s**3) * xc
+        + (-channel(gamma / s**2) * (dout - channel(m1)) + channel(3 * gamma * big_m / s**4) * xc) * channel(d / (2 * s)),
+    }
+    for name, ordinary in (("dx", dx), ("dgamma", dgamma), ("dbeta", dbeta)):
+        change = outputs[name] - ordinary
+        scale = np.abs(ordinary).max()
+        assert np.abs(change - predicted[name]).max() <= 1e-3 * np.abs(predicted[name]).max() + 1e-12 * scale, name
+    assert np.abs(outputs["dgamma"] - dgamma).max() > 0 and np.abs(outputs["dx"] - dx).max() > 0
+
+
+def test_bn_epsilon_is_the_layers():
+    """BN_EPS, with which the backward reference sets up std, is ChannelBatchNorm's epsilon: with it,
+    sqrt(var + BN_EPS) is the layer's std; with 1e-5 it is not."""
+    case, inputs = _bn_case("op03_bn_fwd")
+    x = inputs["x"].astype(np.float64)
+    bn = layers.ChannelBatchNorm(np.ones(30), np.zeros(30), momentum=0.0)
+    bn.forward(x, train_flg=True)
+    assert case_spec.BN_EPS == 1e-6
+    assert np.array_equal(np.sqrt(bn.running_var + case_spec.BN_EPS), bn.std)
+    assert not np.array_equal(np.sqrt(bn.running_var + 1e-5), bn.std)
 
 
 # --- Adam's scalars ----------------------------------------------------------------------------------

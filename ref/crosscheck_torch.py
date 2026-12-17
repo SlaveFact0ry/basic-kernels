@@ -6,7 +6,7 @@ torch's own functional ops and autograd, or torch.optim.Adam (never the book's f
 torch), and returns one Row per compared quantity and case. main() prints the table, one line per
 target, and exits 1 if any row fails; tests/test_ref_crosscheck.py asserts the same rows. With
 --seeds N, main() runs every check at seeds 0 to N-1 instead and prints, per limit, the largest error
-over them (the measurements PROVISIONAL quotes). torch and threadpoolctl are dev dependencies
+over them (the measurements ref/provisional.py quotes). torch and threadpoolctl are dev dependencies
 (pyproject.toml group "dev"): this module refuses to import without them, and ref/dlfs and
 ref/model.py import neither.
 
@@ -106,86 +106,14 @@ except ImportError as error:
         "synced by default)"
     ) from error
 
+from ref import provisional
 from ref.dlfs.layers import ChannelBatchNorm, Convolution, Pooling, Relu, SoftmaxWithLoss
 from ref.dlfs.optimizer import Adam
 from ref.model import FILTER_PAD, FILTER_STRIDE, POOL_SIZE, POOL_STRIDE, SimpleConvNetBN
 
-# Pass/fail limits on the scaled error. PROVISIONAL (CONTEXT §1.2; the answer recorded in task 008):
-# reported with S1, not final, and separate from the kernel tolerances in tests/tolerances.py.
-# Basis: both sides compute the same formula in float64, so they differ by rounding only: a few
-# eps = 2.2e-16 times the conditioning of the quantity. For a sum of K terms computed in another
-# order the difference is about sqrt(K) * eps * R relative to the result (the worst-case bound
-# K * eps * R needs every rounding to have the same sign), with R = max_i sum|terms|_i / max|result|
-# the conditioning (the comparison divides by max|result|). R depends on the data and is not
-# measured here; each basis states the R, or the like factor, up to which the limit holds.
-# "Measured" quotes this module's output: at SEED from `python -m ref.crosscheck_torch`, over
-# seeds 0-199 from `python -m ref.crosscheck_torch --seeds 200` (the largest error among the rows
-# a limit applies to, and the limit divided by it).
-PROVISIONAL = {
-    # No rounding at all: every output element is a copy of one input element or 0 (ReLU out and
-    # dx, max pooling out, max pooling dx for windows that do not overlap, where each x element
-    # receives at most one dout and 0 + d = d). The two sides must agree bit for bit. Measured: 0
-    # at SEED and over seeds 0-199.
-    "exact": 0.0,
-    # Sums of up to K = 1728 products (dW and db of Conv1 at B = 3 sum over B * 24 * 24 positions;
-    # out sums at most 75 products and the bias, dx at most 750: 30 filters x 25 offsets).
-    # sqrt(K) * eps = 9.2e-15, so the limit holds for R up to 108 (up to 2.6 under the worst-case
-    # bound). Measured: 2.2e-15 at SEED (dW); 4.9e-15 over seeds 0-199 (db, seed 149), margin 206x.
-    "conv": 1e-12,
-    # Overlapping windows (3x2, stride 1): a dx element sums at most 6 dout values. Two summation
-    # orders differ by at most 2 * 5 * eps * sum|terms| <= 60 * eps * max|dout| = 1.3e-14 (taking
-    # max|dx| ~ max|dout|). Measured: 1.5e-16 at SEED; 3.5e-16 over seeds 0-199 (seed 42), margin 57x.
-    "pool_overlap": 2e-14,
-    # Each channel reduces over M = N * H * W <= 1728 elements (B = 3, 24x24): mean and variance in
-    # forward, two sums in backward, dgamma and dbeta. The same sqrt(M) * eps * R estimate as conv:
-    # the limit holds for R up to 108. Measured: 2.8e-15 at SEED (dbeta); 5.8e-15 over seeds 0-199
-    # (dbeta, seed 180), margin 173x.
-    "batch_norm": 1e-12,
-    # dx = (y - onehot(t)) / B with y = softmax: each y rounds to about 11 eps relative (exp, a
-    # 10-term sum, a division) on either side, so the two differ by about 2 * 11 * eps * max(y) / B.
-    # The error divides by max|dx|, which is smaller than max(y) / B by the factor
-    # F = max(y) / (B * max|dx|) when y is close to one-hot: the bound is 2 * 11 * eps * F = 4.9e-15 * F,
-    # and the limit holds for F up to 20. Measured: 3.3e-16 at SEED; 1.9e-15 over seeds 0-199
-    # (seed 140), margin 54x.
-    "softmax_ce_dx": 1e-13,
-    # The loss row: |(L_torch - L_ref) - prediction| / (1 + |L_torch|). Each per-example loss rounds
-    # to about 15 eps * (1 + |log y_t|) on either side (the softmax's relative rounding becomes an
-    # absolute error under the log; log and log_softmax round relative to |log y_t|), so the mean
-    # does too, and the difference of the two losses to 30 eps * (1 + |L|) = 6.7e-15 * (1 + |L|);
-    # the prediction's own rounding (eps * prediction) is negligible. Measured: 1.3e-16 at SEED;
-    # 3.3e-16 over seeds 0-199 (seed 11), margin 30x. Relative to the prediction,
-    # |measured - predicted| / predicted is at most 3.7e-10 at SEED and 2.1e-9 over seeds 0-199.
-    "ce_loss": 1e-14,
-    # p - p_0, divided by its own scale max|p_t - p_0|. The two sides compute the update with
-    # different roundings, so each step can leave their p on neighbouring doubles: at most
-    # ulp(|p|) <= 2**-50 = 8.9e-16 per step while |p| < 8 (p_0 ~ N(0, 1): |p_0| >= 8 has probability
-    # 1.2e-15 per element; 10 steps move p by about 10 * lr = 0.01), 8.9e-15 over ADAM_STEPS = 10.
-    # The scale is at least lr = 1e-3 (in exact arithmetic step 1 moves every element by
-    # lr * sign(g)), so the bound is 8.9e-12. Measured: 2.2e-13 at SEED; 3.0e-13 over seeds 0-199
-    # (seed 154), margin 34x.
-    "adam_p": 1e-11,
-    # m and v: elementwise recurrences, about 2 roundings per step of size eps * max|g|, so
-    # 20 eps * max|g| over 10 steps. The signs of g are random, so max|m| of a tensor can fall below
-    # max|g| by a factor F (v has no cancellation): the bound is 20 * eps * F = 4.4e-15 * F, and the
-    # limit holds for F up to 22. Measured: 5.4e-16 at SEED (v); 6.8e-16 over seeds 0-199
-    # (m, seed 171), margin 147x.
-    "adam_state": 1e-13,
-    # SimpleConvNetBN at its default sizes, B <= 3: the loss row (as ce_loss) and every parameter
-    # gradient (db1 divided by dW1's scale). Each compared value ends a chain of reductions that each
-    # side computes in its own order. dW1 and db1 end the longest, 11 reductions: forward Conv1
-    # (K = 25), BatchNorm1's mean and variance (M = B * 24 * 24 <= 1728), Affine1 (K = 4320),
-    # Affine2 (K = 100), the softmax sum (10); backward Affine2 dx (10), Affine1 dx (100),
-    # BatchNorm1's two sums (M), Conv1's dW1 or db1 (M). Each is about sqrt(K) * eps * R
-    # = 1.5e-14 * R relative for K <= 4320, and a difference made early is carried along and adds to
-    # the later ones: 11 * 1.5e-14 * R = 1.6e-13 * R, so the limit holds for R up to 6 on average
-    # per reduction. The loss row adds the logits' difference to ce_loss's 30 eps * (1 + |L|): the
-    # loss moves by at most sum_j |y_j - onehot(t)_j| <= 2 times the largest logit difference, the
-    # forward part of the same chain. Measured: 6.7e-15 at SEED (db1); 4.5e-14 over seeds 0-199
-    # (db1, seed 153), margin 22x. The loss rows alone: 2.5e-16 at SEED and 1.2e-15 over seeds 0-199
-    # (margin 837x), and |measured - predicted| / predicted is at most 7.3e-10 at SEED and 4.1e-9
-    # over seeds 0-199.
-    "model": 1e-12,
-}
+# Pass/fail limits on the scaled error: provisional (CONTEXT §1.2), kept with their basis in
+# ref/provisional.py (CROSSCHECK), not here.
+LIMITS = provisional.CROSSCHECK
 
 # The constant cross_entropy_error adds inside the log (ref/dlfs/functions.py).
 CE_DELTA = 1e-7
@@ -259,7 +187,7 @@ class Row:
     case: str                        # shapes and settings of the case
     quantity: str                    # e.g. "dW"
     error: float                     # scaled error; inf if the comparison checks nothing
-    limit_name: str                  # key in PROVISIONAL
+    limit_name: str                  # key in LIMITS
     scale: float = math.nan          # S, the divisor of error
     note: str = ""
     predicted: float | None = None   # loss rows: mean(log(1 + 1e-7 / y_t))
@@ -267,7 +195,7 @@ class Row:
 
     @property
     def limit(self) -> float:
-        return PROVISIONAL[self.limit_name]
+        return LIMITS[self.limit_name]
 
     @property
     def passed(self) -> bool:
@@ -674,7 +602,7 @@ def _summary(target, rows):
     for row in rows:
         key = (row.quantity, row.limit_name)
         groups[key] = max(groups.get(key, -math.inf), row.error)
-    quantities = ", ".join(f"{quantity} {error:.1e} ({name} {PROVISIONAL[name]:.0e})"
+    quantities = ", ".join(f"{quantity} {error:.1e} ({name} {LIMITS[name]:.0e})"
                            for (quantity, name), error in groups.items())
     cases = len({row.case for row in rows})
     result = "pass" if rows and all(row.passed for row in rows) else "FAIL"
@@ -697,7 +625,8 @@ def _header(seeds):
     print("error = max|reference - torch| / scale, scale = max(max|reference|, max|torch|); "
           "loss rows: |(L_torch - L_ref) - mean(log(1 + 1e-7 / y_t))| / (1 + |L_torch|); "
           "Adam p: compared as p - p_0; model db1: scale of dW1")
-    print("PROVISIONAL limits: " + ", ".join(f"{name} {value:.0e}" for name, value in PROVISIONAL.items()))
+    print("Provisional limits (ref/provisional.py, CROSSCHECK): "
+          + ", ".join(f"{name} {value:.0e}" for name, value in LIMITS.items()))
     print()
 
 
@@ -767,7 +696,7 @@ def _run_sweep(seeds):
     results = sweep(seeds)
 
     largest = {}  # (target, quantity, limit name) -> (error, seed, row); in the order first met
-    by_limit = {name: None for name in PROVISIONAL}  # limit name -> (error, seed, row)
+    by_limit = {name: None for name in LIMITS}  # limit name -> (error, seed, row)
     gaps = {}  # loss rows: target -> (relative gap, seed, row)
     failed, empty, row_count = [], [], 0
     for seed, check, rows in results:
@@ -789,17 +718,17 @@ def _run_sweep(seeds):
     print(f"Largest error over seeds 0-{seeds - 1}, per compared quantity:")
     print(f"{'target':<17} {'compare':<7} {'limit':<19} {'largest':<9} {'margin':<9} {'seed':>4}  case")
     for (target, quantity, name), (error, seed, row) in largest.items():
-        print(f"{target:<17} {quantity:<7} {name + ' ' + format(PROVISIONAL[name], '.0e'):<19} "
-              f"{error:<9.1e} {_margin(PROVISIONAL[name], error):<9} {seed:>4}  {row.case}")
+        print(f"{target:<17} {quantity:<7} {name + ' ' + format(LIMITS[name], '.0e'):<19} "
+              f"{error:<9.1e} {_margin(LIMITS[name], error):<9} {seed:>4}  {row.case}")
     print()
     print(f"Per limit: largest error over seeds 0-{seeds - 1}, margin = limit / largest")
     print(f"{'limit':<13} {'value':<7} {'largest':<9} {'margin':<9} where")
     for name, worst in by_limit.items():
         if worst is None:
-            print(f"{name:<13} {PROVISIONAL[name]:<7.0e} no rows")
+            print(f"{name:<13} {LIMITS[name]:<7.0e} no rows")
             continue
         error, seed, row = worst
-        print(f"{name:<13} {PROVISIONAL[name]:<7.0e} {error:<9.1e} {_margin(PROVISIONAL[name], error):<9} "
+        print(f"{name:<13} {LIMITS[name]:<7.0e} {error:<9.1e} {_margin(LIMITS[name], error):<9} "
               f"{row.target} {row.quantity}, seed {seed}, {row.case}")
     if gaps:
         print()

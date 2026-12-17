@@ -6,7 +6,7 @@ numerical_gradient (ref/dlfs/gradient.py: central difference with h = 1e-4, whic
 in place and restores it), and returns one Row per compared gradient. main() prints the rows and
 exits 1 if any row fails; tests/test_ref_gradcheck.py asserts the same rows. With --seeds N, main()
 runs every check at seeds 0 to N-1 instead and prints, per row and per limit, the largest value
-over them (the measurements PROVISIONAL quotes). Each check runs with numpy's BLAS limited to one
+over them (the measurements ref/provisional.py quotes). Each check runs with numpy's BLAS limited to one
 thread through threadpoolctl (a dev dependency, pyproject.toml group "dev"; restored afterwards), so
 the printed values do not depend on the machine's core count.
 
@@ -40,6 +40,11 @@ reports the raw error (backward() as it is vs numerical), the floor (how much th
 the analytic gradient, scaled like the error) and the residual (corrected vs numerical); the limit
 applies to the residual. The residual compares two independent results directly, so an error in any
 backward, additive or not, stays in it.
+
+What it cannot see: a change that the forward and the backward pass make consistently, because the
+numerical gradient is taken of the forward pass as it is. A change of ChannelBatchNorm's epsilon (10e-7
+in ref/dlfs/layers.py) is one: both passes use the same epsilon, so the gradient still matches. The
+PyTorch cross-check (ref/crosscheck_torch.py, eps = 1e-6 given to F.batch_norm) catches it.
 """
 
 import argparse
@@ -58,41 +63,14 @@ except ImportError as error:
         "dependency group 'dev'); install it with `uv sync` (the dev group is synced by default)"
     ) from error
 
+from ref import provisional
 from ref.dlfs.gradient import numerical_gradient
 from ref.dlfs.layers import Affine, ChannelBatchNorm, Convolution, Pooling, Relu, SoftmaxWithLoss
 from ref.model import FILTER_PAD, FILTER_SIZE, FILTER_STRIDE, POOL_SIZE, POOL_STRIDE, SimpleConvNetBN
 
-# Pass/fail limits on the scaled error (on the residual for the §4 rows). PROVISIONAL (CONTEXT §1.2;
-# the answer recorded in task 008): reported with S1, not final, and separate from the kernel
-# tolerances in tests/tolerances.py.
-# Basis: central difference with h = 1e-4 in float64 has truncation error h**2 / 6 * f''' (h**2 = 1e-8)
-# and round-off error about eps * sum|terms of f| / h (eps / h = 2.2e-12). "Measured" below quotes
-# this module's output: at SEED from `python -m ref.gradcheck`, over seeds 0-199 from
-# `python -m ref.gradcheck --seeds 200` (the largest value among the rows a limit applies to, and the
-# limit divided by it; rows whose evaluations crossed a kink are listed there and left out, see
-# check_model).
-PROVISIONAL = {
-    # Scalar linear in the checked array on the piece the input lies on (Relu, Pooling, Affine,
-    # Convolution): f''' = 0, so only round-off remains. 1e-9 = 450 * eps / h leaves room for the
-    # round-off accumulated over the terms summed into f. Measured: 1.2e-11 at SEED (Convolution dx,
-    # dW); 9.9e-11 over seeds 0-199 (Convolution db, seed 141), margin 10x.
-    "round_off": 1e-9,
-    # Smooth nonlinear scalar (ChannelBatchNorm; SoftmaxWithLoss and the model after subtracting the
-    # §4 floor): truncation h**2 / 6 * f''' relative to f'; 1e-7 = 10 * h**2 allows |f'''| / |f'| up
-    # to about 60 for inputs and parameters of order 1. Measured: 1.8e-9 at SEED (model dW3); 1.3e-8
-    # over seeds 0-199 (model dgamma1, seed 156), margin 8x. The §4 rows get no extra slack: the
-    # residual of the corrected analytic gradient meets this same limit (SoftmaxWithLoss 1.6e-10 at
-    # SEED, 2.3e-10 over seeds 0-199; model db1, scaled by dW1's scale, 3.4e-17 at SEED, 5.4e-11 over
-    # seeds 0-199). The raw error of the standalone SoftmaxWithLoss rows stays above it (2.4e-6 at
-    # SEED, at least 3.4e-7 over seeds 0-199), so the floor shows there and is not absorbed into this
-    # limit. A model row's floor is the examples' floors summed with their signs and can cancel: its
-    # raw error is 1.3e-5 to 1.9e-5 at SEED but as small as 9.8e-10 over seeds 0-199 (model db2,
-    # seed 68). The limit applies to the residual, which does not depend on the floor's size. A
-    # backward that is wrong by a factor 1 + d shows in a residual as about |d|
-    # (tests/test_ref_gradcheck.py), so this limit does not see |d| below about 1e-7 minus the clean
-    # residual.
-    "truncation": 1e-7,
-}
+# Pass/fail limits on the scaled error (on the residual for the §4 rows): provisional (CONTEXT §1.2),
+# kept with their basis in ref/provisional.py (GRADCHECK), not here.
+LIMITS = provisional.GRADCHECK
 
 # The constant cross_entropy_error adds inside the log (ref/dlfs/functions.py); source of the §4 floor.
 CE_DELTA = 1e-7
@@ -130,7 +108,7 @@ class Row:
     covers: str                    # CONTEXT §5 ops whose reference this gradient is
     shape: tuple
     error: float                   # scaled error; inf if the comparison checks nothing
-    limit_name: str                # key in PROVISIONAL
+    limit_name: str                # key in LIMITS
     scale: float = math.nan        # S, the divisor of error: the row sees an error above limit * S
     floor: float | None = None     # §4 rows: max|analytic - corrected analytic| / S
     residual: float | None = None  # §4 rows: scaled error of the corrected analytic gradient
@@ -139,7 +117,7 @@ class Row:
 
     @property
     def limit(self) -> float:
-        return PROVISIONAL[self.limit_name]
+        return LIMITS[self.limit_name]
 
     @property
     def checked(self) -> float:
@@ -462,7 +440,8 @@ def _header(seeds):
     print("error = max|analytic - numerical| / scale, scale = max(max|analytic|, max|numerical|); "
           "§4 rows: floor = max|analytic - corrected| / scale, the limit applies to the residual "
           "= max|corrected - numerical| / scale")
-    print("PROVISIONAL limits: " + ", ".join(f"{name} {value:.0e}" for name, value in PROVISIONAL.items()))
+    print("Provisional limits (ref/provisional.py, GRADCHECK): "
+          + ", ".join(f"{name} {value:.0e}" for name, value in LIMITS.items()))
     print()
 
 
@@ -509,7 +488,7 @@ def _run_sweep(seeds):
 
     largest = {}  # (target, grad) -> (checked value, seed, row), in the order first met
     smallest_raw = {}  # §4 rows: (target, grad) -> (raw error, seed)
-    by_limit = {name: None for name in PROVISIONAL}  # limit name -> (checked value, seed, row)
+    by_limit = {name: None for name in LIMITS}  # limit name -> (checked value, seed, row)
     crossed, failed, empty, row_count = [], [], [], 0
     for seed, check, rows in results:
         if not rows:
@@ -543,10 +522,10 @@ def _run_sweep(seeds):
     print(f"{'limit':<11} {'value':<7} {'largest':<9} {'margin':<9} where")
     for name, worst in by_limit.items():
         if worst is None:
-            print(f"{name:<11} {PROVISIONAL[name]:<7.0e} no rows")
+            print(f"{name:<11} {LIMITS[name]:<7.0e} no rows")
             continue
         value, seed, row = worst
-        print(f"{name:<11} {PROVISIONAL[name]:<7.0e} {value:<9.1e} {_margin(PROVISIONAL[name], value):<9} "
+        print(f"{name:<11} {LIMITS[name]:<7.0e} {value:<9.1e} {_margin(LIMITS[name], value):<9} "
               f"{row.target} {row.grad}, seed {seed}")
     zero_rows = {("SimpleConvNetBN", "d" + key) for key in ZERO_GRADIENT_PARAMS}
     raw = {}  # target -> (smallest raw error, seed, grad), §4 rows with a nonzero true gradient
@@ -559,8 +538,8 @@ def _run_sweep(seeds):
               "against the truncation limit")
         for target, (error, seed, grad) in raw.items():
             print(f"{target:<17} {error:.1e} ({grad}, seed {seed}), "
-                  f"{'above' if error > PROVISIONAL['truncation'] else 'below'} the limit "
-                  f"{PROVISIONAL['truncation']:.0e}")
+                  f"{'above' if error > LIMITS['truncation'] else 'below'} the limit "
+                  f"{LIMITS['truncation']:.0e}")
     print()
     crossing_seeds = ", ".join(str(seed) for seed in sorted({seed for seed, _ in crossed}))
     print(f"Kink crossings (rows left out of the largest values): {len(crossed)} rows"

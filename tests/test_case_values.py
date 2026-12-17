@@ -7,8 +7,9 @@
 2. Input quality: the inputs actually drawn, at the real batch sizes, have the properties a check
    needs (input_problems() lists the rules), and the expected outputs are finite, not all zero,
    and change the in-place inputs.
-3. Discriminating power: for softmax+CE, channel BN, Adam and ReLU, a deliberately wrong kernel,
-   computed here in float32, differs from the expected output by far more than float32 rounding.
+3. Discriminating power: for softmax+CE, Adam, ReLU and max-pooling backward, a deliberately wrong
+   kernel, computed here in float32, differs from the expected output by far more than float32
+   rounding. (BatchNorm's: tests/test_fp32_candidates.py, with every op's wrong computations.)
 
 u is the unit roundoff, 2**-53 in float64 and 2**-24 in float32; gamma(k) = k u / (1 - k u) bounds the
 relative error of k roundings (Higham). A sum of k terms computed in any order is within
@@ -37,8 +38,7 @@ def _gamma(k):
 
 
 def _draw(case, seed=0):
-    rng = np.random.default_rng(seed)
-    return {name: spec.draw(rng) for name, spec in case.inputs.items()}
+    return case.draw_inputs(np.random.default_rng(seed))
 
 
 def _as_float64(inputs):
@@ -103,66 +103,91 @@ def _softmax_ce(inp, case):
     return {"loss": np.array([loss]), "dx": dx}, {"loss": loss_bound, "dx": dx_bound}
 
 
-def _bn_statistics(x):
-    """Per channel: mean (exact sum, math.fsum), two-pass biased variance, std = sqrt(var + 1e-6),
-    xn = (x - mean) / std, n = N*H*W; and the bound on |xn - the reference's xn|.
+def _bn_statistics(x, supplied=None):
+    """Per channel: mean, biased variance var, std = sqrt(var + 1e-6), xn = (x - mean) / std,
+    n = N*H*W; and the bounds dmean (on |mean - the reference's mean|), dvar (likewise), dxn (on
+    |xn - the reference's xn|) and dstd (relative, on std).
 
-    The reference's mean is a sequential sum of n terms: within (n - 1) u sum|x| / n <= (n - 1) u
-    max|x|, plus the division; this side's is within 2 u |mean|. So dmean <= (n + 2) u max|x|.
-    Its variance is a sum of n squares, so relatively within (n + 3) u, and std within half of that
-    plus the epsilon add and sqrt; dmean enters the two-pass variance only at second order.
-    dxn <= dmean / std + |xn| dstd / std + 2 u |xn| (subtraction and division).
+    Of x itself (supplied None): mean an exact sum (math.fsum) divided by n, var two-pass. The
+    reference's mean is a sequential sum of n terms: within (n - 1) u sum|x| / n <= (n - 1) u max|x|,
+    plus the division; this side's is within 2 u |mean|. So dmean <= (n + 2) u max|x|. Its variance is
+    a sum of n squares of deviations from its own mean, so relatively within (n + 3) u of the mean
+    square of those deviations, which is var + (its mean error)**2 (the deviations from the exact mean
+    sum to 0); this side's is within 5 u var + dmean**2 likewise: dvar = (n + 8) u var + 2 dmean**2.
+    std within half of the relative error plus the epsilon add and sqrt.
+
+    Given (supplied = (mean, var), op03_bn_bwd's inputs): both sides use these values, so dmean = dvar
+    = 0, and std differs only by the epsilon add and sqrt on each side.
+
+    dxn <= dmean / std + |xn| dstd + 2 u |xn| (subtraction and division).
     """
     n_, c_, h_, w_ = x.shape
     n = n_ * h_ * w_
-    mean, std = np.empty(c_), np.empty(c_)
-    for c in range(c_):
-        v = x[:, c].ravel()
-        mean[c] = math.fsum(v) / n
-        std[c] = math.sqrt(math.fsum((v - mean[c]) ** 2) / n + 1e-6)
+    if supplied is None:
+        mean, var = np.empty(c_), np.empty(c_)
+        for c in range(c_):
+            v = x[:, c].ravel()
+            mean[c] = math.fsum(v) / n
+            var[c] = math.fsum((v - mean[c]) ** 2) / n
+        dmean = (n + 2) * U64 * np.abs(x).max(axis=(0, 2, 3))
+        dvar = (n + 8) * U64 * var + 2 * dmean**2
+        dstd = (n + 10) * U64  # relative; (n + 3) u / 2 + 2 u, doubled for the two sides
+    else:
+        mean, var = supplied
+        dmean, dvar = np.zeros(c_), np.zeros(c_)
+        dstd = 6 * U64  # relative: the epsilon add (u / 2) and sqrt (u) on each side, doubled
+    std = np.sqrt(var + 1e-6)
     xn = (x - _channel(mean)) / _channel(std)
-    dmean = (n + 2) * U64 * np.abs(x).max(axis=(0, 2, 3))
-    dstd = (n + 10) * U64  # relative; (n + 3) u / 2 + 2 u, doubled for the two sides
     dxn = _channel(dmean / std) + np.abs(xn) * dstd + 2 * U64 * np.abs(xn)
-    return n, mean, std, xn, dxn, dstd
+    return n, mean, var, std, xn, dmean, dvar, dxn, dstd
 
 
 def _bn_fwd(inp, case):
     """Channel BN, training mode (CONTEXT §4): out = gamma * (x - mean) / sqrt(var + 1e-6) + beta per
-    channel over N*H*W, biased variance. Bound: |gamma| dxn + 4 u (|gamma xn| + |beta|)."""
+    channel over N*H*W, biased variance; and mean and var themselves (before epsilon). Bound on out:
+    |gamma| dxn + 4 u (|gamma xn| + |beta|); on mean and var: dmean, dvar."""
     gamma, beta = _channel(inp["gamma"]), _channel(inp["beta"])
-    _, _, _, xn, dxn, _ = _bn_statistics(inp["x"])
+    _, mean, var, _, xn, dmean, dvar, dxn, _ = _bn_statistics(inp["x"])
     out = gamma * xn + beta
-    return {"out": out}, {"out": np.abs(gamma) * dxn + 4 * U64 * (np.abs(gamma * xn) + np.abs(beta))}
+    bounds = {"out": np.abs(gamma) * dxn + 4 * U64 * (np.abs(gamma * xn) + np.abs(beta)), "mean": dmean,
+              "var": dvar}
+    return {"out": out, "mean": mean, "var": var}, bounds
 
 
 def _bn_bwd(inp, case):
-    """Closed form of the training-mode BN gradient (not the book's step-by-step derivation):
-    dbeta = sum(dout), dgamma = sum(dout xn), dx = gamma / std (dout - mean(dout) - xn mean(dout xn)),
-    sums per channel over N*H*W with math.fsum.
+    """Closed form of the BN gradient with the given statistics (not the book's step-by-step
+    derivation), xn = (x - mean) / std from the inputs mean and var: dbeta = sum(dout),
+    dgamma = sum(dout xn), dx = gamma / std (dout - mean(dout) - (xn - mean(xn)) mean(dout xn)), sums
+    per channel over N*H*W with math.fsum. (The book's derivation, written out with arbitrary mean and
+    var, gives this; with x's exact statistics mean(xn) = 0 and it is the usual training-mode
+    gradient. The given statistics are x's rounded to float32, so mean(xn) is small but not 0.)
 
-    Bounds, with S = |gamma| / std, m2 = mean(dout xn): dbeta (n + 1) u sum|dout|; dgamma
-    sum(|dout| dxn) + (n + 2) u sum|dout xn|; dx S times [ (|dout| + |m1| + |xn m2|)(dstd + 4 u)
-    + dm1 + |xn| dm2 + |m2| dxn + (n + 2) u (mean|dout| + mean|xn| |m2|) ], where dm1 = (n + 2) u
-    mean|dout| and dm2 = mean(|dout| dxn) + (n + 2) u mean|dout xn| are the errors of the two
-    means, and the last term is the reference's own sum of its n intermediate terms (dmu).
+    Bounds, with S = |gamma| / std, m1 = mean(dout), m0 = mean(xn), m2 = mean(dout xn): dbeta (n + 1) u
+    sum|dout|; dgamma sum(|dout| dxn) + (n + 2) u sum|dout xn|; dx S times [ (|dout| + |m1|
+    + |(xn - m0) m2|)(dstd + 4 u) + dm1 + |xn - m0| dm2 + |m2| (dxn + dm0) + (n + 2) u (mean|dout|
+    + mean|xn - m0| |m2| + |m0 m2|) ], where dm1 = (n + 2) u mean|dout|, dm0 = mean(dxn) + (n + 2) u
+    mean|xn| and dm2 = mean(|dout| dxn) + (n + 2) u mean|dout xn| are the errors of the three means,
+    and the last term is the reference's own sum of its n intermediate terms (dmu).
     """
     x, gamma, dout = inp["x"], inp["gamma"], inp["dout"]
-    n, _, std, xn, dxn, dstd = _bn_statistics(x)
+    n, _, _, std, xn, _, _, dxn, dstd = _bn_statistics(x, (inp["mean"], inp["var"]))
     channels = x.shape[1]
-    dbeta = np.array([math.fsum(dout[:, c].ravel()) for c in range(channels)])
-    dgamma = np.array([math.fsum((dout * xn)[:, c].ravel()) for c in range(channels)])
-    m1, m2 = _channel(dbeta / n), _channel(dgamma / n)
+    per_channel_fsum = lambda a: np.array([math.fsum(a[:, c].ravel()) for c in range(channels)])  # noqa: E731
+    dbeta = per_channel_fsum(dout)
+    dgamma = per_channel_fsum(dout * xn)
+    m0, m1, m2 = _channel(per_channel_fsum(xn) / n), _channel(dbeta / n), _channel(dgamma / n)
     s = _channel(np.abs(gamma) / std)
-    dx = _channel(gamma / std) * (dout - m1 - xn * m2)
+    centred = xn - m0
+    dx = _channel(gamma / std) * (dout - m1 - centred * m2)
+    channel_mean = lambda a: a.mean(axis=(0, 2, 3), keepdims=True)  # noqa: E731
     abs_dout = np.abs(dout)
-    mean_abs_dout = abs_dout.mean(axis=(0, 2, 3), keepdims=True)
-    mean_abs_dout_xn = np.abs(dout * xn).mean(axis=(0, 2, 3), keepdims=True)
-    dm1 = (n + 2) * U64 * mean_abs_dout
-    dm2 = (abs_dout * dxn).mean(axis=(0, 2, 3), keepdims=True) + (n + 2) * U64 * mean_abs_dout_xn
-    own_sum = (n + 2) * U64 * (mean_abs_dout + np.abs(xn).mean(axis=(0, 2, 3), keepdims=True) * np.abs(m2))
-    dx_bound = s * ((abs_dout + np.abs(m1) + np.abs(xn * m2)) * (dstd + 4 * U64) + dm1 + np.abs(xn) * dm2
-                    + np.abs(m2) * dxn + own_sum)
+    dm1 = (n + 2) * U64 * channel_mean(abs_dout)
+    dm0 = channel_mean(dxn) + (n + 2) * U64 * channel_mean(np.abs(xn))
+    dm2 = channel_mean(abs_dout * dxn) + (n + 2) * U64 * channel_mean(np.abs(dout * xn))
+    own_sum = (n + 2) * U64 * (channel_mean(abs_dout) + channel_mean(np.abs(centred)) * np.abs(m2)
+                               + np.abs(m0 * m2))
+    dx_bound = s * ((abs_dout + np.abs(m1) + np.abs(centred * m2)) * (dstd + 4 * U64) + dm1
+                    + np.abs(centred) * dm2 + np.abs(m2) * (dxn + dm0) + own_sum)
     per_channel_sum = lambda a: a.sum(axis=(0, 2, 3))  # noqa: E731
     bounds = {"dx": dx_bound,
               "dgamma": per_channel_sum(abs_dout * dxn) + (n + 2) * U64 * per_channel_sum(np.abs(dout * xn)),
@@ -186,22 +211,22 @@ def _product_sum(a, b, axis):
 
 
 def _gemm_tn(inp, case):
-    """dW[i, j] = sum_k x[k, i] dout[k, j]. Bound 2 gamma(K) sum_k |x[k, i] dout[k, j]| (K products
-    and K - 1 additions on each side, in different orders)."""
-    value, scale, k = _product_sum(inp["x"][:, :, None], inp["dout"][:, None, :], axis=0)
-    return {"dW": value}, {"dW": 2 * _gamma(k) * scale}
+    """c[i, j] = sum_k a[k, i] b[k, j]. Bound 2 gamma(K) sum_k |a[k, i] b[k, j]| (K products and K - 1
+    additions on each side, in different orders)."""
+    value, scale, k = _product_sum(inp["a"][:, :, None], inp["b"][:, None, :], axis=0)
+    return {"c": value}, {"c": 2 * _gamma(k) * scale}
 
 
 def _gemm_nt(inp, case):
-    """dx[r, i] = sum_j dout[r, j] W[i, j]. Bound 2 gamma(K) sum_j |dout[r, j] W[i, j]|."""
-    value, scale, k = _product_sum(inp["dout"][:, None, :], inp["W"][None, :, :], axis=2)
-    return {"dx": value}, {"dx": 2 * _gamma(k) * scale}
+    """c[r, i] = sum_j a[r, j] b[i, j]. Bound 2 gamma(K) sum_j |a[r, j] b[i, j]|."""
+    value, scale, k = _product_sum(inp["a"][:, None, :], inp["b"][None, :, :], axis=2)
+    return {"c": value}, {"c": 2 * _gamma(k) * scale}
 
 
 def _gemm_nn(inp, case):
-    """out[r, j] = sum_i x[r, i] W[i, j]. Bound 2 gamma(K) sum_i |x[r, i] W[i, j]|."""
-    value, scale, k = _product_sum(inp["x"][:, :, None], inp["W"][None, :, :], axis=1)
-    return {"out": value}, {"out": 2 * _gamma(k) * scale}
+    """c[r, j] = sum_i a[r, i] b[i, j]. Bound 2 gamma(K) sum_i |a[r, i] b[i, j]|."""
+    value, scale, k = _product_sum(inp["a"][:, :, None], inp["b"][None, :, :], axis=1)
+    return {"c": value}, {"c": 2 * _gamma(k) * scale}
 
 
 def _bias_add(inp, case):
@@ -342,17 +367,48 @@ EXP_OVERFLOW = 89.0     # exp(x) overflows float32 above about 88.72
 EXP_UNDERFLOW = -104.0  # exp(x) is 0 in float32 below about -103.97
 
 
+def _pool_windows_in_output_order(x, p):
+    """x's pooling windows (non-overlapping, tiling H and W) as rows in the C order of the pooling
+    output (n, c, i, j), each in row-major window order."""
+    n_, c_, h_, w_ = x.shape
+    ph, pw = p["pool_h"], p["pool_w"]
+    assert p["stride"] == ph == pw and p["pad"] == 0 and h_ % ph == 0 and w_ % pw == 0
+    return x.reshape(n_, c_, h_ // ph, ph, w_ // pw, pw).transpose(0, 1, 2, 4, 3, 5).reshape(-1, ph * pw)
+
+
+def _tie_problems(x, p):
+    """The pooling tie rule of input_problems (POOL_X in ref/case_spec.py)."""
+    windows = _pool_windows_in_output_order(x, p)
+    at_max = windows == windows.max(axis=1, keepdims=True)
+    period, ties = case_spec.POOL_TIE_PERIOD, case_spec.POOL_TIES
+    problems = []
+    for w in range(len(windows)):
+        positions = tuple(int(i) for i in np.flatnonzero(at_max[w]))
+        wanted = ties[(w // period) % len(ties)] if w % period == 0 else positions[:1]
+        if positions != wanted or (len(wanted) == windows.shape[1] and windows[w].any()):
+            problems.append(f"x: window {w} has its maximum at {positions}, the rule says {wanted}")
+            break
+    if len(windows) < period * len(ties):
+        problems.append(f"x: {len(windows)} windows, too few for every tie pattern")
+    return problems
+
+
 def input_problems(op, case, inputs):
     """The rules the drawn inputs of a case break, as strings (empty when it is fine).
 
     Every float input: finite, not all zero, not constant. Labels t: int32, in [0, classes), every
     class present when there are at least as many labels. ReLU x: negative, positive and exactly
-    zero elements. Pooling x: every window has one maximum (in float32, as stored). BN: gamma not
-    all 1, beta not all 0, channels of different scales (std ratio >= 4), some with |mean| / std >= 50
-    and some <= 2. 2-D operands of bias-gradient, GEMM and bias-add cases: no constant row or column.
-    Softmax x: rows that overflow exp in float32 without the row-max subtraction, rows that
-    underflow, and unshifted rows. Adam: v >= 0, and elements where the updated v is 0 or its square
-    root is at most eps = 1e-7, with m nonzero there.
+    zero elements. Pooling x (in float32, as stored; windows in the C order of the pooling output):
+    window w has a tied maximum exactly when w % POOL_TIE_PERIOD == 0, at the positions of
+    POOL_TIES[(w // POOL_TIE_PERIOD) % 8] (a window of zeros for the first), every pattern occurs,
+    and every other window has one maximum. BN: gamma not all 1, beta not all 0, channels of
+    different scales (std ratio >= 4); benign: every |mean| / std <= 0.3 and some variance <= 1e-5
+    (epsilon matters); stress: some |mean| / std >= 20 and some <= 1; the backward case's mean and
+    var within float32 rounding of x's own statistics, var > 0. 2-D operands of
+    bias-gradient, GEMM and bias-add cases: no constant row or column. Softmax x: rows that overflow
+    exp in float32 without the row-max subtraction, rows that underflow, and unshifted rows. Adam:
+    v >= 0, and elements where the updated v is 0 or its square root is at most eps = 1e-7, with m
+    nonzero there.
     """
     problems = []
     for name, a in inputs.items():
@@ -377,12 +433,7 @@ def input_problems(op, case, inputs):
             if not present.any():
                 problems.append(f"x: no {label} element")
     if op in ("int_maxpool_fwd", "int_maxpool_bwd"):
-        p = case.params
-        windows = util.im2col(inputs["x"], p["pool_h"], p["pool_w"], p["stride"], p["pad"])
-        windows = windows.reshape(-1, p["pool_h"] * p["pool_w"])
-        ties = int(((windows == windows.max(axis=1, keepdims=True)).sum(axis=1) > 1).sum())
-        if ties:
-            problems.append(f"x: {ties} pooling windows with a tied maximum")
+        problems += _tie_problems(inputs["x"], case.params)
     if op in ("op03_bn_fwd", "op03_bn_bwd"):
         if np.all(inputs["gamma"] == 1):
             problems.append("gamma: all 1")
@@ -393,8 +444,22 @@ def input_problems(op, case, inputs):
         ratio = np.abs(mean) / std
         if std.max() / std.min() < 4:
             problems.append("x: channel scales differ by less than 4x")
-        if ratio.max() < 50 or ratio.min() > 2:
-            problems.append("x: no channel with |mean| / std >= 50, or none with <= 2")
+        if case.name.startswith("benign"):
+            if ratio.max() > 0.3:
+                problems.append("x: a channel mean farther than 0.3 standard deviations from 0")
+            if np.min(std**2) > 1e-5:
+                problems.append("x: no channel variance at or below 1e-5, where epsilon matters")
+        elif ratio.max() < 20 or ratio.min() > 1:
+            problems.append("x: no channel with |mean| / std >= 20, or none with <= 1")
+        if "mean" in inputs:  # the given statistics: x's, rounded to float32 (u |value|), give or take
+            n = x.size // x.shape[1]  # the float64 sums' error on either side, 2 n u times their terms
+            terms = {"mean": np.abs(x).mean(axis=(0, 2, 3)), "var": std**2}
+            for name, value in (("mean", mean), ("var", std**2)):
+                stored = inputs[name].astype(np.float64)
+                if np.any(np.abs(stored - value) > U32 * np.abs(value) + 2 * n * U64 * terms[name]):
+                    problems.append(f"{name}: not x's per-channel statistic rounded to float32")
+            if not np.all(inputs["var"] > 0):
+                problems.append("var: not positive")
     if op in GEMM_LIKE:
         for name, a in inputs.items():
             if a.ndim == 2 and any(np.any(a.min(axis=axis) == a.max(axis=axis)) for axis in (0, 1)):
@@ -487,35 +552,6 @@ def test_softmax_needs_the_row_max_subtraction(case):
     assert _relative(dx, expected["dx"]) <= 32 * U32
 
 
-@pytest.mark.parametrize("case", _cases("op03_bn_fwd"), ids=lambda case: case.name)
-def test_bn_needs_per_channel_two_pass_statistics(case):
-    """Float32 kernels with pairwise sums over each channel's N*H*W values: the right one (two-pass
-    variance) is within 1e-5 of float64 (measured: about 1e-6); one with E[x^2] - E[x]^2 is off by at
-    least 1e-4 and 100 x the right one (measured: 3e-4 to 6e-4); one with statistics over all
-    channels is off by at least 0.1. The reference's own float32 run (sequential sums) stays within
-    2e-4 (measured: 6e-5 to 8e-5)."""
-    inputs = _draw(case)
-    x, gamma, beta = inputs["x"], inputs["gamma"], inputs["beta"]
-    expected = OPS["op03_bn_fwd"].reference(_as_float64(inputs), case)["out"]
-    reference32 = OPS["op03_bn_fwd"].reference(inputs, case)["out"]
-    per_channel = np.ascontiguousarray(x.transpose(1, 0, 2, 3).reshape(x.shape[1], -1))
-    mean = per_channel.mean(axis=1)
-
-    def bn(mean, var):
-        std = np.sqrt(var + np.float32(1e-6))
-        return _channel(gamma) * (x - _channel(mean)) / _channel(std) + _channel(beta)
-
-    right = _relative(bn(mean, ((per_channel - mean[:, None]) ** 2).mean(axis=1)), expected)
-    one_pass = _relative(bn(mean, np.maximum((per_channel**2).mean(axis=1) - mean**2, 0)), expected)
-    overall_mean = per_channel.mean()
-    overall_var = ((per_channel - overall_mean) ** 2).mean()
-    global_stats = _relative(bn(np.full_like(mean, overall_mean), np.full_like(mean, overall_var)), expected)
-    assert right <= 1e-5
-    assert one_pass >= max(1e-4, 100 * right), (one_pass, right)
-    assert global_stats >= 0.1
-    assert _relative(reference32, expected) <= 2e-4
-
-
 @pytest.mark.parametrize("case", OPS["op01_adam"].cases(1), ids=lambda case: case.name)
 def test_adam_eps_and_its_position_matter(case):
     """With the manifest's float32 scalars, CONTEXT §4's update reproduces the float32 reference bit
@@ -540,6 +576,46 @@ def test_adam_eps_and_its_position_matter(case):
     for label, denominator in (("eps 1e-8", np.sqrt(v_new) + np.float32(1e-8)),
                                ("eps in sqrt", np.sqrt(v_new + np.float32(1e-7)))):
         assert _relative(update(denominator), expected) >= 1e-5, label
+
+
+@pytest.mark.parametrize("case", _cases("int_maxpool_bwd"), ids=lambda case: case.name)
+def test_maxpool_gradient_goes_to_the_first_tied_maximum(case):
+    """The expected dx gives each window's whole dout to its first maximum in row-major window order,
+    as the book's np.argmax does, also where the maximum is tied. Kernels that split dout equally among
+    the tied maxima, give it to the last of them, or take the first in column-major order differ from
+    it at the tied windows only (and at all those of the patterns concerned), by |dout| there: at least
+    0.1 relative to max|dx|. The right rule, written here, gives the expected dx bit for bit."""
+    inputs = _draw(case)
+    x, dout, p = inputs["x"], inputs["dout"], case.params
+    expected = OPS["int_maxpool_bwd"].reference(_as_float64(inputs), case)["dx"]
+    windows = _pool_windows_in_output_order(x, p)
+    at_max = windows == windows.max(axis=1, keepdims=True)
+    count = at_max.sum(axis=1, keepdims=True)
+    k, size = p["pool_h"], windows.shape[1]
+    column_major = np.arange(size).reshape(k, k).T.ravel()  # window positions in column-major order
+    first = np.argmax(at_max, axis=1)
+    rules = {
+        "first": np.eye(size, dtype=bool)[first],
+        "split": at_max / count,
+        "last": np.eye(size, dtype=bool)[size - 1 - np.argmax(at_max[:, ::-1], axis=1)],
+        "column-major first": np.eye(size, dtype=bool)[column_major[np.argmax(at_max[:, column_major], axis=1)]],
+    }
+    flat_dout = dout.reshape(-1, 1)  # the pooling output in C order, one row per window
+    n_, c_, h_, w_ = x.shape
+
+    def dx_of(share):
+        per_window = (share * flat_dout).astype(np.float32)
+        return per_window.reshape(n_, c_, h_ // k, w_ // k, k, k).transpose(0, 1, 2, 4, 3, 5).reshape(x.shape)
+
+    assert np.array_equal(dx_of(rules["first"]), expected)
+    tied_windows = np.flatnonzero(count[:, 0] > 1)
+    assert len(tied_windows) == -(-len(windows) // case_spec.POOL_TIE_PERIOD)  # every 5th window
+    for name in ("split", "last", "column-major first"):
+        wrong = dx_of(rules[name])
+        differs = _pool_windows_in_output_order(wrong != expected, p).any(axis=1)
+        assert set(np.flatnonzero(differs)) <= set(tied_windows), name
+        assert differs.sum() >= 0.9 * len(tied_windows) * (0.25 if name == "column-major first" else 1), name
+        assert _relative(wrong, expected) >= 0.1, name
 
 
 @pytest.mark.parametrize("case", _cases("op01_relu_bwd"), ids=lambda case: case.name)

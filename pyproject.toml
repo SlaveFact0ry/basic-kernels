@@ -25,3 +25,11 @@ explicit = true
 testpaths = ["tests"]
 # The ref package is not installed; tests import it from the repository root.
 pythonpath = ["."]
+# No silent pass (CONTEXT §1.5): a test with no parameters is a collection error, an xfail marker that passes
+# fails the run, and the summary lists every outcome other than a pass. The tests run one at a time.
+empty_parameter_set_mark = "fail_at_collect"
+xfail_strict = true
+# -p: the runner options (--backends, --build-dir, ...) as a plugin loaded before pytest reads the command line
+# for test paths, so that `--build-dir DIR` is not taken for a test path (tests/runner_options.py); it is
+# imported from the repository root, which pythonpath puts on sys.path first.
+addopts = "-ra -p tests.runner_options"

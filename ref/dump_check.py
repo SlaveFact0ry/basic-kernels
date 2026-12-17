@@ -11,17 +11,26 @@ whether the check passed or not.
 The rules, in the order a case is checked:
 
 - empty: <dir> is missing, not a directory, or holds no case directory.
-- tree: an entry that a dump does not write: a file or symbolic link at the top or op level, an op
-  directory with no case directory in it, a symbolic link or directory inside a case directory.
+- tree: an entry that a dump does not write: a file or symbolic link at the top (other than
+  environment.json) or op level, an op directory with no case directory in it, a symbolic link or
+  directory inside a case directory.
+- environment: <dir>/environment.json missing, not a regular file, not ASCII JSON, or not a record as
+  ref/dump.py writes one (exactly its keys python, numpy, numpy_dispatch, blas, with values of their
+  form; ref.dump.environment_problem). Checked once per tree, when it has a case directory. A valid
+  record that differs from the environment --check runs in is not a violation: the check prints a
+  "note:" line naming the differences. Nothing that --check verifies depends on where the tree was
+  dumped (the files against their manifests, the spec, and the fp32 against the fp64 files within the
+  bounds), so a tree dumped on another machine is still a valid tree; only a byte-for-byte comparison
+  with a dump made here would differ, which the note says.
 - manifest-json: manifest.json missing, not a regular file, not ASCII JSON, or not a JSON object.
-- manifest-keys: the manifest's keys are not CONTEXT §6's (op, case, seed, ref_commit, layout, inputs,
-  expected, params) plus "blas" (ref/dump.py's extension), or a tensor entry's are not {file, dtype,
-  shape} (inputs) or {fp64, fp32, shape} (expected).
+- manifest-keys: the manifest's keys are not exactly CONTEXT §6's eight (op, case, seed, ref_commit,
+  layout, inputs, expected, params): a missing key and any other key are violations (decided
+  2026-12-17); or a tensor entry's are not {file, dtype, shape} (inputs) or {fp64, fp32, shape}
+  (expected).
 - manifest-value: a value of the wrong type or content: op and case not the directory names, seed not
   a non-negative int, ref_commit not a commit hash (with "-dirty"), layout not NCHW, a tensor name or
   file name not what the dump writes (<name>.npy, <name>.f64.npy, <name>.f32.npy), a dtype other than
-  float32 or int32, a shape not a list of non-negative ints, a param not a finite int or float, blas
-  not a non-empty list of records.
+  float32 or int32, a shape not a list of non-negative ints, a param not a finite int or float.
 - unknown-case: <op>/<case> is not a case of ref/case_spec.py (the op is not in OPS, or OPS[op] does
   not generate this name for the batch size in it). Every rule that needs only the files still runs
   on it; the spec comparison does not, and the float32 bound runs if the op has a model.
@@ -62,12 +71,13 @@ from pathlib import Path
 import numpy as np
 from threadpoolctl import threadpool_limits
 
-from ref import fp32_bounds
+from ref import fp32_bounds, provisional
 from ref.case_spec import OPS, collect_cases
-from ref.dump import BATCH_SUFFIX, BLAS_KEYS, INPUT_DTYPES, LAYOUT, RUNS, spec_case
+from ref.dump import (BATCH_SUFFIX, ENVIRONMENT_FILE, ENVIRONMENT_KEYS, INPUT_DTYPES, LAYOUT, RUNS, DumpError,
+                      environment, environment_problem, spec_case)
 
 SECTION6_KEYS = ("op", "case", "seed", "ref_commit", "layout", "inputs", "expected", "params")
-MANIFEST_KEYS = SECTION6_KEYS + ("blas",)
+MANIFEST_KEYS = SECTION6_KEYS  # nothing else (decided 2026-12-17)
 INPUT_KEYS = ("file", "dtype", "shape")
 EXPECTED_KEYS = tuple(key for key, _, _ in RUNS) + ("shape",)
 NAME = re.compile(r"[A-Za-z0-9_]+")
@@ -190,12 +200,6 @@ def _check_keys(check, m):
     return usable and "inputs" in m and "expected" in m
 
 
-def _is_blas(value):
-    return isinstance(value, list) and bool(value) and all(
-        isinstance(lib, dict) and list(lib) == list(BLAS_KEYS)
-        and all(item is None or isinstance(item, str) for item in lib.values()) for lib in value)
-
-
 def _check_values(check, m):
     """manifest-value for everything but the keys (checked before); return whether the tensor entries
     (names, file names, dtypes, shapes) are usable for checking the files."""
@@ -246,8 +250,6 @@ def _check_values(check, m):
         for name, value in params.items():
             if not (_is_int(value) or (isinstance(value, float) and math.isfinite(value))):
                 bad("params", f"{name} is {value!r}, not a finite int or float", breaks=True)
-    if "blas" in m and not _is_blas(m["blas"]):
-        bad("manifest.json", f'"blas" is not a non-empty list of records with keys {list(BLAS_KEYS)}')
     return tensors_ok
 
 
@@ -484,16 +486,50 @@ def _check_fp32(check, info, inputs, runs):
 # The tree.
 
 
+def _check_environment(tree):
+    """([Violation] of the environment rule, [note line]) for tree's ENVIRONMENT_FILE. Call it inside the
+    one-thread BLAS limit (ref.dump.environment)."""
+    path = tree / ENVIRONMENT_FILE
+
+    def violation(what):
+        return [Violation(ENVIRONMENT_FILE, "environment", "", what)], []
+
+    if not _regular(path):
+        return violation("missing" if not (path.exists() or path.is_symlink()) else "not a regular file")
+    try:
+        content = json.loads(path.read_bytes().decode("ascii"))
+    except (UnicodeDecodeError, ValueError) as error:
+        return violation(f"not ASCII JSON ({' '.join(str(error).split())})")
+    problem = environment_problem(content)
+    if problem:
+        return violation(f"not an environment record as ref.dump writes it: {problem}")
+    try:
+        here = environment()
+    except DumpError as error:
+        return [], [f"note: {ENVIRONMENT_FILE} is not compared with this environment, which cannot be "
+                    f"recorded ({error})"]
+    differ = [key for key in ENVIRONMENT_KEYS if content[key] != here[key]]
+    if not differ:
+        return [], []
+    details = "; ".join(f"{key}: {json.dumps(content[key])} in the tree, {json.dumps(here[key])} here"
+                        for key in differ)
+    return [], [f"note: {ENVIRONMENT_FILE} records another environment than this one ({details}); not a "
+                "violation, the tree is checked in full, but a dump made here need not have the same bytes"]
+
+
 def check_tree(tree):
-    """Check the case tree at tree; return (violations, [CaseInfo], number of case directories)."""
+    """Check the case tree at tree; return (violations, [CaseInfo], number of case directories, [note
+    line]). Notes are information, not violations (the environment rule)."""
     tree = Path(tree)
-    violations, infos, count = [], [], 0
+    violations, infos, count, notes = [], [], 0, []
     if tree.is_symlink() or not tree.is_dir():
         what = "a symbolic link" if tree.is_symlink() else "not a directory" if tree.exists() else "missing"
-        return [Violation(str(tree), "empty", "", f"{what}; no case directory to check")], [], 0
+        return [Violation(str(tree), "empty", "", f"{what}; no case directory to check")], [], 0, []
     present = set()
     with threadpool_limits(limits=1, user_api="blas"):  # the GEMM bounds: same printout on any machine
         for op_dir in sorted(tree.iterdir()):
+            if op_dir.name == ENVIRONMENT_FILE:
+                continue  # the environment rule, below
             if op_dir.is_symlink() or not op_dir.is_dir():
                 violations.append(Violation(op_dir.name, "tree", "", "a symbolic link" if op_dir.is_symlink()
                                             else "a file outside <op>/<case>/"))
@@ -513,11 +549,12 @@ def check_tree(tree):
                     infos.append(info)
             if not cases_here:
                 violations.append(Violation(op_dir.name, "tree", "", "an op directory with no case directory"))
-    if count == 0:
-        violations.append(Violation(str(tree), "empty", "", "no case directory (<op>/<case>/) to check"))
-        return violations, infos, count
-    violations += _missing_cases(tree, present)
-    return violations, infos, count
+        if count == 0:
+            violations.append(Violation(str(tree), "empty", "", "no case directory (<op>/<case>/) to check"))
+            return violations, infos, count, notes
+        found, notes = _check_environment(tree)
+    violations += found + _missing_cases(tree, present)
+    return violations, infos, count, notes
 
 
 def _missing_cases(tree, present):
@@ -597,9 +634,9 @@ def fp32_table(infos):
                          _g(ratio), margin, _g(max(s.detect for s in bounded)),
                          _g(max(s.typical for s in bounded)), cast]
             lines.append(f"| {op} | {name} | {count} | " + " | ".join(cells) + " |")
-    p = fp32_bounds.PROVISIONAL
-    lines += ["", *FP32_LEGEND, f"Bound parameters, PROVISIONAL: lambda {p['lambda']:g}, exp {p['exp']:g} u, "
-              f"log {p['log']:g} u, slack {p['slack']:g} (u = 2**-24)."]
+    p = provisional.FP32_BOUND
+    lines += ["", *FP32_LEGEND, f"Bound parameters, provisional (ref/provisional.py, FP32_BOUND): lambda "
+              f"{p['lambda']:g}, exp {p['exp']:g} u, log {p['log']:g} u, slack {p['slack']:g} (u = 2**-24)."]
     return "\n".join(lines)
 
 
@@ -624,11 +661,16 @@ FP32_LEGEND = (
     "computation can have against its fp64 file. It does not check that the computation is right: both "
     "files come from the same reference, whose correctness rests on S1 (gradient check, PyTorch "
     "cross-check, upstream bit comparison). It cannot see a different algorithm whose effect is within the "
-    "bound: at B = 128 a float32 BatchNorm with the unbiased variance, or with epsilon 0 or 1e-5, stays "
-    "within the out bound, while a one-pass variance, global statistics or a missing gamma do not "
-    "(tests/test_dump.py, test_bn_bound_cannot_tell_some_wrong_batchnorms_from_rounding). A file that is "
-    "float32(fp64) passes every bound; test_fp32_files_are_not_rounded_float64_results is what tells the "
-    "dump's files from one.",
+    "bound. For BatchNorm's forward pass (`python -m tests.fp32_candidates`, its ÷ bound column per output; "
+    "tests/test_fp32_candidates.py, test_bn_bound_cannot_tell_some_wrong_batchnorms_from_rounding): out's "
+    "bound catches epsilon 1e-5, epsilon 0 (benign only), a one-pass variance E[x^2] - E[x]^2 with "
+    "sequential sums (stress only: in the benign case it is exact), statistics over all channels or per "
+    "feature, a missing gamma or mean subtraction; var's bound catches a one-pass variance with sequential "
+    "sums (stress), with pairwise sums only marginally (÷ bound 1.1 to 2.2 over seeds 0 to 4, `python -m tests.fp32_candidates --op op03_bn_fwd --seed 0 --seed 1 --seed 2 --seed 3 --seed 4`), "
+    "var + epsilon (benign only) and wrong statistics; mean's bound only statistics over all channels. None "
+    "catches the unbiased variance, nor in the stress case epsilon 0 or var + epsilon. "
+    "A file that is float32(fp64) passes every bound; test_fp32_files_are_not_rounded_float64_results is "
+    "what tells the dump's files from one.",
 )
 
 
@@ -676,9 +718,11 @@ def interface_table(infos):
 
 def run(directory):
     """Check directory, print the violations, the summary and the two tables; return the exit status."""
-    violations, infos, count = check_tree(directory)
+    violations, infos, count, notes = check_tree(directory)
     for violation in violations:
         print(violation.line())
+    for note in notes:
+        print(note)
     found = f"{len(violations)} violation{'s' * (len(violations) != 1)}" if violations else "no violation"
     summary = f"{found}; {count} case director{'ies' if count != 1 else 'y'} checked"
     print(f"\n## fp32 against fp64\n\n{fp32_table(infos)}\n")

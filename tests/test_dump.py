@@ -1,15 +1,17 @@
-"""Tests for ref/dump.py (CONTEXT §6, §9 S2): the files and manifests of a dump, its determinism (per-case
-seeding, byte-equal re-dumps), the fp32 run, Adam's params through JSON, ref_commit, and the handling of
-the output directory (stale, partial, foreign); and for `--check` (ref/dump_check.py, with the float32
-error bounds of ref/fp32_bounds.py): a dump passes, and every corrupted copy fails with the rule, case and
-file concerned. Dumps use batch sizes 2 and 3 into temporary directories; the real batch sizes are the
-task's completion check."""
+"""Tests for ref/dump.py (CONTEXT §6, §9 S2): the files, manifests and environment.json of a dump, its
+determinism (per-case seeding, byte-equal re-dumps), the fp32 run, Adam's params through JSON,
+ref_commit, and the handling of the output directory (stale, partial, foreign, and the staging
+directories with their marker); and for `--check` (ref/dump_check.py, with the float32 error bounds of
+ref/fp32_bounds.py): a dump passes, and every corrupted copy fails with the rule, case and file
+concerned. Dumps use batch sizes 2 and 3 into temporary directories; the real batch sizes are the task's
+completion check."""
 
 import ctypes
 import dataclasses
 import filecmp
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -21,13 +23,14 @@ import numpy as np
 import pytest
 from threadpoolctl import threadpool_limits
 
-from ref import case_spec, dump, dump_check, fp32_bounds
+from ref import case_spec, dump, dump_check, fp32_bounds, provisional
 from ref.case_spec import OPS, collect_cases
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SECTION6_KEYS = ["op", "case", "seed", "ref_commit", "layout", "inputs", "expected", "params"]
-MANIFEST_KEYS = SECTION6_KEYS + ["blas"]  # "blas": the owner's addition (task 015, Q19 item 17)
+MANIFEST_KEYS = SECTION6_KEYS  # nothing else; the environment is in environment.json (decided 2026-12-17)
+ENVIRONMENT_KEYS = ["python", "numpy", "numpy_dispatch", "blas"]
 NPY_DTYPES = {"float32": "<f4", "int32": "<i4"}
 IN_PLACE = {"op00_saxpy": ["y"], "op01_adam": ["p", "m", "v"]}  # Q12 (a)
 BATCH_INDEPENDENT = {"op00_saxpy", "op01_adam"}
@@ -89,14 +92,14 @@ def test_one_case_directory_per_collected_case(trees):
         assert [(d.parent.name, d.name) for d, _ in manifests] == sorted(
             (op, case.name) for op, cases in collect_cases(batches).items() for case in cases)
         assert all((m["op"], m["case"]) == (d.parent.name, d.name) for d, m in manifests)
-        assert sorted(p.name for p in trees[name].iterdir()) == sorted(OPS)
+        assert sorted(p.name for p in trees[name].iterdir()) == sorted([*OPS, "environment.json"])
 
 
 def test_manifest_keys_and_types(trees):
     cases = collect_cases([2])
     for _, m in _manifests(trees["b2"]):
         case = next(c for c in cases[m["op"]] if c.name == m["case"])
-        assert list(m) == MANIFEST_KEYS
+        assert list(m) == MANIFEST_KEYS  # exactly CONTEXT §6's eight, in its order
         assert m["seed"] == 0 and type(m["seed"]) is int
         assert re.fullmatch(r"[0-9a-f]{40}(-dirty)?", m["ref_commit"])
         assert m["layout"] == "NCHW"
@@ -108,7 +111,46 @@ def test_manifest_keys_and_types(trees):
         assert list(m["expected"]) == list(case.expected)
         assert m["params"] == case.params
         assert all(type(value) in (int, float) for value in m["params"].values())
-        assert m["blas"] and all(list(lib) == list(dump.BLAS_KEYS) for lib in m["blas"])
+
+
+def test_environment_file_records_this_environment(trees):
+    """environment.json: the keys in order, this interpreter and NumPy, the exp and log dispatch targets
+    and the BLAS record, nothing run-dependent; the same bytes in every dump made here."""
+    text = (trees["b2"] / "environment.json").read_text(encoding="ascii")
+    record = json.loads(text)
+    assert list(record) == ENVIRONMENT_KEYS == list(dump.ENVIRONMENT_KEYS)
+    assert record["python"] == {"implementation": platform.python_implementation(),
+                                "version": platform.python_version()}
+    assert record["python"]["version"].startswith(".".join(map(str, sys.version_info[:3])))
+    assert record["numpy"] == np.__version__
+    assert list(record["numpy_dispatch"]) == ["exp", "log"]
+    for name, targets in record["numpy_dispatch"].items():
+        info = np.lib.introspect.opt_func_info(func_name=f"^{name}$")[name]
+        assert targets == {"float32": info["ff"]["current"], "float64": info["dd"]["current"]}
+    with threadpool_limits(limits=1, user_api="blas"):
+        assert record["blas"] == dump.blas_record()
+        assert record == dump.environment()
+    assert dump.environment_problem(record) is None
+    assert dump.manifest_text(record) == text and text.endswith("}\n")
+    assert "num_threads" not in text and "/" not in text and "\\" not in text
+    host = socket.gethostname()
+    assert not host or host not in text
+    for name in ("b2_b3", "b2_again"):
+        assert (trees[name] / "environment.json").read_bytes() == text.encode("ascii")
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.pop("numpy"), lambda r: r.update(host="mine"), lambda r: r.update(numpy=2),
+    lambda r: r["python"].pop("version"), lambda r: r["numpy_dispatch"].pop("log"),
+    lambda r: r["numpy_dispatch"]["exp"].update(float16="X"), lambda r: r.update(blas=[]),
+    lambda r: r["blas"][0].pop("architecture"), lambda r: r.update(blas={"version": "1"})],
+    ids=["missing key", "extra key", "numpy not a string", "python version missing", "no log",
+         "extra dispatch type", "empty blas", "blas key missing", "blas not a list"])
+def test_environment_problem_names_what_is_not_a_record(trees, change):
+    record = json.loads((trees["b2"] / "environment.json").read_text(encoding="ascii"))
+    change(record)
+    assert dump.environment_problem(record)
+    assert dump.environment_problem([record])
 
 
 def test_ref_commit_is_git_head_with_dirty_suffix(trees):
@@ -306,6 +348,15 @@ def _plant(tmp_path, out, foreign):
     if foreign == "top_level_file":
         (out / "README.txt").write_text("mine\n")
         return "README.txt"
+    if foreign == "foreign_environment_json":  # the dump's name, someone else's content
+        (out / "environment.json").unlink()
+        (out / "environment.json").write_text('{"python": "mine"}\n')
+        return "environment.json"
+    if foreign == "environment_json_is_a_directory":
+        (out / "environment.json").unlink()
+        (out / "environment.json").mkdir()
+        (out / "environment.json" / "notes.txt").write_text("mine\n")
+        return "environment.json"
     if foreign == "unknown_op":
         shutil.copytree(case, out / "op99_mine" / "relu1_b2")
         return "op99_mine"
@@ -343,8 +394,9 @@ def _plant(tmp_path, out, foreign):
 
 
 @pytest.mark.parametrize("foreign", [
-    "lookalike", "out_is_file", "out_is_symlink", "top_level_file", "unknown_op", "extra_file", "extra_npy",
-    "nested_dir", "manifest_disagrees", "manifest_not_json", "no_manifest", "symlink_file", "symlink_case"])
+    "lookalike", "out_is_file", "out_is_symlink", "top_level_file", "foreign_environment_json",
+    "environment_json_is_a_directory", "unknown_op", "extra_file", "extra_npy", "nested_dir",
+    "manifest_disagrees", "manifest_not_json", "no_manifest", "symlink_file", "symlink_case"])
 def test_out_that_is_not_a_previous_dump_is_refused_and_left_alone(tmp_path, foreign, capsys):
     """The dump deletes nothing it did not write: anything else in --out stops it, naming the path."""
     out = tmp_path / "o4"
@@ -389,131 +441,291 @@ def test_failure_midway_leaves_out_as_it_was(tmp_path, monkeypatch, existing):
     assert _leftovers(out) == []
 
 
-def _marked_staging(parent, name):
-    """A staging directory as a killed run leaves it: with the dump's marker."""
+def test_a_previous_dump_in_the_s2_format_is_replaced(tmp_path):
+    """A tree from before environment.json (none at the top, "blas" in every manifest) is a previous dump:
+    replaced by one in the new format."""
+    out = tmp_path / "cases"
+    dump.dump(out, _small("op01_relu_fwd"), 0)
+    (out / "environment.json").unlink()
+    for path in out.glob("*/*/manifest.json"):
+        manifest = json.loads(path.read_text(encoding="ascii"))
+        manifest["blas"] = [{"internal_api": "openblas", "version": "0"}]
+        _replace(path, json.dumps(manifest).encode("ascii"))
+    dump.dump(out, _small("op01_relu_fwd"), 0)
+    assert (out / "environment.json").is_file()
+    assert all(list(json.loads(p.read_text())) == MANIFEST_KEYS for p in out.glob("*/*/manifest.json"))
+
+
+MARKER_TEXT = "A staging directory of ref.dump; see Leftovers in ref/dump.py.\n"
+
+
+def test_the_marker_is_the_documented_file_and_text():
+    assert (dump.STAGING_MARKER, dump.STAGING_MARKER_TEXT) == (".ref-dump-staging", MARKER_TEXT)
+    assert dump.STAGING_MARKER_TEMPORARY == ".ref-dump-staging.tmp"
+    assert (dump.STAGING_NEW, dump.STAGING_OLD) == ("new", "old")
+
+
+def _marked_staging(parent, name, text=MARKER_TEXT):
+    """A staging directory as a killed run leaves it: the marker, nothing else yet."""
     staging = parent / name
     staging.mkdir()
-    (staging / dump.STAGING_MARKER).write_text("A staging directory of ref.dump; see Leftovers in ref/dump.py.\n")
+    (staging / dump.STAGING_MARKER).write_text(text)
     return staging
 
 
-def test_leftover_staging_directories_are_removed_if_they_are_the_dumps(tmp_path, capsys):
+def test_leftover_staging_directories_are_removed_if_marked_and_the_dumps(tmp_path, capsys):
+    """Marked staging directories in every state a killed run leaves are removed by the next run."""
     out = tmp_path / "cases"
+    swap = _marked_staging(tmp_path, ".cases.partial-swap")  # killed between the two renames of the swap
     dump.dump(tmp_path / "earlier", _small("op01_relu_fwd"), 0)
-    (tmp_path / "earlier").rename(tmp_path / ".cases.old-def456")  # killed between the two renames
-    half = _marked_staging(tmp_path, ".cases.partial-abc123") / "op01_relu_fwd" / "relu1_b2"
-    half.mkdir(parents=True)
-    (half / "x.npy").write_bytes(b"half written")  # killed while writing the case's files
-    unwritten = _marked_staging(tmp_path, ".cases.partial-abc124") / "op01_relu_bwd" / "relu2_b2"
+    (tmp_path / "earlier").rename(swap / "old")
+    dump.dump(tmp_path / "later", _small("op01_relu_bwd"), 0)
+    (tmp_path / "later").rename(swap / "new")
+    after = _marked_staging(tmp_path, ".cases.partial-after")  # killed after the swap, removing old/
+    dump.dump(tmp_path / "earlier", _small("op01_relu_fwd", "op02_softmax_ce"), 0)
+    (tmp_path / "earlier").rename(after / "old")
+    (after / "old" / "op01_relu_fwd" / "relu1_b2" / "x.npy").unlink()
+    (after / "old" / "environment.json").unlink()
+    shutil.rmtree(after / "old" / "op02_softmax_ce" / "model_b2")
+    half = _marked_staging(tmp_path, ".cases.partial-abc123") / "new" / "op01_relu_fwd" / "relu1_b2"
+    half.mkdir(parents=True)  # killed while writing a case's files
+    (half / "x.npy").write_bytes(b"half written")
+    (half.parent.parent / "environment.json").write_bytes(b"")  # (or while writing environment.json)
+    unwritten = _marked_staging(tmp_path, ".cases.partial-abc124") / "new" / "op01_relu_bwd" / "relu2_b2"
     unwritten.mkdir(parents=True)
     for name in ("x.npy", "dout.npy", "dx.f64.npy", "dx.f32.npy"):
         (unwritten / name).write_bytes(b"\x93NUMPY")
     (unwritten / "manifest.json").touch()  # killed between creating the manifest and writing it
-    empty = _marked_staging(tmp_path, ".cases.partial-abc125") / "op05_im2col" / "model_b2"
+    empty = _marked_staging(tmp_path, ".cases.partial-abc125") / "new" / "op05_im2col" / "model_b2"
     empty.mkdir(parents=True)  # killed right after the case directory was made
+    _marked_staging(tmp_path, ".cases.partial-abc126")  # killed right after the marker was written
     (tmp_path / ".other.partial-1").mkdir()  # another --out's: not looked at
     dump.dump(out, _small("op01_relu_fwd"), 0)
     assert sorted(p.name for p in tmp_path.iterdir()) == [".other.partial-1", "cases"]
     printed = capsys.readouterr().out
-    assert all(f"removed .cases.{n}, left by an interrupted dump" in printed
-               for n in ("old-def456", "partial-abc123", "partial-abc124", "partial-abc125"))
+    assert all(f"removed .cases.{name}, left by an interrupted dump" in printed
+               for name in ("partial-swap", "partial-after", "partial-abc123", "partial-abc124",
+                            "partial-abc125", "partial-abc126"))
 
 
 def _plant_leftover(tmp_path, kind):
-    """A directory next to --out that looks like a leftover but holds something the dump cannot show it
-    wrote; return (its name, the path of the file at stake relative to it)."""
-    if kind == "unparsable_manifest":  # the reviewer's: someone's manifest.json in an unmarked directory
-        case = tmp_path / ".cases.partial-ccc" / "op00_saxpy" / "n1x"
-        case.mkdir(parents=True)
-        (case / "manifest.json").write_text("precious")
-        return ".cases.partial-ccc", "op00_saxpy/n1x/manifest.json"
-    if kind == "unparsable_manifest_marked":  # even with the marker: not empty, so not provably the dump's
-        case = _marked_staging(tmp_path, ".cases.partial-ccd") / "op00_saxpy" / "n1x"
-        case.mkdir(parents=True)
-        (case / "manifest.json").write_text("precious")
-        return ".cases.partial-ccd", "op00_saxpy/n1x/manifest.json"
-    if kind == "npy_without_manifest_in_old":  # the reviewer's: someone's .npy in a would-be old --out
-        case = tmp_path / ".cases.old-ddd" / "op00_saxpy" / "n1x"
-        case.mkdir(parents=True)
-        (case / "user.npy").write_bytes(b"precious")
-        return ".cases.old-ddd", "op00_saxpy/n1x/user.npy"
-    if kind == "npy_without_manifest_unmarked":
-        case = tmp_path / ".cases.partial-eee" / "op01_relu_fwd" / "relu1_b2"
+    """A directory next to --out that the dump must leave in place; return (its name, the part of the
+    entry the message must name). Every file planted holds b"precious" unless it imitates the dump's."""
+    if kind in ("dump_shaped_unmarked", "dump_shaped_unmarked_new_layout", "complete_dump_as_old"):
+        # the reviewer's counterexample: a directory with the dump's name and shape, but not marked
+        name = {"dump_shaped_unmarked": ".cases.partial-aaa", "dump_shaped_unmarked_new_layout":
+                ".cases.partial-aab", "complete_dump_as_old": ".cases.old-aac"}[kind]
+        tree = tmp_path / name / "new" if kind.endswith("new_layout") else tmp_path / name
+        dump.dump(tmp_path / "made", _small("op01_relu_fwd"), 0)
+        tree.parent.mkdir(exist_ok=True)
+        (tmp_path / "made").rename(tree)
+        return name, dump.STAGING_MARKER
+    if kind == "empty_unmarked":  # e.g. a run killed between creating the directory and the marker
+        (tmp_path / ".cases.partial-bbb").mkdir()
+        return ".cases.partial-bbb", "killed before its marker was complete"
+    if kind in ("only_marker_temporary", "only_marker_temporary_cut_short"):  # killed before the rename
+        (tmp_path / ".cases.partial-bbc").mkdir()
+        text = MARKER_TEXT if kind == "only_marker_temporary" else MARKER_TEXT[:7]
+        (tmp_path / ".cases.partial-bbc" / dump.STAGING_MARKER_TEMPORARY).write_text(text)
+        return ".cases.partial-bbc", "holds only .ref-dump-staging.tmp"
+    if kind == "marker_temporary_and_more":  # the temporary name next to other files: not a killed run's
+        (tmp_path / ".cases.partial-bbd" / "new").mkdir(parents=True)
+        (tmp_path / ".cases.partial-bbd" / dump.STAGING_MARKER_TEMPORARY).write_text(MARKER_TEXT)
+        return ".cases.partial-bbd", "the dump did not mark"
+    if kind in ("marker_other_text", "marker_cut_short"):
+        text = "A staging directory of someone else.\n" if kind == "marker_other_text" else MARKER_TEXT[:10]
+        staging = _marked_staging(tmp_path, ".cases.partial-ccc", text)
+        (staging / "new").mkdir()
+        return ".cases.partial-ccc", dump.STAGING_MARKER
+    if kind == "marker_symlink":  # to a file with the right text: not the marker
+        (tmp_path / "text").write_text(MARKER_TEXT)
+        (tmp_path / ".cases.partial-ddd").mkdir()
+        (tmp_path / ".cases.partial-ddd" / dump.STAGING_MARKER).symlink_to(tmp_path / "text")
+        return ".cases.partial-ddd", dump.STAGING_MARKER
+    if kind == "marker_directory":
+        (tmp_path / ".cases.partial-eee" / dump.STAGING_MARKER).mkdir(parents=True)
+        return ".cases.partial-eee", dump.STAGING_MARKER
+    if kind == "marked_with_another_entry":
+        staging = _marked_staging(tmp_path, ".cases.partial-fff")
+        (staging / "new").mkdir()
+        (staging / "notes.txt").write_bytes(b"precious")
+        return ".cases.partial-fff", "notes.txt"
+    if kind == "marked_in_the_old_layout":  # an S2 staging directory: op directories next to the marker
+        case = _marked_staging(tmp_path, ".cases.partial-ggg") / "op01_relu_fwd" / "relu1_b2"
         case.mkdir(parents=True)
         (case / "x.npy").write_bytes(b"precious")
-        return ".cases.partial-eee", "op01_relu_fwd/relu1_b2/x.npy"
-    if kind == "unnamed_npy_marked":  # marked, half-written case: but user.npy is no file of the case
-        case = _marked_staging(tmp_path, ".cases.partial-fff") / "op01_relu_fwd" / "relu1_b2"
+        return ".cases.partial-ggg", "op01_relu_fwd"
+    if kind == "unparsable_manifest_marked":  # not empty, so not provably the dump's even in new/
+        case = _marked_staging(tmp_path, ".cases.partial-hhh") / "new" / "op00_saxpy" / "n1x"
+        case.mkdir(parents=True)
+        (case / "manifest.json").write_bytes(b"precious")
+        return ".cases.partial-hhh", "new/op00_saxpy/n1x"
+    if kind == "unparsable_environment_marked":
+        staging = _marked_staging(tmp_path, ".cases.partial-iii")
+        (staging / "new").mkdir()
+        (staging / "new" / "environment.json").write_bytes(b"precious")
+        return ".cases.partial-iii", "new/environment.json"
+    if kind == "npy_without_manifest_in_old":  # the reviewer's: someone's .npy in a would-be old --out
+        case = _marked_staging(tmp_path, ".cases.partial-jjj") / "old" / "op00_saxpy" / "n1x"
+        case.mkdir(parents=True)
+        (case / "x.npy").write_bytes(b"precious")  # a name the spec's case has: allowed in new/ only
+        return ".cases.partial-jjj", "old/op00_saxpy/n1x"
+    if kind == "unnamed_npy_marked":  # half-written case in new/: but user.npy is no file of the case
+        case = _marked_staging(tmp_path, ".cases.partial-kkk") / "new" / "op01_relu_fwd" / "relu1_b2"
         case.mkdir(parents=True)
         (case / "x.npy").write_bytes(b"half written")
         (case / "user.npy").write_bytes(b"precious")
-        return ".cases.partial-fff", "op01_relu_fwd/relu1_b2/user.npy"
+        return ".cases.partial-kkk", "new/op01_relu_fwd/relu1_b2/user.npy"
     if kind == "not_a_spec_case_marked":
-        case = _marked_staging(tmp_path, ".cases.partial-ggg") / "op01_relu_fwd" / "mine"
+        case = _marked_staging(tmp_path, ".cases.partial-lll") / "new" / "op01_relu_fwd" / "mine"
         case.mkdir(parents=True)
         (case / "x.npy").write_bytes(b"precious")
-        return ".cases.partial-ggg", "op01_relu_fwd/mine/x.npy"
-    if kind == "file_in_op_dir":
-        op = tmp_path / ".cases.partial-zzz999" / "op01_relu_fwd"
+        return ".cases.partial-lll", "new/op01_relu_fwd/mine"
+    if kind == "file_in_op_dir_marked":
+        op = _marked_staging(tmp_path, ".cases.partial-mmm") / "new" / "op01_relu_fwd"
         op.mkdir(parents=True)
-        (op / "important.txt").write_text("precious")
-        return ".cases.partial-zzz999", "op01_relu_fwd/important.txt"
+        (op / "important.txt").write_bytes(b"precious")
+        return ".cases.partial-mmm", "new/op01_relu_fwd/important.txt"
+    if kind == "symlink_in_new_marked":
+        (tmp_path / "mine").mkdir()
+        new = _marked_staging(tmp_path, ".cases.partial-nnn") / "new"
+        new.mkdir()
+        (new / "op01_relu_fwd").symlink_to(tmp_path / "mine")
+        return ".cases.partial-nnn", "new/op01_relu_fwd"
     raise AssertionError(kind)
 
 
-@pytest.mark.parametrize("kind", ["unparsable_manifest", "unparsable_manifest_marked",
-                                  "npy_without_manifest_in_old", "npy_without_manifest_unmarked",
-                                  "unnamed_npy_marked", "not_a_spec_case_marked", "file_in_op_dir"])
-def test_leftover_that_is_not_provably_the_dumps_is_left_in_place(tmp_path, capsys, kind):
-    """The dump deletes nothing it cannot show it wrote, next to --out as in it."""
-    name, at_stake = _plant_leftover(tmp_path, kind)
+LEFT_IN_PLACE = ["dump_shaped_unmarked", "dump_shaped_unmarked_new_layout", "complete_dump_as_old", "empty_unmarked",
+                 "only_marker_temporary", "only_marker_temporary_cut_short", "marker_temporary_and_more",
+                 "marker_other_text", "marker_cut_short", "marker_symlink", "marker_directory",
+                 "marked_with_another_entry", "marked_in_the_old_layout", "unparsable_manifest_marked",
+                 "unparsable_environment_marked", "npy_without_manifest_in_old", "unnamed_npy_marked",
+                 "not_a_spec_case_marked", "file_in_op_dir_marked", "symlink_in_new_marked"]
+
+
+@pytest.mark.parametrize("kind", LEFT_IN_PLACE)
+def test_leftover_that_is_not_marked_or_not_the_dumps_is_left_in_place(tmp_path, capsys, kind):
+    """The dump removes a directory next to --out only if it carries the marker and holds nothing but
+    what the dump writes: anything else is left as it is, and named."""
+    name, named = _plant_leftover(tmp_path, kind)
     before = _state(tmp_path / name)
     dump.dump(tmp_path / "cases", _small("op01_relu_fwd"), 0)
     assert _state(tmp_path / name) == before
-    assert (tmp_path / name / at_stake).read_bytes() == b"precious"
     printed = [line for line in capsys.readouterr().out.splitlines() if line.startswith(f"left {name} in place: ")]
-    assert len(printed) == 1 and at_stake.rsplit("/", 1)[0] in printed[0]
+    assert len(printed) == 1 and named in printed[0], printed
 
 
-def test_a_killed_dump_leaves_a_marked_staging_directory_that_the_next_dump_removes(tmp_path, capsys):
-    """A real SIGKILL while the third case is written (its .npy files saved, its manifest not)."""
-    code = (
-        "import os, signal, sys\n"
-        "from ref import dump\n"
-        "from ref.case_spec import OPS\n"
-        "dump.collect_cases = lambda b: {op: OPS[op].cases(2) for op in ('op01_relu_fwd', 'op01_relu_bwd')}\n"
-        "text, calls = dump.manifest_text, []\n"
-        "def kill_at_the_third(content):\n"
-        "    calls.append(content)\n"
-        "    if len(calls) == 3:\n"
-        "        os.kill(os.getpid(), signal.SIGKILL)\n"
-        "    return text(content)\n"
-        "dump.manifest_text = kill_at_the_third\n"
-        "dump.main(['--batch', '2', '--out', sys.argv[1]])\n")
+_KILLER = (
+    "import os, signal, sys\n"
+    "from pathlib import Path\n"
+    "from ref import dump\n"
+    "from ref.case_spec import OPS\n"
+    "ops = sys.argv[3].split(',')\n"
+    "dump.collect_cases = lambda b: {op: OPS[op].cases(2) for op in ops}\n"
+    "def die():\n"
+    "    os.kill(os.getpid(), signal.SIGKILL)\n"
+    "if sys.argv[2] == 'third case':  # its .npy files saved, its manifest not\n"
+    "    text, calls = dump.manifest_text, []\n"
+    "    def kill_at_the_third(content):\n"
+    "        calls.append(content)\n"
+    "        if len(calls) == 4:  # environment.json, then the cases' manifests\n"
+    "            die()\n"
+    "        return text(content)\n"
+    "    dump.manifest_text = kill_at_the_third\n"
+    "elif sys.argv[2] == 'between the renames':  # --out moved to old/, new/ not yet in its place\n"
+    "    rename = Path.rename\n"
+    "    def rename_then_die(self, target):\n"
+    "        result = rename(self, target)\n"
+    "        if Path(target).name == dump.STAGING_OLD:\n"
+    "            die()\n"
+    "        return result\n"
+    "    Path.rename = rename_then_die\n"
+    "elif sys.argv[2] == 'before the marker':  # the marker written under its temporary name, not renamed\n"
+    "    replace = os.replace\n"
+    "    def replace_or_die(source, target):\n"
+    "        if Path(target).name == dump.STAGING_MARKER:\n"
+    "            die()\n"
+    "        return replace(source, target)\n"
+    "    os.replace = replace_or_die\n"
+    "elif sys.argv[2] == 'after the swap':  # the new tree in place, the staging directory not removed\n"
+    "    dump._remove_staging = lambda staging: die()\n"
+    "dump.main(['--batch', '2', '--out', sys.argv[1]])\n")
+
+
+def _killed_dump(out, at, ops):
+    result = subprocess.run([sys.executable, "-c", _KILLER, str(out), at, ",".join(ops)], cwd=REPO_ROOT,
+                            capture_output=True)
+    assert result.returncode == -9, result.stderr
+    [leftover] = [p for p in out.parent.iterdir() if p.name.startswith(f".{out.name}.partial-")]
+    assert (leftover / dump.STAGING_MARKER).read_text() == MARKER_TEXT
+    return leftover
+
+
+def test_a_dump_killed_before_its_marker_is_complete_leaves_a_directory_the_next_dump_names(tmp_path, capsys):
+    """A real SIGKILL after the marker is written under its temporary name, before the rename: the directory
+    holds only .ref-dump-staging.tmp, has no marker, and is left in place and named by the next dump."""
     out = tmp_path / "cases"
-    result = subprocess.run([sys.executable, "-c", code, str(out)], cwd=REPO_ROOT, capture_output=True)
-    assert result.returncode == -9 and not out.exists()
+    result = subprocess.run([sys.executable, "-c", _KILLER, str(out), "before the marker", "op01_relu_fwd"],
+                            cwd=REPO_ROOT, capture_output=True)
+    assert result.returncode == -9, result.stderr
     [leftover] = [p for p in tmp_path.iterdir() if p.name.startswith(".cases.partial-")]
-    assert (leftover / dump.STAGING_MARKER).is_file()
-    half = leftover / "op01_relu_bwd" / "relu1_b2"
+    assert [p.name for p in leftover.iterdir()] == [dump.STAGING_MARKER_TEMPORARY]
+    assert (leftover / dump.STAGING_MARKER_TEMPORARY).read_text() == MARKER_TEXT
+    before = _state(leftover)
+    dump.dump(out, _small("op01_relu_fwd"), 0)
+    assert _state(leftover) == before and (out / "op01_relu_fwd").is_dir()
+    printed = capsys.readouterr().out
+    assert f"left {leftover.name} in place: .ref-dump-staging: missing: a run was killed before its marker" in printed
+
+
+def test_a_dump_killed_while_writing_leaves_a_marked_staging_directory_the_next_dump_removes(tmp_path, capsys):
+    """A real SIGKILL while the third case is written (its .npy files saved, its manifest not)."""
+    out = tmp_path / "cases"
+    leftover = _killed_dump(out, "third case", ("op01_relu_fwd", "op01_relu_bwd"))
+    assert not out.exists() and sorted(p.name for p in leftover.iterdir()) == [dump.STAGING_MARKER, "new"]
+    half = leftover / "new" / "op01_relu_bwd" / "relu1_b2"
     assert sorted(p.name for p in half.iterdir()) == ["dout.npy", "dx.f32.npy", "dx.f64.npy", "x.npy"]
-    assert len(list(leftover.glob("*/*/manifest.json"))) == 2
+    assert len(list(leftover.glob("new/*/*/manifest.json"))) == 2
+    assert dump._staging_problem(leftover) is None
     dump.dump(out, _small("op01_relu_fwd"), 0)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["cases"]
     assert f"removed {leftover.name}, left by an interrupted dump" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("which", ["staging", "old"])
-def test_an_interrupted_removal_leaves_a_directory_the_next_dump_still_removes(tmp_path, monkeypatch, which):
-    """_remove_tree's order: wherever it stops, what is left is still provably the dump's."""
-    source = tmp_path / "source"
-    dump.dump(source, _small("op01_relu_fwd", "op02_softmax_ce"), 0)
-    if which == "staging":
-        (source / dump.STAGING_MARKER).write_text("marker\n")
+@pytest.mark.parametrize("at", ["between the renames", "after the swap"])
+def test_a_dump_killed_during_the_swap_leaves_everything_in_its_marked_staging_directory(tmp_path, capsys, at):
+    """A real SIGKILL in the swap: between the renames --out is missing and both trees are inside the
+    staging directory; after them --out is the complete new tree and the old one is inside it. Either
+    way the next dump removes the leftover, and nothing else was left next to --out."""
+    out = tmp_path / "cases"
+    dump.dump(out, _small("op02_softmax_ce"), 0)
+    previous = _snapshot(out)
+    leftover = _killed_dump(out, at, ("op01_relu_fwd",))
+    between = at == "between the renames"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [leftover.name] + ([] if between else ["cases"])
+    assert _snapshot(leftover / "old") == previous
+    if between:
+        assert not out.exists() and sorted(p.name for p in leftover.iterdir()) == [dump.STAGING_MARKER, "new", "old"]
+        assert dump.STAGING_MARKER not in {p.name for p in (leftover / "new").rglob("*")}
+    else:
+        assert sorted(p.name for p in leftover.iterdir()) == [dump.STAGING_MARKER, "old"]
+        assert sorted(p.name for p in out.iterdir()) == ["environment.json", "op01_relu_fwd"]
+    assert dump._staging_problem(leftover) is None
+    dump.dump(out, _small("op01_relu_fwd"), 0)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["cases"]
+    assert f"removed {leftover.name}, left by an interrupted dump" in capsys.readouterr().out
+
+
+def test_an_interrupted_removal_leaves_a_directory_the_next_dump_still_removes(tmp_path, monkeypatch):
+    """_remove_staging's order: wherever it stops, what is left still passes the rule, except at the
+    very last step (the marker gone, the empty directory not yet): that one is left in place and named."""
+    source = _marked_staging(tmp_path, "source")
+    dump.dump(source / "new", _small("op01_relu_fwd"), 0)
+    dump.dump(source / "old", _small("op01_relu_bwd", "op02_softmax_ce"), 0)
     steps = len(list(source.rglob("*"))) + 1
     unlink, rmdir = Path.unlink, Path.rmdir
-    for stop in range(steps):
-        tree = tmp_path / f".cases.{'partial' if which == 'staging' else 'old'}-{stop}"
+    for stop in range(steps + 1):
+        tree = tmp_path / f".cases.partial-{stop}"
         shutil.copytree(source, tree)
         done = []
 
@@ -527,13 +739,41 @@ def test_an_interrupted_removal_leaves_a_directory_the_next_dump_still_removes(t
 
         monkeypatch.setattr(Path, "unlink", counted(unlink))
         monkeypatch.setattr(Path, "rmdir", counted(rmdir))
-        with pytest.raises(KeyboardInterrupt):
-            dump._remove_tree(tree)
-        monkeypatch.setattr(Path, "unlink", unlink)
-        monkeypatch.setattr(Path, "rmdir", rmdir)
-        assert dump._foreign_entry(tree, leftover=True) is None, stop
-        dump._remove_tree(tree)
-        assert not tree.exists()
+        try:
+            dump._remove_staging(tree)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            monkeypatch.setattr(Path, "unlink", unlink)
+            monkeypatch.setattr(Path, "rmdir", rmdir)
+        if stop >= steps:
+            assert not tree.exists()
+        elif stop == steps - 1:
+            assert list(tree.iterdir()) == [] and dump._staging_problem(tree)[0] == dump.STAGING_MARKER
+            tree.rmdir()
+        else:
+            assert dump._staging_problem(tree) is None, stop
+            dump._remove_staging(tree)
+            assert not tree.exists()
+
+
+def test_a_run_leaves_its_own_staging_directory_if_something_foreign_got_into_it(tmp_path, monkeypatch, capsys):
+    """The run checks its own staging directory before removing it: a file put into --out while the run
+    was writing (moved to old/ by the swap) is not deleted; the directory is left and named."""
+    out = tmp_path / "cases"
+    dump.dump(out, _small("op01_relu_fwd"), 0)
+    write_case = dump.write_case
+
+    def write_and_meddle(case_dir, *args):
+        (out / "notes.txt").write_bytes(b"precious")
+        return write_case(case_dir, *args)
+
+    monkeypatch.setattr(dump, "write_case", write_and_meddle)
+    dump.dump(out, _small("op01_relu_bwd"), 0)
+    [left] = [p for p in tmp_path.iterdir() if p.name.startswith(".cases.partial-")]
+    assert (left / "old" / "notes.txt").read_bytes() == b"precious"
+    assert f"left {left.name} in place: old/notes.txt" in capsys.readouterr().out
+    assert sorted(p.name for p in out.iterdir()) == ["environment.json", "op01_relu_bwd"]
 
 
 def test_staging_directories_next_to_cases_are_ignored_by_git():
@@ -832,7 +1072,7 @@ def _differences(original, copy):
     a, b = entries(original), entries(copy)
     changed = set(a) ^ set(b)
     for rel in set(a) & set(b):
-        if a[rel].is_symlink() != b[rel].is_symlink():
+        if a[rel].is_symlink() != b[rel].is_symlink() or a[rel].is_file() != b[rel].is_file():
             changed.add(rel)
         elif a[rel].is_file() and not os.path.samefile(a[rel], b[rel]):
             if a[rel].read_bytes() != b[rel].read_bytes():
@@ -885,8 +1125,8 @@ def _corrupt(tree, kind):
     other (where, subject) pairs that may be reported with it (the same corruption breaking more rules)."""
     relu1, relu2 = tree / "op01_relu_fwd" / "relu1_b2", tree / "op01_relu_fwd" / "relu2_b2"
     if kind == "file_deleted":
-        (tree / "op04_gemm_nt" / "affine1_b2" / "dx.f32.npy").unlink()
-        return ("op04_gemm_nt/affine1_b2", "missing-file", "dx.f32.npy"), set()
+        (tree / "op04_gemm_nt" / "affine1_b2" / "c.f32.npy").unlink()
+        return ("op04_gemm_nt/affine1_b2", "missing-file", "c.f32.npy"), set()
     if kind == "extra_file":
         (relu1 / "notes.txt").write_text("mine\n")
         return ("op01_relu_fwd/relu1_b2", "extra-file", "notes.txt"), set()
@@ -903,15 +1143,15 @@ def _corrupt(tree, kind):
         _resave(relu2 / "out.f64.npy", array)
         return ("op01_relu_fwd/relu2_b2", "fortran-order", "out.f64.npy"), set()
     if kind == "nan_in_expected":
-        path = tree / "op03_bn_fwd" / "model_b2" / "out.f64.npy"
+        path = tree / "op03_bn_fwd" / "benign_b2" / "out.f64.npy"
         array = np.load(path)
         array[1, 2, 3, 4] = np.nan
         _resave(path, array)
-        return ("op03_bn_fwd/model_b2", "finite", "out.f64.npy"), set()
+        return ("op03_bn_fwd/benign_b2", "finite", "out.f64.npy"), set()
     if kind == "all_zero_expected":  # the fp32 file then also leaves its bound
-        path = tree / "op04_gemm_tn" / "conv1_b2" / "dW.f32.npy"
+        path = tree / "op04_gemm_tn" / "conv1_b2" / "c.f32.npy"
         _resave(path, np.zeros_like(np.load(path)))
-        return ("op04_gemm_tn/conv1_b2", "all-zero", "dW.f32.npy"), set()
+        return ("op04_gemm_tn/conv1_b2", "all-zero", "c.f32.npy"), set()
     if kind == "in_place_equal_to_input":  # p's fp32 file is the input p: also far from fp64
         case = tree / "op01_adam" / "b1"
         _replace(case / "p.f32.npy", (case / "p.npy").read_bytes())
@@ -923,9 +1163,9 @@ def _corrupt(tree, kind):
         _edit_manifest(tree / "op05_im2col" / "model_b2", lambda m: m["params"].update(stride=2))
         return ("op05_im2col/model_b2", "spec", "params"), set()
     if kind == "fp32_beyond_its_bound":
-        distance, bound = _move_one_element(tree, "op04_gemm_nt", "affine1_b2", "dx", 3)
+        distance, bound = _move_one_element(tree, "op04_gemm_nt", "affine1_b2", "c", 3)
         assert distance > bound  # premise: beyond the bound after rounding to float32
-        return ("op04_gemm_nt/affine1_b2", "fp32-bound", "dx.f32.npy"), set()
+        return ("op04_gemm_nt/affine1_b2", "fp32-bound", "c.f32.npy"), set()
     if kind == "case_missing":
         shutil.rmtree(tree / "op03_bias_grad" / "affine2_b2")
         return ("op03_bias_grad/affine2_b2", "missing-case", None), set()
@@ -955,11 +1195,11 @@ def _corrupt(tree, kind):
             np.save(file, array, allow_pickle=True)
         return ("op01_relu_fwd/relu1_b2", "npy", "out.f32.npy"), set()
     if kind == "nan_in_fp32":
-        _set(tree / "op04_gemm_nt" / "affine2_b2" / "dx.f32.npy", (1, 7), np.nan)
-        return ("op04_gemm_nt/affine2_b2", "finite", "dx.f32.npy"), set()
+        _set(tree / "op04_gemm_nt" / "affine2_b2" / "c.f32.npy", (1, 7), np.nan)
+        return ("op04_gemm_nt/affine2_b2", "finite", "c.f32.npy"), set()
     if kind == "nan_in_input":
-        _set(tree / "op04_gemm_tn" / "affine1_b2" / "x.npy", (0, 3), np.nan)
-        return ("op04_gemm_tn/affine1_b2", "finite", "x.npy"), set()
+        _set(tree / "op04_gemm_tn" / "affine1_b2" / "a.npy", (0, 3), np.nan)
+        return ("op04_gemm_tn/affine1_b2", "finite", "a.npy"), set()
     if kind == "int64_labels":
         path = tree / "op02_softmax_ce" / "model_b2" / "t.npy"
         _resave(path, np.load(path).astype(np.int64))
@@ -978,6 +1218,57 @@ def _corrupt(tree, kind):
             _resave(case / f"p.{tag}.npy", np.load(case / f"p.{tag}.npy").reshape(30, 1))
         _edit_manifest(case, lambda m: m["expected"]["p"].update(shape=[30, 1]))
         return ("op01_adam/b1", "in-place-shape", "p"), set()
+    # The rules that had no corrupted copy before (task 020a, (ga)4) and the ones added with it.
+    if kind == "manifest_not_json":
+        _replace(relu2 / "manifest.json", b'{"op": "op01_relu_fwd", "case": ')
+        return ("op01_relu_fwd/relu2_b2", "manifest-json", "manifest.json"), set()
+    if kind == "manifest_a_json_list":
+        _replace(relu2 / "manifest.json", b'["op01_relu_fwd", "relu2_b2"]\n')
+        return ("op01_relu_fwd/relu2_b2", "manifest-json", "manifest.json"), set()
+    if kind == "manifest_missing":
+        (relu2 / "manifest.json").unlink()
+        return ("op01_relu_fwd/relu2_b2", "manifest-json", "manifest.json"), set()
+    if kind == "manifest_value_layout":
+        _edit_manifest(tree / "op02_softmax_ce" / "model_b2", lambda m: m.update(layout="NHWC"))
+        return ("op02_softmax_ce/model_b2", "manifest-value", "manifest.json"), set()
+    if kind == "manifest_value_seed":
+        _edit_manifest(tree / "op02_softmax_ce" / "model_b2", lambda m: m.update(seed=-1))
+        return ("op02_softmax_ce/model_b2", "manifest-value", "manifest.json"), set()
+    if kind == "manifest_value_file_name":  # not a file name the dump writes: the files are not checked then
+        _edit_manifest(tree / "int_gemm_nn" / "affine2_b2", lambda m: m["expected"]["c"].update(fp32="c32.npy"))
+        return ("int_gemm_nn/affine2_b2", "manifest-value", "c"), set()
+    if kind == "manifest_extra_key":  # e.g. a manifest from before (S2), with "blas"
+        _edit_manifest(tree / "op02_softmax_ce" / "model_b2", lambda m: m.update(blas=[{"version": "0"}]))
+        return ("op02_softmax_ce/model_b2", "manifest-keys", "manifest.json"), set()
+    if kind == "op_without_error_model":  # a whole case under an op that ref/fp32_bounds.py has no model for
+        shutil.copytree(relu1, tree / "op99_mine" / "relu1_b2", copy_function=os.link)
+        return ("op99_mine/relu1_b2", "fp32-model", None), {("op99_mine/relu1_b2", "manifest.json")}
+    if kind == "case_outside_its_model":  # overlapping pooling windows, in a case the spec does not know
+        case = tree / "int_maxpool_bwd" / "overlap_b2"  # (a spec violation would stop the float32 rules)
+        shutil.copytree(tree / "int_maxpool_bwd" / "model_b2", case, copy_function=os.link)
+        _edit_manifest(case, lambda m: (m.update(case="overlap_b2"), m["params"].update(stride=1)))
+        return ("int_maxpool_bwd/overlap_b2", "fp32-model", None), set()
+    if kind == "bn_mean_beyond_the_model":  # a channel with |mean| / std far above 1 / (2 u n): no bound there
+        path = tree / "op03_bn_fwd" / "stress_b2" / "x.npy"
+        x = np.load(path)
+        x[:, 2] += np.float32(100000)  # grid values stay exact; std 0.5, so |mean| / std is about 2e5
+        _resave(path, x)
+        return ("op03_bn_fwd/stress_b2", "fp32-model", None), set()
+    if kind == "environment_missing":
+        (tree / "environment.json").unlink()
+        return ("environment.json", "environment", None), set()
+    if kind == "environment_not_json":
+        _replace(tree / "environment.json", b"python 3.12\n")
+        return ("environment.json", "environment", None), set()
+    if kind == "environment_extra_key":
+        record = json.loads((tree / "environment.json").read_text(encoding="ascii"))
+        record["host"] = "mine"
+        _replace(tree / "environment.json", dump.manifest_text(record).encode("ascii"))
+        return ("environment.json", "environment", None), set()
+    if kind == "environment_a_directory":
+        (tree / "environment.json").unlink()
+        (tree / "environment.json").mkdir()
+        return ("environment.json", "environment", None), set()
     raise AssertionError(kind)
 
 
@@ -997,7 +1288,11 @@ def _case_directories(tree):
     "nan_in_expected", "all_zero_expected", "in_place_equal_to_input", "manifest_key_missing",
     "manifest_disagrees_with_spec", "fp32_beyond_its_bound", "case_missing", "unknown_case_name",
     "unknown_op", "npy_truncated", "symbolic_link", "big_endian", "pickled_object", "nan_in_fp32",
-    "nan_in_input", "int64_labels", "empty_unknown_op_dir", "emptied_op_dir", "in_place_shape"])
+    "nan_in_input", "int64_labels", "empty_unknown_op_dir", "emptied_op_dir", "in_place_shape",
+    "manifest_not_json", "manifest_a_json_list", "manifest_missing", "manifest_value_layout", "manifest_value_seed",
+    "manifest_value_file_name", "manifest_extra_key", "op_without_error_model", "case_outside_its_model",
+    "environment_missing", "environment_not_json", "environment_extra_key", "environment_a_directory",
+    "bn_mean_beyond_the_model"])
 def test_check_fails_on_a_corrupted_copy_with_the_rule_case_and_file(trees, linked_b2, capsys, kind):
     expected, also = _corrupt(linked_b2, kind)
     changed = _differences(trees["b2"], linked_b2)
@@ -1045,12 +1340,34 @@ def test_check_passes_on_a_dump_and_prints_both_tables(trees, capsys):
         interface = _table_rows(out, "Inputs and outputs per op")
         assert [row[0] for row in interface] == list(OPS)
         assert [row[4] for row in interface if row[4] != "-"] == ["y", "p, m, v"]  # Q12 (a)
+        assert "note:" not in out  # dumped in this environment
+        tensors = {row[0]: (row[2], row[3]) for row in interface}
+        assert tensors["op03_bn_fwd"][1].startswith("out (") and "; mean (30); var (30)" in tensors["op03_bn_fwd"][1]
+        assert "; mean (30, float32); var (30, float32)" in tensors["op03_bn_bwd"][0]
+        assert all(re.fullmatch(r"a \(\S+\); b \(\S+\)", tensors[op][0].replace(", float32", ""))
+                   and re.fullmatch(r"c \(\S+\)", tensors[op][1]) for op in ("op04_gemm_tn", "op04_gemm_nt",
+                                                                            "int_gemm_nn"))
+
+
+def test_check_notes_another_environment_without_failing(trees, linked_b2, capsys):
+    """A valid environment.json of another environment (another NumPy, another BLAS kernel) is a note,
+    not a violation: the tree is still checked in full and passes."""
+    record = json.loads((linked_b2 / "environment.json").read_text(encoding="ascii"))
+    record["numpy"] = "1.0.0"
+    record["blas"][0]["architecture"] = "SkylakeX"
+    _replace(linked_b2 / "environment.json", dump.manifest_text(record).encode("ascii"))
+    status, found, out = _check(linked_b2, capsys)
+    assert (status, found) == (0, []), out
+    [note] = [line for line in out.splitlines() if line.startswith("note:")]
+    assert '"1.0.0" in the tree' in note and "SkylakeX" in note and np.__version__ in note
+    assert "python" not in note.split("(", 1)[1]  # only what differs
+    assert out.rstrip().endswith(f"no violation; {_case_directories(linked_b2)} case directories checked")
 
 
 def test_check_allows_one_element_moved_within_its_bound(linked_b2, capsys):
     """The check enforces the bound, not something stricter: an fp32 element moved to half its bound
     passes (the counterpart of fp32_beyond_its_bound)."""
-    distance, bound = _move_one_element(linked_b2, "op04_gemm_nt", "affine1_b2", "dx", 0.5)
+    distance, bound = _move_one_element(linked_b2, "op04_gemm_nt", "affine1_b2", "c", 0.5)
     assert 0 < distance <= bound
     status, found, _ = _check(linked_b2, capsys)
     assert (status, found) == (0, [])
@@ -1088,6 +1405,26 @@ def test_check_cannot_tell_a_cast_fp32_file_from_a_float32_run(trees, linked_b2,
     assert {row[-1] for row in _table_rows(out, "fp32 against fp64")} == {"0 %"}
 
 
+def test_bn_model_refuses_means_where_float32_sums_are_biased():
+    """ref/fp32_bounds.py's BatchNorm forward model assumes independent roundings in a channel's float32 sum,
+    which holds while |mean| / std < 1 / (2 u n) (114 at B = 128): beyond it the partial sums' ulp exceeds
+    the values' spread, the roundings are biased, and a sequential float32 mean can fall far outside the
+    bound (it did in a first design of the stress case). There the model raises ModelError (--check:
+    fp32-model) instead of giving a bound that does not hold."""
+    case = OPS["op03_bn_fwd"].cases(128)[0]
+    limit = 1 / (2 * 2.0**-24 * 128 * 576)
+    rng = np.random.default_rng(0)
+    for ratio, refused in ((0.9 * limit, False), (1.1 * limit, True)):
+        x = (ratio + rng.standard_normal(case.inputs["x"].shape)).astype(np.float32).astype(np.float64)
+        inputs = {"x": x, "gamma": np.ones(30), "beta": np.zeros(30)}
+        fp64 = OPS["op03_bn_fwd"].reference(inputs, case)
+        if refused:
+            with pytest.raises(fp32_bounds.ModelError, match="biased"):
+                fp32_bounds.bounds("op03_bn_fwd", inputs, {}, fp64)
+        else:
+            assert set(fp32_bounds.bounds("op03_bn_fwd", inputs, {}, fp64)) == {"out", "mean", "var"}
+
+
 def test_every_op_has_an_error_model():
     """A new op in ref/case_spec.py needs a model in ref/fp32_bounds.py, or --check fails on it."""
     assert list(fp32_bounds.MODELS) == list(OPS)
@@ -1105,27 +1442,36 @@ def _reversed_rows(array):
 @pytest.mark.parametrize("order", [_pairwise_rows, _reversed_rows], ids=["pairwise", "reversed"])
 def test_bounds_hold_for_other_summation_orders(trees, order):
     """The bounds do not rely on the reference's own order of additions (ref/fp32_bounds.py): float32
-    evaluations that add in another order stay within them, and differ from the dumped fp32 files."""
+    evaluations that add in another order stay within them, and differ from the dumped fp32 files.
+    BatchNorm's backward uses the given mean and var; its forward statistics, summed in that order, are
+    the fp32 files exactly (the cases' grid makes the sums exact, ref/case_spec.py)."""
     tree = trees["b2"]
     results = {}
     dout = np.load(tree / "op03_bias_grad" / "conv1_b2" / "dout.npy")
     results["op03_bias_grad", "conv1_b2", "db"] = order(dout)
-    x, d = (np.load(tree / "op04_gemm_tn" / "conv1_b2" / f"{n}.npy") for n in ("x", "dout"))
-    results["op04_gemm_tn", "conv1_b2", "dW"] = order(x[:, :, None] * d[:, None, :])
-    bn = tree / "op03_bn_bwd" / "model_b2"
-    x, gamma, dout = (np.load(bn / f"{n}.npy") for n in ("x", "gamma", "dout"))
+    a, b = (np.load(tree / "op04_gemm_tn" / "conv1_b2" / f"{n}.npy") for n in ("a", "b"))
+    results["op04_gemm_tn", "conv1_b2", "c"] = order(a[:, :, None] * b[:, None, :])
+    for case in ("benign_b2", "stress_b2"):
+        x = np.load(tree / "op03_bn_fwd" / case / "x.npy")
+        X = x.transpose(0, 2, 3, 1).reshape(-1, x.shape[1])
+        mean = order(X) / np.float32(X.shape[0])
+        var = order((X - mean) ** 2) / np.float32(X.shape[0])
+        for name, value in (("mean", mean), ("var", var)):
+            assert np.array_equal(value, np.load(tree / "op03_bn_fwd" / case / f"{name}.f32.npy")), (case, name)
+    bn = tree / "op03_bn_bwd" / "stress_b2"
+    x, gamma, dout, mean, var = (np.load(bn / f"{n}.npy") for n in ("x", "gamma", "dout", "mean", "var"))
     X, D = (a.transpose(0, 2, 3, 1).reshape(-1, a.shape[1]) for a in (x, dout))
     n = np.float32(X.shape[0])
-    xc = X - order(X) / n
-    std = np.sqrt(order(xc**2) / n + np.float32(10e-7))
+    xc = X - mean
+    std = np.sqrt(var + np.float32(10e-7))
     xn = xc / std
     dxc = gamma * D / std
     dvar = np.float32(0.5) * -order(gamma * D * xc / (std * std)) / std
     dxc = dxc + np.float32(2.0 / X.shape[0]) * xc * dvar
     dx = dxc - order(dxc) / n
-    results["op03_bn_bwd", "model_b2", "dx"] = dx.reshape(x.shape[0], *x.shape[2:], -1).transpose(0, 3, 1, 2)
-    results["op03_bn_bwd", "model_b2", "dgamma"] = order(xn * D)
-    results["op03_bn_bwd", "model_b2", "dbeta"] = order(D)
+    results["op03_bn_bwd", "stress_b2", "dx"] = dx.reshape(x.shape[0], *x.shape[2:], -1).transpose(0, 3, 1, 2)
+    results["op03_bn_bwd", "stress_b2", "dgamma"] = order(xn * D)
+    results["op03_bn_bwd", "stress_b2", "dbeta"] = order(D)
     for (op, case, name), value in results.items():
         fp64, fp32, bound = _output_bound(tree, op, case, name)
         assert value.dtype == np.float32 and value.shape == fp64.shape
@@ -1137,20 +1483,16 @@ def test_bounds_hold_for_other_summation_orders(trees, order):
                                              ("log", 0.999, 1.001), ("log", 1e-7, 1.01e-7)])
 def test_exp_and_log_errors_are_within_their_provisional_factors(name, low, high):
     """A slice of `python -m ref.fp32_bounds`'s measurement (every float32 of the range), the basis of
-    PROVISIONAL "exp" and "log"; the full ranges take about half a minute."""
+    FP32_BOUND "exp" and "log" (ref/provisional.py); the full ranges take about half a minute."""
     in_u, in_ulp, count = fp32_bounds.max_error(name, low, high)
     assert count > 1000
-    assert 0 < in_u <= fp32_bounds.PROVISIONAL[name] and in_ulp < in_u
-
-
-def test_provisional_values_are_the_reported_ones():
-    """Changing a PROVISIONAL value (CONTEXT §1.2) must be a deliberate edit here as well, and reported."""
-    assert fp32_bounds.PROVISIONAL == {"lambda": 8.0, "exp": 6.0, "log": 8.0, "slack": 1.001}
+    assert 0 < in_u <= provisional.FP32_BOUND[name] and in_ulp < in_u
 
 
 # The bound, worked out again here from its definition (ref/fp32_bounds.py) for one element of each kind
-# of model, with these values written out: a change of the model or of PROVISIONAL that loosens or
-# tightens the bound by a factor of 1.5 or more makes test_bounds_are_as_tight_as_stated fail.
+# of model, with these values written out: a change of the model or of ref/provisional.py's FP32_BOUND that
+# loosens or tightens the bound by a factor of 1.5 or more makes test_bounds_are_as_tight_as_stated fail.
+# (The values themselves are pinned in tests/test_provisional.py.)
 U, LAMBDA, SLACK = 2.0**-24, 8.0, 1.001
 
 
@@ -1201,8 +1543,8 @@ def _independent_bound(tree, kind):
         return "op03_bias_grad", "conv1_b2", "db", SLACK * U * _sum_bound(inputs["dout"])
     if kind == "GEMM (gemm_nt)":
         inputs, _, _ = _case_arrays(tree, "op04_gemm_nt", "affine1_b2")
-        terms = inputs["dout"][:, None, :] * inputs["W"][None, :, :]  # (B, 4320, K = 100)
-        return "op04_gemm_nt", "affine1_b2", "dx", SLACK * U * _sum_bound(terms, axis=2, rounded=True)
+        terms = inputs["a"][:, None, :] * inputs["b"][None, :, :]  # (B, 4320, K = 100)
+        return "op04_gemm_nt", "affine1_b2", "c", SLACK * U * _sum_bound(terms, axis=2, rounded=True)
     if kind == "col2im with overlap (conv1)":
         inputs, fp64, _ = _case_arrays(tree, "op05_col2im", "conv1_b2")
         col = inputs["dcol"].reshape(2, 24, 24, 5, 5)  # (n, out row, out column, filter row, filter column)
@@ -1216,28 +1558,49 @@ def _independent_bound(tree, kind):
                 count[:, fy:fy + 24, fx:fx + 24] += 1
         bound = np.minimum((count - 1) * total, LAMBDA * np.sqrt(squares))[:, None]
         return "op05_col2im", "conv1_b2", "dx", SLACK * U * bound
-    if kind in ("BatchNorm out (large |mean| channel)", "BatchNorm dgamma (large |mean| channel)"):
-        # Only the dominant term, the error of the float32 mean in the channels with large |mean| / std:
-        # out by |gamma| / std, dgamma by |dbeta| / std times it (ref/fp32_bounds.py, _BatchStats).
-        op = "op03_bn_fwd" if "out" in kind else "op03_bn_bwd"
-        inputs, fp64, _ = _case_arrays(tree, op, "model_b2")
+    if kind.startswith("BatchNorm forward"):
+        # The float32 mean's error (ref/fp32_bounds.py, _batch_statistics): mean's whole bound; out's
+        # dominant term in the channels with large |mean| / std, |gamma| / std times it; var's whole bound,
+        # its sum of n squares (each with 3 roundings before it, 5 under the square root) plus the
+        # mean's error squared.
+        inputs, fp64, _ = _case_arrays(tree, "op03_bn_fwd", "stress_b2")
         rows = inputs["x"].transpose(0, 2, 3, 1).reshape(-1, 30)
         n = rows.shape[0]
         mean_error = U * (_sum_bound(rows) / n + np.abs(rows.mean(0)))
+        if kind == "BatchNorm forward mean":
+            return "op03_bn_fwd", "stress_b2", "mean", SLACK * mean_error
+        if kind == "BatchNorm forward var":
+            q = (rows - rows.mean(0)) ** 2
+            worst = (n - 1) * q.sum(0) + 3 * q.sum(0)
+            squares = (np.cumsum(q, 0) ** 2).sum(0) + (n + 5) * (q**2).sum(0)
+            accumulated = np.minimum(worst, LAMBDA * np.sqrt(squares))
+            return "op03_bn_fwd", "stress_b2", "var", SLACK * (U * (accumulated / n + q.mean(0)) + mean_error**2)
         std = np.sqrt(rows.var(0) + 1e-6)
-        large = np.abs(rows.mean(0)) / rows.std(0) > 50
-        if op == "op03_bn_fwd":
-            per_channel = np.where(large, np.abs(inputs["gamma"]) / std * mean_error, np.nan)
-            per_element = np.broadcast_to(per_channel[None, :, None, None], fp64["out"].shape)
-            return op, "model_b2", "out", SLACK * per_element
-        dbeta = inputs["dout"].transpose(0, 2, 3, 1).reshape(-1, 30).sum(0)
-        return op, "model_b2", "dgamma", SLACK * np.where(large, np.abs(dbeta) / std * mean_error, np.nan)
+        large = np.abs(rows.mean(0)) / rows.std(0) > 20
+        per_channel = np.where(large, np.abs(inputs["gamma"]) / std * mean_error, np.nan)
+        per_element = np.broadcast_to(per_channel[None, :, None, None], fp64["out"].shape)
+        return "op03_bn_fwd", "stress_b2", "out", SLACK * per_element
+    if kind == "BatchNorm backward dgamma (given statistics)":
+        # No error of the statistics: the sum of the n rounded products xn * dout (each with 2 roundings
+        # before it: xc and xn) and std's own roundings (+ 1e-6 and sqrt), through d dgamma / d std.
+        inputs, fp64, _ = _case_arrays(tree, "op03_bn_bwd", "stress_b2")
+        rows, dout = (inputs[k].transpose(0, 2, 3, 1).reshape(-1, 30) for k in ("x", "dout"))
+        n = rows.shape[0]
+        var = inputs["var"]
+        std = np.sqrt(var + 1e-6)
+        p = (rows - inputs["mean"]) / std * dout
+        worst = n * np.abs(p).sum(0) + 2 * np.abs(p).sum(0)
+        squares = (np.cumsum(p, 0) ** 2).sum(0) + (n + 1 + 2) * (p**2).sum(0)
+        accumulated = np.minimum(worst, LAMBDA * np.sqrt(squares))
+        std_error = U * std + (U * (var + 1e-6) + abs(float(np.float32(1e-6)) - 1e-6)) / (2 * std)
+        return "op03_bn_bwd", "stress_b2", "dgamma", SLACK * (U * accumulated + np.abs(fp64["dgamma"]) / std * std_error)
     raise AssertionError(kind)
 
 
 BOUND_KINDS = ["elementwise, worst case (saxpy)", "elementwise with scalars (Adam m)", "softmax (exp, short sums)",
                "sum of rows (bias_grad)", "GEMM (gemm_nt)", "col2im with overlap (conv1)",
-               "BatchNorm out (large |mean| channel)", "BatchNorm dgamma (large |mean| channel)"]
+               "BatchNorm forward out (large |mean| channel)", "BatchNorm forward mean", "BatchNorm forward var",
+               "BatchNorm backward dgamma (given statistics)"]
 
 
 def _inject(tree, kind, times):
@@ -1257,7 +1620,7 @@ def _inject(tree, kind, times):
 def test_bounds_are_as_tight_as_stated(trees, tmp_path, capsys):
     """One element of each kind of model moved to 1.5 times the bound worked out here fails --check, and
     to 0.5 times passes: a bound looser or tighter by a factor of 1.5 (a changed model, lambda or slack)
-    fails this test. The module's bound must also equal the one here (the BatchNorm ones: its dominant
+    fails this test. The module's bound must also equal the one here (BatchNorm's out: its dominant
     term, within 5 %)."""
     copies = {}
     for times in (1.5, 0.5):
@@ -1267,40 +1630,9 @@ def test_bounds_are_as_tight_as_stated(trees, tmp_path, capsys):
         for kind in BOUND_KINDS:
             where_file, ratio = _inject(copies[times], kind, times)
             injected[where_file] = ratio
-            assert 1 <= ratio <= (1.05 if "BatchNorm" in kind else 1 + 1e-9), (kind, ratio)
+            assert 1 <= ratio <= (1.05 if "out (large" in kind else 1 + 1e-9), (kind, ratio)
         status, found, _ = _check(copies[times], capsys)
         if times > 1:
             assert status == 1 and sorted(found) == sorted((w, "fp32-bound", f) for w, f in injected)
         else:
             assert (status, found) == (0, [])
-
-
-def test_bn_bound_cannot_tell_some_wrong_batchnorms_from_rounding():
-    """A limit of the fp32 check, quoted in ref/fp32_bounds.py and the report's legend: at B = 128 (the
-    seed-0 case of the dump), float32 BatchNorms with another variance convention or epsilon stay within
-    the out bound of the reference's own float32 error, while coarser algorithm errors do not."""
-    case = OPS["op03_bn_fwd"].cases(128)[0]
-    inputs = dump.draw_inputs(0, "op03_bn_fwd", case)
-    raised = dump._as_float64(inputs)
-    with threadpool_limits(limits=1, user_api="blas"):
-        fp64 = OPS["op03_bn_fwd"].reference(raised, case)["out"]
-        bound = fp32_bounds.bounds("op03_bn_fwd", raised, {}, {"out": fp64})["out"]
-    x, gamma, beta = inputs["x"], inputs["gamma"], inputs["beta"]
-    rows = x.transpose(0, 2, 3, 1).reshape(-1, 30)
-    n = rows.shape[0]
-
-    def batchnorm(mean, var, eps=1e-6, scale=gamma):
-        out = scale * ((rows - mean) / np.sqrt(var + np.float32(eps))) + beta
-        return out.reshape(128, 24, 24, 30).transpose(0, 3, 1, 2)
-
-    mean = rows.mean(0)
-    var = ((rows - mean) ** 2).mean(0)
-    within = {"unbiased variance": batchnorm(mean, var * np.float32(n / (n - 1))),
-              "epsilon 0": batchnorm(mean, var, 0.0), "epsilon 1e-5": batchnorm(mean, var, 1e-5)}
-    beyond = {"one-pass variance": batchnorm(mean, (rows * rows).mean(0) - mean * mean),
-              "global statistics": batchnorm(rows.mean(), ((rows - rows.mean()) ** 2).mean()),
-              "gamma left out": batchnorm(mean, var, scale=np.float32(1))}
-    ratio = {name: float(np.max(np.abs(out.astype(np.float64) - fp64) / bound))
-             for name, out in {**within, **beyond}.items()}
-    assert all(out.dtype == np.float32 for out in {**within, **beyond}.values())
-    assert all(ratio[name] < 1 for name in within) and all(ratio[name] > 1 for name in beyond), ratio

@@ -1,0 +1,134 @@
+# CPU-only checks of the harness stages S1-S3 (CONTEXT §8): the reference's gradient check and PyTorch
+# cross-check, the case dump and its determinism, and the tests with the numpy fake runner. No GPU, no
+# Tenstorrent card, no runner build, no secret values. Every `run:` command is one that passes locally from a
+# clean checkout of the repository root first; the owner pushes (CONTEXT §1.8).
+name: ref
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ref:
+    name: S1-S3 checks (CPU only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # Python comes from uv, as .python-version asks: uv's own CPython build, the one the local environment
+      # uses, and not the runner image's system Python 3.12.
+      UV_MANAGED_PYTHON: "1"
+      # Pinned CPU code paths. The float32 expected outputs and the pinned measurement files
+      # (tests/fp32_candidates_*.md, whose header names the environment they were measured in) depend on the
+      # OpenBLAS kernel and on NumPy's exp and log dispatch target, which both follow the CPU. With these two
+      # variables any AVX2-capable x86-64 runner runs the code the pinned files name: OpenBLAS's Haswell kernel,
+      # and NumPy's X86_V3 exp and log (X86_V4 is the only target above X86_V3 that this NumPy build has for
+      # float32 and float64 exp and log; a CPU without it ignores the name). When a pin cannot hold: a CPU
+      # without AVX2 stops with an illegal instruction (SIGILL); any other difference is named field by field
+      # by the environment step below, by cases/environment.json (printed by the dump step) and by the tests
+      # that compare pinned figures.
+      OPENBLAS_CORETYPE: Haswell
+      NPY_DISABLE_CPU_FEATURES: X86_V4
+    defaults:
+      run:
+        shell: bash  # bash --noprofile --norc -eo pipefail
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.26"
+          enable-cache: false
+
+      - name: Create the environment from uv.lock
+        run: uv sync --locked
+
+      # The environment record (with the pins above) against the one the pinned files name: a mismatch is reported
+      # once, here, before the tests run.
+      - name: Environment record against the pinned files
+        run: |
+          uv run python -c '
+          import sys
+          from tests import fp32_candidates as fc
+          print("This runner, with the job-level pins:")
+          print("\n".join(f"- {name}: {value}" for name, value in fc.environment_fields().items()), flush=True)
+          problems = [fc.environment_problem(f"tests/fp32_candidates_{name}.md") for name in ("minima", "tolerances")]
+          problems = [problem for problem in problems if problem]
+          if problems:
+              sys.exit("\n\n".join(problems))  # the message on stderr, exit 1
+          print("Both pinned files name this environment.")'
+
+      - name: Gradient check (seed 0)
+        run: uv run python -m ref.gradcheck
+
+      - name: PyTorch cross-check (seed 0)
+        run: uv run python -m ref.crosscheck_torch
+
+      # environment.json names the CPU-dependent code (NumPy's exp and log target, the OpenBLAS kernel) that the
+      # float32 results of this run, and so the later steps, depend on; with the pins it is the pinned files' code.
+      - name: Dump the cases (B = 100 and 128) into cases/
+        run: |
+          uv run python -m ref.dump --batch 100 --batch 128
+          cat cases/environment.json
+
+      - name: Check the dump
+        run: uv run python -m ref.dump --check cases
+
+      - name: Tests with the fake runner
+        run: uv run pytest --backends=fake
+
+      # Determinism (CONTEXT §6): a second dump on this runner must give every file of cases/ with the same
+      # SHA-256. Not compared with committed hashes: the float32 files depend on the CPU (environment.json).
+      - name: Dump again and compare the hashes of every file
+        run: |
+          mkdir -p out/ci
+          uv run python -m ref.dump --batch 100 --batch 128 --out out/ci/cases-again
+          hashes() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum); }
+          hashes cases > out/ci/cases.sha256
+          hashes out/ci/cases-again > out/ci/cases-again.sha256
+          test -s out/ci/cases.sha256  # an empty dump would compare equal
+          diff out/ci/cases.sha256 out/ci/cases-again.sha256
+          echo "$(wc -l < out/ci/cases.sha256) files, the same SHA-256 in both dumps"
+
+      - name: Gradient check sweep (seeds 0-199)
+        run: uv run python -m ref.gradcheck --seeds 200
+
+      - name: PyTorch cross-check sweep (seeds 0-199)
+        run: uv run python -m ref.crosscheck_torch --seeds 200
+
+      # This step alone runs the CPU's native exp and log: `env -u` removes the NumPy pin, and NumPy dispatches as
+      # it does without the variable. It can fail on a CPU whose native exp or log is less accurate than the
+      # provisional FP32_BOUND figures (ref/provisional.py); that would be a finding about those provisional
+      # values, not a defect of this workflow.
+      - name: NumPy float32 exp and log, native to this CPU, against FP32_BOUND
+        run: |
+          env -u NPY_DISABLE_CPU_FEATURES \
+            uv run python -c 'from ref.dump import numpy_dispatch; print("native:", numpy_dispatch())'
+          env -u NPY_DISABLE_CPU_FEATURES uv run python -m ref.fp32_bounds
+
+      # The two pinned outputs must be what their first line's command prints now; regenerated into out/
+      # (ignored by git), so the checkout stays unchanged. Their float32 figures depend on the CPU code their header
+      # names, which the job-level pins select.
+      - name: Pinned file tests/fp32_candidates_minima.md is current
+        run: |
+          mkdir -p out/ci
+          uv run python -m tests.fp32_candidates --minima --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 \
+            > out/ci/fp32_candidates_minima.md
+          diff -u tests/fp32_candidates_minima.md out/ci/fp32_candidates_minima.md
+
+      - name: Pinned file tests/fp32_candidates_tolerances.md is current
+        run: |
+          mkdir -p out/ci
+          uv run python -m tests.fp32_candidates --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 \
+            > out/ci/fp32_candidates_tolerances.md
+          diff -u tests/fp32_candidates_tolerances.md out/ci/fp32_candidates_tolerances.md
+
+      - name: ref/dlfs against the book repository at its pinned commit (network)
+        run: uv run python scripts/check_upstream.py

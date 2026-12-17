@@ -17,6 +17,7 @@ import torch
 from threadpoolctl import threadpool_info
 
 from ref import crosscheck_torch as cc
+from ref import provisional
 from ref.dlfs import layers, optimizer
 from ref.model import SimpleConvNetBN
 
@@ -346,7 +347,7 @@ def test_sweep_prints_every_quantity_and_limit_and_exits_0(capsys):
         target = check().pop().target
         for quantity in quantities:
             assert any(line.startswith(f"{target:<17} {quantity:<7} ") for line in lines), (target, quantity)
-    for name in cc.PROVISIONAL:
+    for name in provisional.CROSSCHECK:
         assert any(line.startswith(f"{name:<13} ") for line in lines), name
     gaps = lines[next(i for i, line in enumerate(lines) if line.startswith("Loss rows")):]
     for target in ("softmax+CE", "SimpleConvNetBN"):  # the loss rows' |measured - predicted| / predicted

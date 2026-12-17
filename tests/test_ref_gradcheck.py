@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 from threadpoolctl import threadpool_info
 
-from ref import gradcheck
+from ref import gradcheck, provisional
 from ref.dlfs import layers, util
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -194,7 +194,7 @@ def test_sweep_prints_every_row_and_limit_and_exits_0(capsys):
     lines = out.splitlines()
     for target, grad in rows:
         assert any(line.startswith(f"{target:<17} {grad:<22} ") for line in lines), (target, grad)
-    for name in gradcheck.PROVISIONAL:
+    for name in provisional.GRADCHECK:
         assert any(line.startswith(f"{name:<11} ") and "x " in line for line in lines), name
     assert "§4 rows with a nonzero true gradient: smallest raw error" in out
     assert f"2 seeds, {2 * len(rows)} rows, 0 crossed a kink, 0 failed" in out
