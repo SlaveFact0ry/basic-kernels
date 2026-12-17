@@ -38,7 +38,11 @@ uv run pytest --backends=fake
 ```
 
 By default `pytest` tests the runners `cuda,vk,tt` and a missing runner is a failure; `--backends=fake` uses the
-NumPy fake runner (`tests/fake_runner.py`) instead.
+NumPy fake runner (`tests/fake_runner.py`) instead. Without a GPU or the Tenstorrent card, run
+`uv run pytest --backends=fake`: the failure of a missing runner names this command.
+
+Before pushing, stage the changes and run `scripts/check_public.sh` (machine paths, user and host names, tokens);
+it is a local check and not part of CI.
 
 ## Layout
 

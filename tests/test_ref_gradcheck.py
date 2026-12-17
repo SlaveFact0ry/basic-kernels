@@ -534,7 +534,8 @@ def test_factor_error_shows_in_the_residual_as_its_size(monkeypatch, delta):
 
 def test_factor_error_below_the_limit_is_not_seen(monkeypatch):
     """The resolution of the floor-corrected rows: a factor 1 + delta with delta below the limit
-    (1e-7) minus the clean residual passes. The owner's 1.001 is 1e4 times the limit."""
+    (1e-7) minus the clean residual passes. The planted FACTOR 1.001, chosen by the repository owner, is 1e4
+    times the limit."""
     delta = 1e-8
     _after_backward(monkeypatch, layers.SoftmaxWithLoss, _scale_dx(1 + delta))
     for row in gradcheck.check_softmax_ce() + gradcheck.check_model():

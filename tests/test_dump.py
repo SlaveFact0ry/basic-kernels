@@ -3,8 +3,8 @@ determinism (per-case seeding, byte-equal re-dumps), the fp32 run, Adam's params
 ref_commit, and the handling of the output directory (stale, partial, foreign, and the staging
 directories with their marker); and for `--check` (ref/dump_check.py, with the float32 error bounds of
 ref/fp32_bounds.py): a dump passes, and every corrupted copy fails with the rule, case and file
-concerned. Dumps use batch sizes 2 and 3 into temporary directories; the real batch sizes are the task's
-completion check."""
+concerned. Dumps use batch sizes 2 and 3 into temporary directories; the real batch sizes, 100 and 128
+(CONTEXT §9 S2), are dumped and checked by the CI workflow (.github/workflows/ref.yml)."""
 
 import ctypes
 import dataclasses
@@ -29,17 +29,17 @@ from ref.case_spec import OPS, collect_cases
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 SECTION6_KEYS = ["op", "case", "seed", "ref_commit", "layout", "inputs", "expected", "params"]
-MANIFEST_KEYS = SECTION6_KEYS  # nothing else; the environment is in environment.json (decided 2026-12-17)
+MANIFEST_KEYS = SECTION6_KEYS  # nothing else; the environment is in environment.json (CONTEXT §6)
 ENVIRONMENT_KEYS = ["python", "numpy", "numpy_dispatch", "blas"]
 NPY_DTYPES = {"float32": "<f4", "int32": "<i4"}
-IN_PLACE = {"op00_saxpy": ["y"], "op01_adam": ["p", "m", "v"]}  # Q12 (a)
+IN_PLACE = {"op00_saxpy": ["y"], "op01_adam": ["p", "m", "v"]}  # CONTEXT §6
 BATCH_INDEPENDENT = {"op00_saxpy", "op01_adam"}
 # Ops whose float32 reference rounds differently from the float64 one somewhere at B = 2, so their fp32
 # files cannot all be the fp64 results rounded to float32. The others only move or select values
 # (relu, im2col, maxpool, col2im pool1) or add two float32 values (bias_add), where both agree.
 ROUNDING_OPS = {"op00_saxpy", "op01_adam", "op02_softmax_ce", "op03_bn_fwd", "op03_bn_bwd", "op03_bias_grad",
                 "op04_gemm_tn", "op04_gemm_nt", "op05_col2im", "int_gemm_nn"}
-# Adam's float32 scalars as bit patterns (task 016): 1 - beta in float64, rounded to float32.
+# Adam's float32 scalars as bit patterns: 1 - beta in float64, rounded to float32.
 ADAM_BITS = {"one_minus_beta1": 0x3DCCCCCD, "one_minus_beta2": 0x3A83126F}
 
 
@@ -332,7 +332,7 @@ def test_empty_out_directory_is_filled(tmp_path):
 def _plant(tmp_path, out, foreign):
     """Make out something the dump must not replace; return the path its error names."""
     case = out / "op01_relu_fwd" / "relu1_b2"
-    if foreign == "lookalike":  # the reviewer's tree: <dir>/<dir>/manifest.json and a file of the user's
+    if foreign == "lookalike":  # a tree shaped like a dump: <dir>/<dir>/manifest.json and a file of the user's
         (out / "proj" / "ext").mkdir(parents=True)
         (out / "proj" / "ext" / "manifest.json").write_text('{"op": "proj", "case": "ext"}\n')
         (out / "proj" / "ext" / "important.txt").write_text("not the dump's\n")
@@ -512,7 +512,7 @@ def _plant_leftover(tmp_path, kind):
     """A directory next to --out that the dump must leave in place; return (its name, the part of the
     entry the message must name). Every file planted holds b"precious" unless it imitates the dump's."""
     if kind in ("dump_shaped_unmarked", "dump_shaped_unmarked_new_layout", "complete_dump_as_old"):
-        # the reviewer's counterexample: a directory with the dump's name and shape, but not marked
+        # a directory with the dump's name and shape, but not marked
         name = {"dump_shaped_unmarked": ".cases.partial-aaa", "dump_shaped_unmarked_new_layout":
                 ".cases.partial-aab", "complete_dump_as_old": ".cases.old-aac"}[kind]
         tree = tmp_path / name / "new" if kind.endswith("new_layout") else tmp_path / name
@@ -565,7 +565,7 @@ def _plant_leftover(tmp_path, kind):
         (staging / "new").mkdir()
         (staging / "new" / "environment.json").write_bytes(b"precious")
         return ".cases.partial-iii", "new/environment.json"
-    if kind == "npy_without_manifest_in_old":  # the reviewer's: someone's .npy in a would-be old --out
+    if kind == "npy_without_manifest_in_old":  # someone's .npy in a would-be old --out
         case = _marked_staging(tmp_path, ".cases.partial-jjj") / "old" / "op00_saxpy" / "n1x"
         case.mkdir(parents=True)
         (case / "x.npy").write_bytes(b"precious")  # a name the spec's case has: allowed in new/ only
@@ -1218,7 +1218,7 @@ def _corrupt(tree, kind):
             _resave(case / f"p.{tag}.npy", np.load(case / f"p.{tag}.npy").reshape(30, 1))
         _edit_manifest(case, lambda m: m["expected"]["p"].update(shape=[30, 1]))
         return ("op01_adam/b1", "in-place-shape", "p"), set()
-    # The rules that had no corrupted copy before (task 020a, (ga)4) and the ones added with it.
+    # The rules manifest-json, manifest-value, manifest-keys (an unknown key), fp32-model and environment.
     if kind == "manifest_not_json":
         _replace(relu2 / "manifest.json", b'{"op": "op01_relu_fwd", "case": ')
         return ("op01_relu_fwd/relu2_b2", "manifest-json", "manifest.json"), set()
@@ -1339,7 +1339,7 @@ def test_check_passes_on_a_dump_and_prints_both_tables(trees, capsys):
         assert all(float(row[6]) <= 1 for row in rows if row[5] != "exact")
         interface = _table_rows(out, "Inputs and outputs per op")
         assert [row[0] for row in interface] == list(OPS)
-        assert [row[4] for row in interface if row[4] != "-"] == ["y", "p, m, v"]  # Q12 (a)
+        assert [row[4] for row in interface if row[4] != "-"] == ["y", "p, m, v"]  # CONTEXT §6
         assert "note:" not in out  # dumped in this environment
         tensors = {row[0]: (row[2], row[3]) for row in interface}
         assert tensors["op03_bn_fwd"][1].startswith("out (") and "; mean (30); var (30)" in tensors["op03_bn_fwd"][1]

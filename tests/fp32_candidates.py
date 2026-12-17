@@ -1,5 +1,5 @@
 """Float32 candidate computations of every op, correct and plausibly wrong, and how far each is from the
-expected outputs (task 020a, condition B).
+expected outputs: the basis of the must-fail tags and of tests/tolerances.py's values.
 
     python -m tests.fp32_candidates [--batch 100 --batch 128] [--seed 0 ...] [--op OP ...] [--minima | --tolerances]
 
@@ -12,23 +12,24 @@ throughout (no float64 intermediates, except where a candidate says so).
 - Correct candidates are written from the op's definition (CONTEXT §4, §5), not by calling the book's
   code; where an op sums many terms there is a version with sequential sums (in index order) and one
   with pairwise sums (a balanced tree), since a kernel may add in any order. "must pass" marks the
-  correct candidates a tolerance has to accept; for BatchNorm these are the owner's two (decided
-  2026-12-17: two-pass statistics with sequential and with pairwise sums); other correct algorithms
-  there are listed as "correct, other" and reported, not required.
+  correct candidates a tolerance has to accept; for BatchNorm these are the repository owner's two
+  (two-pass statistics with sequential and with pairwise sums); other correct algorithms there are
+  listed as "correct, other" and reported, not required.
 - Wrong candidates are plausible mistakes, each with the mistake in one line, and either "must fail"
-  in the cases named (a tolerance must reject them there) or "not detectable" with the reason. One rule
-  sets every tag (decided 2026-12-17): a wrong candidate must fail in a case (a case label, both batch
+  in the cases named (a tolerance must reject them there) or "not detectable" with the reason. One rule,
+  the repository owner's, sets every tag: a wrong candidate must fail in a case (a case label, both batch
   sizes) only if it is at least SEPARATION = 10 times the worst must-pass candidate of the case, in both
   measures, at every seed of RULE_SEEDS (0 to 4) and both batch sizes; otherwise it is not detectable
   there, and the reason says why (identical by construction, or not reliably separated, with the range).
   `python -m tests.fp32_candidates --minima --seed 0 --seed 1 --seed 2 --seed 3 --seed 4` prints the
   smallest "× pass" of every wrong candidate per case label and the tag the rule gives. The owner's
-  must-fail pairs of BatchNorm (condition A: benign, the unbiased variance and epsilon 1e-5; stress, the
-  one-pass variance) satisfy the rule.
+  BatchNorm requirement, the wrong computations the BatchNorm cases must reject (benign: the unbiased
+  variance and epsilon 1e-5; stress: the one-pass variance), satisfies the rule.
 
 tests/fp32_candidates_minima.md is that output exactly, written by
 
-    uv run python -m tests.fp32_candidates --minima --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 > tests/fp32_candidates_minima.md
+    uv run python -m tests.fp32_candidates --minima --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 \\
+        > tests/fp32_candidates_minima.md
 
 (1 to 2 minutes; --minima prints its own command line first, from its arguments). Measuring five seeds is too
 slow for every test run, so tests/test_fp32_candidates.py reads the file instead: it checks that the file
@@ -44,22 +45,27 @@ float64 GEMM outputs as well. So --minima and --tolerances print, right after th
 ref/dump.py's environment record that can change their figures (environment_fields: the NumPy version, the exp
 and log dispatch targets, the BLAS library, version and kernel; and the Python version, printed as a record and
 not compared, NOT_COMPARED). The tests use the record two ways. The tests that compare exact figures pinned in
-the files with figures computed now (the two seed-0 agreement tests) first require that environment
-(require_pinned_environment): elsewhere they fail, naming the differing fields and what to do; a NumPy version
-that differs fails them by design, as NumPy's exp and log code can change between releases. The tests whose
-expectations were measured here but hold within margins (separations, recorded ratios, condition B) run on any
-machine, and when one fails in another environment its message ends with that note (environment_note), so
-the failure is read as possibly environmental.
+the files with figures computed now (the two seed-0 agreement tests) first require that environment, of this
+process and of the dumped cases (require_pinned_environment). In it they run and assert as strictly as ever.
+Elsewhere they are skipped, by the owner's decision: a figure that cannot be checked on this machine is neither
+a pass nor a fault. The skip's reason names each differing field with its pinned and its current value, and
+what to do; pytest's short summary (-ra, on by default here) prints it whole. A NumPy version that differs
+skips them by design, as NumPy's exp and log code can change between releases; a pinned file that names no
+environment fails them. CI pins the code paths (.github/workflows/ref.yml: OPENBLAS_CORETYPE and
+NPY_DISABLE_CPU_FEATURES), and its environment step fails on any difference (environment_problem), so there
+the two tests always run. The tests whose expectations were measured here but hold within margins
+(separations, recorded ratios, the candidate test) run on any machine, and when one fails in another environment its
+message ends with that note (environment_note), so the failure is read as possibly environmental.
 
 Every distance in the tags' measures is to the fp64 expected output, for every op (for the exact ops the
 fp32 file is float32(fp64), so a candidate that matches it is within u |e| of fp64). A kernel is judged
 against the file its tolerance entry names (Tol.ref, tests/tolerances.py): fp64 for BatchNorm (the owner's
-decision), fp32 for the other ops. The tags stay fp64-based; tests/test_tolerances.py (condition B) shows that
-they hold when each op is judged against its prescribed file: at the values of tests/tolerances.py every
+decision), fp32 for the other ops. The tags stay fp64-based; tests/test_tolerances.py (the candidate test) shows
+that they hold when each op is judged against its prescribed file: at the values of tests/tolerances.py every
 must-pass computation passes and every must-fail one fails. Two measures, each the largest over the
 computation's outputs:
 
-- normwise: max |r - e| / max |e| per output (the S2 report's measure);
+- normwise: max |r - e| / max |e| per output;
 - elementwise: the smallest s with |r - e| <= s (A + |e|) at every element, A = sqrt(mean(e**2)), the
   output's root mean square. A comparison |r - e| <= atol + rtol |e| with rtol = s and atol = s A passes
   exactly when s is at least this value; A makes atol proportional to the output's typical magnitude,
@@ -128,7 +134,7 @@ RULE_BATCHES = (100, 128)
 # The tolerance rule (module docstring, "Tolerances"): M, the floor u of rtol, and the ops judged against fp64.
 TOLERANCE_MARGIN = 3
 U32 = 2.0**-24
-FP64_JUDGED = ("op03_bn_fwd", "op03_bn_bwd")  # BatchNorm, benign and stress cases (owner, 2026-12-17)
+FP64_JUDGED = ("op03_bn_fwd", "op03_bn_bwd")  # BatchNorm, benign and stress cases (the repository owner's)
 TOLERANCE_KEY = ("fake", "fp32", "det")       # the PROVISIONAL key --tolerances reports on by default
 
 
@@ -919,7 +925,7 @@ ENVIRONMENT_LINE = "Measured in (the fields of ref/dump.py's environment record 
 BLAS_FIELDS = ("internal_api", "prefix", "version", "architecture")  # not threading_layer: one thread
 # Printed as a record, not compared: a Python patch release cannot change these float32 figures. Every other field
 # is compared, the NumPy version included: NumPy's exp and log code can change between releases, so a NumPy
-# version that differs from the pinned one fails the exact-figure tests by design.
+# version that differs from the pinned one skips the exact-figure tests by design.
 NOT_COMPARED = ("python",)
 
 
@@ -972,13 +978,25 @@ WHAT_TO_DO = (
     "(tags, tolerances) before committing.")
 
 
+REPOSITORY = Path(__file__).resolve().parents[1]
+
+
+def shown(path):
+    """path as the messages below name it: relative to the repository when it lies inside it (as the CI step
+    passes it), else as given."""
+    try:
+        return Path(path).resolve().relative_to(REPOSITORY).as_posix()
+    except ValueError:
+        return str(path)
+
+
 def environment_problem(path, cases_record=None):
     """None if the environment the file at path names is this process's and, given cases_record (the dumped
     cases' environment.json), the cases' as well, in every field of environment_fields but NOT_COMPARED; else a
-    message naming each differing field with the pinned and the current value, and what to do."""
+    message naming each differing field with the pinned and the current value, one line each, and what to do."""
     pinned = pinned_environment(path)
     if not pinned:
-        return f"{path} names no environment (no line {ENVIRONMENT_LINE!r}); regenerate it with its command"
+        return f"{shown(path)} names no environment (no line {ENVIRONMENT_LINE!r}); regenerate it with its command"
     current = {"this process": environment_fields()}
     if cases_record is not None:
         current["the cases (environment.json)"] = environment_fields(cases_record)
@@ -987,18 +1005,23 @@ def environment_problem(path, cases_record=None):
                    if name not in NOT_COMPARED and pinned.get(name) != fields.get(name)]
     if not differences:
         return None
-    return "\n".join([f"{path} was measured in another environment:", *differences, WHAT_TO_DO])
+    return "\n".join([f"{shown(path)} was measured in another environment:", *differences, WHAT_TO_DO])
 
 
 def require_pinned_environment(path, cases_record=None):
-    """The precondition of the tests that compare exact figures pinned in path with figures computed now: fails
-    the calling test with environment_problem's message when the environments differ."""
+    """The precondition of the tests that compare exact figures pinned in path with figures computed now (module
+    docstring, "Environment"). Returns when this process and, given cases_record, the dumped cases run in the
+    environment path names: the test then asserts as strictly as ever. Where they differ, skips the calling test
+    with environment_problem's message as the reason (each differing field with its pinned and current value);
+    the short summary (-ra) prints it whole. A file that names no environment fails the test: there is nothing to
+    compare with, a defect of the file rather than another environment."""
     problem = environment_problem(path, cases_record)
-    if problem:
-        import pytest  # only tests call this
-        # A question for the owner: a mismatch fails (a figure that cannot be checked is never a pass). For a
-        # visible skip instead, change pytest.fail to pytest.skip on the next line (every such test calls here).
+    if problem is None:
+        return
+    import pytest  # only tests call this
+    if not pinned_environment(path):
         pytest.fail(problem, pytrace=False)
+    pytest.skip(problem)
 
 
 ENVIRONMENT_NOTE = ("The expectations of this test were measured in the environment {path} names, and this "
@@ -1020,7 +1043,7 @@ def environment_note(path, cases_record=None):
                 problem = environment_problem(path, cases_record() if cases_record is not None else None)
                 if not problem:
                     raise
-                note = ENVIRONMENT_NOTE.format(path=path)
+                note = ENVIRONMENT_NOTE.format(path=shown(path))
                 raise AssertionError(f"{error}\n\n{note}\n{problem}") from error
 
         run.environment_note = path

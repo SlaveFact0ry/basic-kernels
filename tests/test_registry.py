@@ -1,5 +1,5 @@
-"""Each requested runner's `list` against the op table and the registry rules (blueprint "Registry and Variant
-Kinds", "pytest Discovery and Outcomes"; Q10 (a)).
+"""Each requested runner's `list` against the op table and the registry rules (CONTEXT §5, §7, §8; the `list`
+line, "op variant kind precision determinism", is tests/conftest.py's runner contract).
 
 `list` is called once per backend per session (tests/conftest.py, fixture runner_lists); each test gets one
 backend's result by calling the function the fixture listed gives. A missing runner fails every test here (a skip
@@ -10,7 +10,7 @@ For every backend: the list is sorted, names each (op, variant) once, and gives 
 every op it lists is in ref/case_spec.py's OPS and has passthrough and zeros (bk_tt also passthrough_bf16) and a
 stub or a kernel, every kernel with a tolerance entry for each output of its op. For the C++ runners, the ops
 listed are exactly the ops OPS gives the backend. The fake runner builds its list from OPS, so that comparison is
-left out for it (blueprint); the other assertions apply to it as to every runner.
+left out for it (it would compare OPS with itself); the other assertions apply to it as to every runner.
 """
 
 from ref.case_spec import BACKENDS as CPP_BACKENDS

@@ -1,6 +1,6 @@
 """`python -m ref.dump --check <dir>`: check a dumped case tree against its manifests, ref/case_spec.py
 and the float32 error bounds of ref/fp32_bounds.py, and print the two S2 report tables (CONTEXT §6,
-§9 S2; blueprint "Case Manifest Contract" and "Phase 3: S2 Cases").
+§9 S2).
 
 Every violation is one line on stdout, "<where> [<rule>] <subject>: <what>", where is <op>/<case> (or a
 path for an entry that is not a case directory), subject the file or tensor concerned (left out when
@@ -24,9 +24,8 @@ The rules, in the order a case is checked:
   with a dump made here would differ, which the note says.
 - manifest-json: manifest.json missing, not a regular file, not ASCII JSON, or not a JSON object.
 - manifest-keys: the manifest's keys are not exactly CONTEXT §6's eight (op, case, seed, ref_commit,
-  layout, inputs, expected, params): a missing key and any other key are violations (decided
-  2026-12-17); or a tensor entry's are not {file, dtype, shape} (inputs) or {fp64, fp32, shape}
-  (expected).
+  layout, inputs, expected, params): a missing key and any other key are violations (CONTEXT §6); or a
+  tensor entry's are not {file, dtype, shape} (inputs) or {fp64, fp32, shape} (expected).
 - manifest-value: a value of the wrong type or content: op and case not the directory names, seed not
   a non-negative int, ref_commit not a commit hash (with "-dirty"), layout not NCHW, a tensor name or
   file name not what the dump writes (<name>.npy, <name>.f64.npy, <name>.f32.npy), a dtype other than
@@ -36,7 +35,7 @@ The rules, in the order a case is checked:
   on it; the spec comparison does not, and the float32 bound runs if the op has a model.
 - spec: the manifest disagrees with ref/case_spec.py's case of that name: input names (in order),
   dtypes and shapes, output names (in order) and shapes, params (value and int/float type). In-place
-  tensors (names in both inputs and expected, Q12 (a)) follow from the names.
+  tensors (names in both inputs and expected, CONTEXT §6) follow from the names.
 - missing-file: a file the manifest names is not in the case directory.
 - extra-file: a file in the case directory that the manifest does not name.
 - npy: not an .npy file of format 1.0 (the version the dump writes and the runners read), a header
@@ -77,7 +76,7 @@ from ref.dump import (BATCH_SUFFIX, ENVIRONMENT_FILE, ENVIRONMENT_KEYS, INPUT_DT
                       environment, environment_problem, spec_case)
 
 SECTION6_KEYS = ("op", "case", "seed", "ref_commit", "layout", "inputs", "expected", "params")
-MANIFEST_KEYS = SECTION6_KEYS  # nothing else (decided 2026-12-17)
+MANIFEST_KEYS = SECTION6_KEYS  # nothing else (CONTEXT §6)
 INPUT_KEYS = ("file", "dtype", "shape")
 EXPECTED_KEYS = tuple(key for key, _, _ in RUNS) + ("shape",)
 NAME = re.compile(r"[A-Za-z0-9_]+")
@@ -705,7 +704,7 @@ def interface_table(infos):
     lines += [
         "",
         "Inputs are stored as given (float32, or int32 labels); every expected output as <name>.f64.npy "
-        "and <name>.f32.npy of the shape given. In place: names in both inputs and expected (Q12 (a)). "
+        "and <name>.f32.npy of the shape given. In place: names in both inputs and expected (CONTEXT §6). "
         "Shapes are those of the representative case (the largest batch size in the tree); the op's other "
         "cases have the same tensor names and dtypes.",
     ]

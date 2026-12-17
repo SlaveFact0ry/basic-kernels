@@ -1,8 +1,8 @@
 """Tests of tests/fake_runner.py, run as a subprocess the way the harness runs a runner: list, info, the
 three variants, timing.json, the order of deleting and writing the outputs, and every error path (CONTEXT
-§6, §7; blueprint "Runner CLI Contract", "timing.json Contract", "Registry and Variant Kinds"; Q10 (a, b,
-c), Q11). Until the C++ runners exist, the fake runner is the only manifest parser under test, and the
-dumped cases are all valid, so its rejections are tested here, on corrupted copies.
+§6, §7, and what tests/fake_runner.py's docstring adds to them). Until the C++ runners exist, the fake
+runner is the only manifest parser under test, and the dumped cases are all valid, so its rejections are
+tested here, on corrupted copies.
 
 The cases are copied from the cases directory (tests/case_files.py: cases/ unless --cases-dir or
 BK_CASES_DIR names another; python -m ref.dump) into a temporary directory: the small

@@ -10,7 +10,7 @@ The check only reads: `nvidia-smi` queries, /proc, /sys and device-node metadata
 It never opens the Tenstorrent device, never resets a card, never stops a process
 and never starts GPU work.
 
-Rules (blueprint "Runtime Isolation and Device Use"):
+Rules:
 - RTX 3090: busy when `nvidia-smi --query-compute-apps` lists a process, that is a process
   with a compute context (type C or C+G). Graphics-only processes (type G, such as the
   display server) are listed but not counted.

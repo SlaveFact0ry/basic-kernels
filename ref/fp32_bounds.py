@@ -1,6 +1,6 @@
 """How far each fp32 expected output may be from the fp64 one: a bound on the float32 rounding error of
-the reference, element by element, for `python -m ref.dump --check` (the owner's S1 review item C: the
-fp32 expected outputs must agree with the fp64 ones within float32 precision).
+the reference, element by element, for `python -m ref.dump --check` (a check the repository owner
+required: the fp32 expected outputs must agree with the fp64 ones within float32 precision).
 
 Both files come from the same stored inputs (CONTEXT §6): fp64 is the reference run on them raised to
 float64, fp32 the same reference run on them as stored. So fp32 - fp64 is the rounding error of the

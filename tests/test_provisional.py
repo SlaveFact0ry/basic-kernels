@@ -1,5 +1,5 @@
 """Tests for ref/provisional.py, the one file that holds the provisional limits of the reference-side checks
-(CONTEXT §1.2; task 020a, group 3): every value is the reported one; each states its basis and how to
+(CONTEXT §1.2): every value is the reported one; each states its basis and how to
 reproduce it; the file holds literals only; and ref/gradcheck.py, ref/crosscheck_torch.py and
 ref/fp32_bounds.py (with ref/dump_check.py's legend) take every limit from it and keep none of their own.
 

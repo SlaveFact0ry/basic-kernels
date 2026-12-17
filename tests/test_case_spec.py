@@ -1,8 +1,8 @@
 """Tests for ref/case_spec.py (CONTEXT §5, §6, §1.3): the op table is §5's, every op has cases at any
 batch size and their shapes follow it (no batch size is built in), names are unique and safe as file
 names and fixed per op, the declared interface is what the reference computes and the model's shapes
-(the GEMM operands a, b, c per case), Adam's params are the scalars the float32 reference uses (decided
-2026-12-16), and BatchNorm's statistics are the layer's own (decided 2026-12-17)."""
+(the GEMM operands a, b, c per case), Adam's params are the scalars the float32 reference uses, and
+BatchNorm's statistics are the layer's own (both CONTEXT §6)."""
 
 import json
 import math
@@ -31,9 +31,9 @@ SECTION5_OPS = (
 # CONTEXT §5: op05_col2im runs on CUDA and Vulkan, every other op on all three backends.
 SECTION5_BACKENDS = {op: {"cuda", "vk"} if op == "op05_col2im" else {"cuda", "vk", "tt"}
                      for op in SECTION5_OPS}
-# Q12 (a): the in-place tensors; every other op has none.
+# CONTEXT §6: the in-place tensors; every other op has none.
 IN_PLACE = {"op00_saxpy": ("y",), "op01_adam": ("p", "m", "v")}
-# Ops whose cases do not depend on the batch size: saxpy (Q10 (h)) and Adam (the model's parameters).
+# Ops whose cases do not depend on the batch size: saxpy (N and 4N, CONTEXT §6) and Adam (the model's parameters).
 BATCH_INDEPENDENT = {"op00_saxpy", "op01_adam"}
 # Batch sizes to generate at: the two of CONTEXT §1.3 and two that neither is a multiple of.
 BATCHES = (1, 7, 100, 128)
@@ -92,7 +92,7 @@ def test_case_names(op):
     assert len({name.lower() for name in names}) == len(names), names
 
 
-def test_case_names_per_section6_and_q7_q8():
+def test_case_names_per_section6():
     labels = {op: [case.name.removesuffix("_b100") for case in OPS[op].cases(100)] for op in SECTION5_OPS}
     assert labels == {
         "op00_saxpy": ["n1x", "n4x"],
@@ -100,21 +100,21 @@ def test_case_names_per_section6_and_q7_q8():
         "op01_relu_bwd": ["relu1", "relu2"],
         "op01_adam": ["W1", "b1", "gamma1", "beta1", "W2", "b2", "W3", "b3"],
         "op02_softmax_ce": ["model"],
-        "op03_bn_fwd": ["benign", "stress"],  # decided 2026-12-17 (condition A)
+        "op03_bn_fwd": ["benign", "stress"],  # CONTEXT §6
         "op03_bn_bwd": ["benign", "stress"],
-        "op03_bias_grad": ["conv1", "affine1", "affine2"],  # Q8
+        "op03_bias_grad": ["conv1", "affine1", "affine2"],  # CONTEXT §6
         "op04_gemm_tn": ["conv1", "affine1"],
         "op04_gemm_nt": ["affine1", "affine2"],
         "op05_im2col": ["model"],
-        "op05_col2im": ["conv1", "pool1"],  # Q7: pool1 added
-        "int_gemm_nn": ["conv1", "affine1", "affine2"],  # Q8; conv1 added 2026-12-17
+        "op05_col2im": ["conv1", "pool1"],  # CONTEXT §6: Conv1's dx and Pool1's dx
+        "int_gemm_nn": ["conv1", "affine1", "affine2"],  # CONTEXT §6
         "int_maxpool_fwd": ["model"],
         "int_maxpool_bwd": ["model"],
         "int_bias_add": ["conv1", "affine1", "affine2"],
     }
 
 
-# The interface of the ops whose tensor names the owner decided on 2026-12-17: (inputs, outputs).
+# The interface of the ops whose tensor names were decided by the repository owner: (inputs, outputs).
 DECIDED_NAMES = {
     "op03_bn_fwd": (["x", "gamma", "beta"], ["out", "mean", "var"]),
     "op03_bn_bwd": (["x", "gamma", "dout", "mean", "var"], ["dx", "dgamma", "dbeta"]),
@@ -129,7 +129,7 @@ DECIDED_NAMES = {
 @pytest.mark.parametrize("op", SECTION5_OPS)
 def test_tensor_names_are_fixed_per_op(op):
     """Every case of an op, at any batch size, has the same input and output names in the same order;
-    for the ops decided on 2026-12-17, the decided ones."""
+    for the ops in DECIDED_NAMES, the decided ones."""
     names = {(tuple(case.inputs), tuple(case.expected)) for case in collect_cases(BATCHES)[op]}
     assert len(names) == 1, names
     if op in DECIDED_NAMES:
@@ -169,7 +169,7 @@ def test_batch_independent_cases(op):
 
 def test_saxpy_sizes():
     n1x, n4x = OPS["op00_saxpy"].cases(100)
-    assert case_spec.SAXPY_N == 2**20  # Q10 (h), provisional
+    assert case_spec.SAXPY_N == 2**20  # provisional (ref/case_spec.py)
     assert (n1x.name, n1x.inputs["x"].shape, n4x.name, n4x.inputs["x"].shape) == \
         ("n1x", (2**20,), "n4x", (4 * 2**20,))
     assert float(np.float32(case_spec.SAXPY_A)) == case_spec.SAXPY_A
@@ -206,7 +206,7 @@ def test_interface_types(op):
 def test_reference_computes_the_declared_outputs(op, batch):
     """At both precisions the reference returns the expected names in order, with the declared shapes,
     the run's float dtype, finite and not all zero; it leaves its inputs alone; an in-place output
-    differs from its input (CONTEXT §6, Case Manifest Contract)."""
+    differs from its input (CONTEXT §6), so that the runners' restore check is not vacuous."""
     for case in OPS[op].cases(batch):
         inputs = _draw(case)
         for name, spec in case.inputs.items():

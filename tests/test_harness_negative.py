@@ -1,4 +1,4 @@
-"""Wrong answers that compare() must reject (CONTEXT §8; blueprint, "Compare and Tolerance Contract").
+"""Wrong answers that compare() must reject (CONTEXT §8).
 
 For every output of every case in cases/ (tests/case_files.py), five corruptions of its fp32 expected output,
 each judged with every PROVISIONAL key's entry for that output (tests/tolerances.py, lookup) and with EXACT:
@@ -20,11 +20,11 @@ must fail with the corruption's reason: "nonfinite_actual" for nan; otherwise "b
 "tolerance" under a table entry (so zeros fails as "tolerance" under every table entry and as "bitwise" under
 EXACT). For element and nan the corrupted element must also be the only one over the bound and the worst.
 
-A corruption that cannot be built is not parametrised: NOT_APPLICABLE names each such (op, output, corruption)
-with the reason (task 020: one-element outputs, outputs without a non-square view), and a test asserts that it
-lists exactly those. The tests collected are therefore (case outputs x 5 - not applicable) x (PROVISIONAL keys
-+ 1), with the case outputs of the spec at the dump's batch sizes. Without cases, or with any case missing or
-extra (tests/case_files.py, dump_problems), a test here fails (CONTEXT §1.5).
+A corruption that cannot be built is not parametrised (decided by the repository owner): NOT_APPLICABLE names
+each such (op, output, corruption) with the reason (one-element outputs, outputs without a non-square view),
+and a test asserts that it lists exactly those. The tests collected are therefore (case outputs x 5 - not
+applicable) x (PROVISIONAL keys + 1), with the case outputs of the spec at the dump's batch sizes. Without
+cases, or with any case missing or extra (tests/case_files.py, dump_problems), a test here fails (CONTEXT §1.5).
 """
 
 import math
@@ -40,7 +40,7 @@ F32 = np.float32
 CORRUPTIONS = ("element", "transpose", "roll", "nan", "zeros")
 ENTRIES = [("/".join(key), key) for key in PROVISIONAL] + [("EXACT", None)]
 
-# Corruptions that cannot be built, per (op, output, corruption), with the reason (task 020's answer). The
+# Corruptions that cannot be built, per (op, output, corruption), with the reason (module docstring). The
 # combinations listed are not parametrised; test_not_applicable_lists_exactly_what_cannot_be_built pins the list.
 NOT_APPLICABLE = {
     ("op02_softmax_ce", "loss", "transpose"): "shape (1,): one element has no p x q view with p, q > 1",

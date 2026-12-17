@@ -1,5 +1,5 @@
-"""Discovery, parametrisation and outcomes of the runner tests (blueprint "pytest Discovery and Outcomes",
-"Registry and Variant Kinds", "Runtime Isolation and Device Use"; CONTEXT §1.5, §1.7, §7, §8).
+"""The dump check of the session, and discovery, parametrisation and outcomes of the runner tests (CONTEXT §1.5,
+§1.7, §6, §7, §8).
 
 Options (`uv run pytest --help`, group "basic-kernels"; defined in tests/runner_options.py, a plugin that
 pyproject.toml loads with -p, so that `--build-dir DIR` works with DIR an existing path):
@@ -29,6 +29,19 @@ started in; the defaults are relative to the repository root.
 
 The session:
 
+0. The dump check, once, when the session starts: before anything is collected, so before any test reads a case,
+   ref/dump_check.check_tree() checks the cases directory as `uv run python -m ref.dump --check <cases>` does
+   (every manifest rule, the files against the manifests and ref/case_spec.py, environment.json, and the values:
+   finite, not all zero, the in-place rules, the fp32 files within ref/fp32_bounds.py's bounds of the fp64
+   files). It adds about 6 s to a session on the whole dump (batch sizes 100 and 128). One line reports it, e.g.
+   "ref.dump --check <cases>: no violation, 64 case directories checked in 5.4 s". Any violation stops the
+   session (exit 2, interrupted): no test runs against that directory, and the message shows the first
+   DUMP_CHECK_SHOWN violations, their count, and the command that prints them all; a check that cannot run (an
+   exception) stops it the same way. The check's notes (environment.json records another environment than this
+   one) are information, not failures: the summary section "dump check notes" prints them. No check under
+   --collect-only, nor when the cases directory is missing, not a directory, or empty (no entry at all): the line
+   says so, and the tests that read the cases fail on "no cases" (step 2 for the runner tests). No option turns
+   the check off.
 1. Discovery, once per session, when a test that needs the runners is collected (test_runner_case: its
    parameters) or set up (tests/test_registry.py, fixture runner_lists); never for a session without them, such
    as `uv run pytest tests/test_dump.py`. Each requested backend's runner file is looked for. Then, before any
@@ -36,8 +49,10 @@ The session:
    once, read only (CONTEXT §1.7); a backend whose runner is missing starts nothing and is not checked, and fake
    is never checked. If a device is busy or the check cannot run, the session stops (exit 2, interrupted) with
    the check's output, and no runner is started. Then each runner's `list` is called. The results (Discovery) are
-   kept on the config; the session fixture runner_lists hands the same results to tests/test_registry.py. (The
-   blueprint's device check at session start, moved to just before the runners start.)
+   kept on the config; the session fixture runner_lists hands the same results to tests/test_registry.py. The
+   device check runs just before the first runner starts, not when the session starts, so that a session that
+   starts no runner reads no device. A missing runner of a hardware backend fails with the way to build it and
+   the CPU-only command, `uv run pytest --backends=fake` (README, "CPU-only checks").
 2. Parameters of test_runner_case (fixture runner_case), id backend/op/variant/case: one per listed (op,
    variant) and case of the op, the case directories checked against the case spec first: the cases of
    ref/case_spec.py at tests/case_files.DUMP_BATCHES, by tests/case_files.dump_problems(), for every op a requested
@@ -55,9 +70,16 @@ The session:
    kind precision determinism" (fails always). No parameter at all (no backend requested) is a collection error
    (empty_parameter_set_mark = fail_at_collect, pyproject.toml). test_registry's tests take one parameter per
    requested backend (fixture registry_backend).
-3. Each parameter runs its runner once (Harness.check): the output directory is emptied first, then
+3. Each parameter runs its runner once (Harness.check):
    `<runner> run <op> --variant <v> --case <case dir> --out <out dir> --warmup <w> --iters <i>`, and the
-   outcome follows the table below.
+   outcome follows the table below. The out dir is <out-dir>/<backend>/<op>/<variant>/<case>/. The harness
+   guarantees the runner an empty directory there; a runner's own clean-up at start is not relied on. Before
+   the run, whatever is at that path is removed: a file or a symbolic link (the link, not what it points to), or
+   a directory with everything in it (files, sub-directories, links, read-only entries; a directory without
+   write or search permission is made writable first), left by a run of the same case that passed, failed or
+   timed out, in this session or an earlier one. Then the harness creates the directory and checks, immediately
+   before the runner starts, that it is an empty directory of its own; if it cannot, the parameter fails. So a
+   file the run did not write is missing, whatever an earlier run left there.
 
 Outcomes (Harness.check; "fails" attaches the command, the exit code and the last lines of stderr). A runner's
 stdout and stderr are read as they come and only their last OUTPUT_TAIL_BYTES are kept (Tail), however much it
@@ -68,45 +90,94 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
   signalled and no device is reset. When the runner itself had ended and only a process left in its group held
   its output open, the failure says so ("the runner exited N but a process in its group still holds its
   output").
-- exit 2 with `BK_NOT_IMPLEMENTED op=<op> variant=<v>` (this run's op and variant) as the last line of stderr
-  (Q11): xfail for the kinds stub and kernel. A skeleton kind (passthrough, passthrough_bf16, zeros) is the
-  harness's own and exit 2 fails it; so does a timing.json left by an exit 2.
+- exit 2 with `BK_NOT_IMPLEMENTED op=<op> variant=<v>` (this run's op and variant) as the last line of stderr:
+  xfail for the kinds stub and kernel (CONTEXT §1.5, §7: exit 2 is "not implemented", and a usage error is
+  exit 1 like every other error). The sentinel is required because a runner whose argument parser exits 2 on a
+  usage error by its own default (an unmodified argparse does) must not be taken for "not implemented". A
+  skeleton kind (passthrough, passthrough_bf16, zeros) is the harness's own and exit 2 fails it; so does a
+  timing.json left by an exit 2.
 - exit 2 without that sentinel as the last stderr line, exit 1, any other exit code, death by a signal: fails.
 - exit 0 of kind stub: fails.
 - exit 0 otherwise: the output directory holds exactly <name>.npy for every expected output of the manifest and
-  timing.json (backend tt may also leave the directory tt_profiler, blueprint "Runtime Isolation"); timing.json
-  meets the schema (timing_problems) and is not older than any output; then by kind:
+  timing.json (backend tt may also leave the directory tt_profiler, where bk_tt points the device profiler's
+  files, TT_METAL_PROFILER_DIR, so that they stay with the run); timing.json meets the schema (timing_problems)
+  and is not older than any output; then by kind:
   - passthrough: every output equals the fp32 expected output bit for bit (compare with EXACT);
   - zeros: every output is float32 of the manifest shape and all zero, and compare() fails it as "tolerance"
     under the runner's own key (lookup with the list's precision and determinism, per output; BatchNorm's
     entries judge against the fp64 file) and as "bitwise" under EXACT; a missing key fails;
   - passthrough_bf16: every output float32 of the manifest shape and finite; its error against the fp32 file is
     reported in the summary section "passthrough_bf16 error", not judged;
-  - kernel: compare() passes under lookup(backend, precision, determinism, op, output) for every output; a
-    missing key fails.
+  - kernel: compare() passes for every output under lookup(backend, precision, determinism, op, output,
+    variant=<variant>): the variant's override in tests/tolerances.py's OVERRIDES where it has one for that
+    output, else the table's entry (a failure under an override names it and the entry it replaces); a missing
+    key or table entry fails. The skeleton kinds never use an override.
 
 The case manifest is read before the run and must have exactly CONTEXT §6's eight keys (a missing or any other
 key fails the parameter), name the op and the case directory, and have expected-output entries of exactly the
 keys fp64, fp32, shape.
 
-Known limits (questions for the owner, not changed here): collecting tests/test_runner_case.py starts the device
+The summary (SUMMARY_SECTIONS, each printed only when it has something to report): "missing runners and cases"
+(the parameters that stand for them, skipped or failed, and the CPU-only command when a hardware runner is
+missing); "passthrough_bf16 error"; "dump check notes" (step 0); "tolerance overrides", in every session in
+which tests/tolerances.py has one (tolerances.overrides()), whether or not a test of its variant ran: per
+override its key, op, variant and output, its bound and the table's entry it replaces, its reason; whether a
+runner of this session lists the variant as a kernel under that key ("used"; "not used by any listed variant";
+"backend not requested"; "not known" when no runner was listed in the session); and what the candidate tests
+(tests/test_tolerances.py, through the session fixture override_report) found its bound to accept that the
+table's entry rejects, "admits (<role>): <computation> on <case> (<output>, ratio r)", the role what the
+computation is under the table (tests/fp32_candidates.py: "must fail under the table", listed first, "not
+detectable under the table", "a correct computation the table rejects"), or that none was recorded, or "not
+evaluated in this session" when no candidate test ran. Information, not failures: an override is how a correct
+but less accurate algorithm is registered, and the summary makes what it admits visible.
+
+The runner contract: CONTEXT §7 (the commands, the outputs, the exit codes 0, 1, 2, the timers), and these rules
+of this harness, which the outcomes above judge and which the runners and other files follow by this docstring:
+
+- `list` prints one line per registered (op, variant): "op variant kind precision determinism", five fields
+  separated by single spaces (parse_list); op, variant and precision of letters, digits and _; kind one of KINDS
+  (stub: a placeholder that exits 2; passthrough, passthrough_bf16, zeros: the skeleton variants of the same
+  name; kernel: a kernel); determinism det or nondet (nondet: the order of additions can change between runs,
+  e.g. atomics; CONTEXT §8). tests/test_registry.py checks the list against ref/case_spec.py's OPS.
+- A run that is not implemented exits 2 with SENTINEL, `BK_NOT_IMPLEMENTED op=<op> variant=<v>`, as the last
+  line of stderr, and writes no timing.json.
+- timing.json (timing_problems): exactly CONTEXT §7's keys, and "spec" (an object, the specialization constants
+  of --spec) for bk_vk only; backend, op and variant those of the run, case the case directory's name; warmup
+  the --warmup given, an int; timer: for a kernel the backend's device timer (DEVICE_TIMERS), for every other
+  kind "none". With "none", iters_ms is [], median_ms and host_wall_ms are null; with a device timer, iters_ms
+  holds --iters finite times >= 0, median_ms is their median (within MEDIAN_TOLERANCE_MS), host_wall_ms a
+  finite number >= 0. timing.json is written after every output: it marks a complete run.
+- The output directory holds exactly <name>.npy per expected output and timing.json; bk_tt may add tt_profiler.
+
+Known limits (not changed here): collecting tests/test_runner_case.py starts the device
 check and each present runner's `list`, which its parameters need, even when -k or --collect-only selects no
-test that runs on a device; a child of a runner that leaves the process group with setsid survives a timeout; a
-runner that writes outside its output directory is not detected; a session in which --allow-missing-backend
-skips every runner test exits 0; xfail_strict = true does not reach the runner tests, whose xfails are
-pytest.xfail() calls, not markers; with a hardware backend whose runner lists only some ops, a problem in a case
-of an op no runner lists is not reported by tests/test_runner_case.py but by the whole-dump assertions of
-tests/test_harness_negative.py and tests/test_tolerances.py, so running the runner-case file alone can miss it; a
-runner that exits but leaves a child in its process group holding its stdout or stderr is read until
---runner-timeout before it fails (the wait is the whole timeout); the tests that need a directory outside the
-repository tree (tests/test_runner_case.py, fixture outside) are skipped, with the reason shown, when neither
+test that runs on a device; a child of a runner that leaves the process group with setsid survives a timeout
+(and can still write into its output directory after the harness has emptied it for a later run of the same
+case); a runner that writes outside its output directory is not detected; a session in which
+--allow-missing-backend skips every runner test exits 0; xfail_strict = true does not reach the runner tests,
+whose xfails are pytest.xfail() calls, not markers; with a hardware backend whose runner lists only some ops, a
+problem in a case of an op no runner lists is not reported by tests/test_runner_case.py but by the whole-dump
+assertions of tests/test_harness_negative.py and tests/test_tolerances.py, so running the runner-case file alone
+can miss it; a runner that exits but leaves a child in its process group holding its stdout or stderr is read
+until --runner-timeout before it fails (the wait is the whole timeout); the tests that need a directory outside
+the repository tree (tests/test_runner_case.py, fixture outside) are skipped, with the reason shown, when neither
 pytest's base temp nor the system temp lies outside every pytest project (a pytest configuration file in it or
 above it: this repository's, or that of a project the repository or its copy sits in).
 tests/case_files.dump_problems() compares the cases with the spec by names, interface (inputs, outputs, params)
-and the files present; it does not read the arrays (values, finiteness, all-zero outputs, the
-in-place rules, the fp32 bounds), their .npy headers, environment.json or the other manifest values (seed,
-ref_commit, layout). `uv run python -m ref.dump --check <cases>` checks those, and the pytest session does not
-run it.
+and the files present; it does not read the arrays (values, finiteness, all-zero outputs, the in-place rules,
+the fp32 bounds), their .npy headers, environment.json or the other manifest values (seed, ref_commit, layout).
+The session's dump check (step 0) checks those, so no test runs against cases that fail them, and the values are
+not left to the CI workflow's own `ref.dump --check` step. Its limits: it adds its time (about 6 s on the whole
+dump) to every session with cases, also one that reads no case (`uv run pytest tests/test_compare.py`); it sees
+the directory as it is when the session starts, not a change made during the session; it bounds each fp32 file
+against its fp64 file and does not compare bits, so a change within the bound passes it and every test (two ulps
+of one element of op03_bn_fwd/benign_b128/out.f32.npy were tried; only a byte comparison with a new dump, the CI
+workflow's determinism step, sees such a change); and a dump that lacks a
+case of a batch size it has (a missing-case violation) stops the session, so --allow-missing-backend makes
+missing cases a skip only for a missing or empty cases directory and for a batch size of
+tests/case_files.DUMP_BATCHES that was not dumped at all. Each of tests/runner_options.py and this file refuses a
+session without the other, but a session that disables both (`-p no:tests.runner_options --noconftest`, or -c
+with another configuration and --noconftest) loads nothing of the harness and runs the tests with no dump check.
 
 Open for the C++ runners (S4-S6): that timing.json is written after every output cannot be seen from outside
 the process: two writes in a row share one st_mtime_ns on this file system in most trials. The harness checks
@@ -124,6 +195,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -135,7 +207,8 @@ import numpy as np
 import pytest
 
 from ref.case_spec import BACKENDS as HARDWARE_BACKENDS
-from tests import case_files
+from ref.dump_check import check_tree
+from tests import case_files, tolerances
 from tests.compare import compare
 from tests.tolerances import EXACT, lookup
 
@@ -154,15 +227,19 @@ NOT_IMPLEMENTABLE_KINDS = ("stub", "kernel")  # the kinds whose exit 2 with the 
 # (passthrough, passthrough_bf16, zeros) the skeleton registers and implements for every op
 DETERMINISMS = ("det", "nondet")
 NAME = re.compile(r"[A-Za-z0-9_]+")  # op, variant, precision and case names; also the run's directory names
-SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"  # Q11
+SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"  # the last stderr line of a run that is not implemented
+CPU_ONLY_COMMAND = "uv run pytest --backends=fake"  # README, "CPU-only checks": no GPU, no Tenstorrent card
+
+DUMP_CHECK_COMMAND = "uv run python -m ref.dump --check"  # prints every violation of a cases directory
+DUMP_CHECK_SHOWN = 20  # the violations a session stopped by the dump check prints
 
 MANIFEST_KEYS = ("op", "case", "seed", "ref_commit", "layout", "inputs", "expected", "params")  # CONTEXT §6
 EXPECTED_KEYS = ("fp64", "fp32", "shape")
 TIMING_FILE = "timing.json"
 TIMING_KEYS = ("backend", "op", "variant", "case", "timer", "warmup", "iters_ms", "median_ms", "host_wall_ms")
-DEVICE_TIMERS = {"cuda": "cudaEvent", "vk": "vk_timestamp", "tt": "tt_device_profiler"}  # Q10 (b)
-SPEC_BACKENDS = ("vk",)  # timing.json has "spec" for bk_vk only (Q10 (b))
-OUTPUT_DIRECTORIES = {"tt": ("tt_profiler",)}  # TT_METAL_PROFILER_DIR=<out_dir>/tt_profiler (blueprint)
+DEVICE_TIMERS = {"cuda": "cudaEvent", "vk": "vk_timestamp", "tt": "tt_device_profiler"}  # CONTEXT §7's timers
+SPEC_BACKENDS = ("vk",)  # timing.json has "spec" (its specialization constants, --spec) for bk_vk only
+OUTPUT_DIRECTORIES = {"tt": ("tt_profiler",)}  # TT_METAL_PROFILER_DIR=<out_dir>/tt_profiler
 # median_ms against the median of iters_ms: both are printed by the runner, so they may differ in the last digit
 # printed. 1e-6 ms is 1 ns, below the CUDA event resolution (about 0.5 us).
 MEDIAN_TOLERANCE_MS = 1e-6
@@ -257,6 +334,60 @@ def pytest_unconfigure(config):
             os.environ.pop(variable, None)
         else:
             os.environ[variable] = value
+
+
+# ---------------------------------------------------------------------------------------------------
+# The dump check (module docstring, step 0).
+
+
+def _write_line(config, line):
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is not None:
+        reporter.write_line(line)
+
+
+def _plural(count, noun, plural=None):
+    return f"{count} {noun if count == 1 else plural or noun + 's'}"
+
+
+def dump_check(config):
+    """ref.dump --check on the session's cases directory (module docstring, step 0): one line when it passes or is
+    not run, its notes into the Record for the summary; pytest.exit (exit 2) on a violation or when it cannot run."""
+    if config.getoption("collectonly"):
+        return
+    root = config.stash[OPTIONS].cases_dir
+    shown = f"ref.dump --check {root}"
+    stop = "the session is stopped before any test reads the cases (CONTEXT §1.5)"
+    try:
+        why_not = ("missing" if not root.exists() else "not a directory" if not root.is_dir()
+                   else None if any(root.iterdir()) else "empty")
+        if why_not is not None:
+            _write_line(config, f"{shown}: not run, the cases directory is {why_not} (the tests that read the cases "
+                                f"fail on that)")
+            return
+        started = time.monotonic()
+        violations, _, count, notes = check_tree(root)
+    except Exception as error:  # the check itself failed (unreadable files, a bug): nothing can rely on the cases
+        pytest.exit(f"{shown} could not run ({type(error).__name__}: {error}); {stop}",
+                    returncode=pytest.ExitCode.INTERRUPTED)
+    config.stash[RECORD].dump_notes.extend(notes)  # also when the session stops: the summary still prints them
+    checked = f"{_plural(count, 'case directory', 'case directories')} checked in {time.monotonic() - started:.1f} s"
+    if violations:
+        more = len(violations) - DUMP_CHECK_SHOWN
+        everything = f"`{DUMP_CHECK_COMMAND} {shlex.quote(str(root))}` prints them all"
+        lines = [f"{shown}: {_plural(len(violations), 'violation')}, {checked}; {stop}",
+                 *(f"    {violation.line()}" for violation in violations[:DUMP_CHECK_SHOWN]),
+                 f"    ... {more} more; {everything}" if more > 0 else f"    {everything}"]
+        pytest.exit("\n".join(lines), returncode=pytest.ExitCode.INTERRUPTED)
+    _write_line(config, f"{shown}: no violation, {checked}"
+                        + (f"; {_plural(len(notes), 'note')} in the summary" if notes else ""))
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_collection(session):
+    """The dump check runs before anything is collected: test modules and parameters read the cases."""
+    dump_check(session.config)
+    return (yield)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -423,8 +554,8 @@ class ListRow:
 
 
 def parse_list(text):
-    """The rows of a runner's `list` output, one "op variant kind precision determinism" per line (Q10 (a));
-    ValueError naming the first line that is not."""
+    """The rows of a runner's `list` output, one "op variant kind precision determinism" per line, the fields
+    separated by single spaces; ValueError naming the first line that is not."""
     rows = []
     for number, line in enumerate(text.splitlines(), 1):
         fields = line.split(" ")
@@ -501,7 +632,8 @@ def _discover(backend, path, options):
             how = "--fake-runner names it"
         else:
             how = (f"build it with `cmake --preset {PRESETS[backend]} && cmake --build --preset {PRESETS[backend]}`, "
-                   f"or give --build-dir or ${BUILD_DIR_VARIABLE}")
+                   f"or give --build-dir or ${BUILD_DIR_VARIABLE}; for the CPU-only checks, without a GPU or "
+                   f"the Tenstorrent card: `{CPU_ONLY_COMMAND}`")
         return Discovery(backend, path, problem=f"runner {path} is missing ({how}; --allow-missing-backend makes "
                                                 f"this a skip, CONTEXT §1.5)", missing=True)
     command = (sys.executable, str(path)) if backend == FAKE else (str(path),)
@@ -668,8 +800,9 @@ def pytest_generate_tests(metafunc):
 
 
 def manifest_problems(manifest, op, case):
-    """The ways a case manifest breaks what the harness relies on: CONTEXT §6's eight keys and no other (decided
-    2026-12-17), op and case those of its directories, expected-output entries of the keys fp64, fp32, shape."""
+    """The ways a case manifest breaks what the harness relies on: CONTEXT §6's eight keys and no other (CONTEXT
+    §6: any other key is an error), op and case those of its directories, expected-output entries of the keys
+    fp64, fp32, shape."""
     if not isinstance(manifest, dict):
         return [f"a JSON {type(manifest).__name__}, not an object"]
     missing = [key for key in MANIFEST_KEYS if key not in manifest]
@@ -703,7 +836,9 @@ def _reject_constant(name):
 
 
 def timing_problems(text, rc, case, warmup, iters):
-    """The ways timing.json breaks CONTEXT §7's keys and the blueprint's "timing.json Contract" (Q10 (b))."""
+    """The ways timing.json breaks CONTEXT §7's keys and the harness's rules for them: the run's names and
+    --warmup, the backend's device timer for a kernel ("none" with no times for the other kinds), --iters times
+    with their median, and "spec" for bk_vk only."""
     try:
         timing = json.loads(text, parse_constant=_reject_constant)
     except ValueError as error:
@@ -761,11 +896,34 @@ def _result(result):
 
 @dataclass
 class Record:
-    """What the summary reports: the parameters that stand for something missing (id, reason, skipped), and the
-    error of every passthrough_bf16 output (id, output, CompareResult against the fp32 file)."""
+    """What the summary sections (SUMMARY_SECTIONS) report: the parameters that stand for something missing (id,
+    reason, skipped), the error of every passthrough_bf16 output (id, output, CompareResult against the fp32
+    file), the dump check's notes, and what the candidate tests found the tolerance overrides to admit."""
 
     missing: list = field(default_factory=list)
     bf16: list = field(default_factory=list)
+    dump_notes: list = field(default_factory=list)
+    admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
+    candidates_ran: bool = False  # override_report was set up: the candidate tests ran in this session
+
+
+def _open_up(directory):
+    """Give the owner every permission on directory and on each directory below it (not following links)."""
+    os.chmod(directory, stat.S_IRWXU)
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                _open_up(entry.path)
+
+
+def _remove_tree(directory):
+    """shutil.rmtree(directory); if a permission stops it (a directory left without write or search permission),
+    open the tree up (_open_up) and remove it again."""
+    try:
+        shutil.rmtree(directory)
+    except PermissionError:
+        _open_up(directory)
+        shutil.rmtree(directory)
 
 
 @dataclass(frozen=True)
@@ -807,6 +965,7 @@ class Harness:
         self._empty(out, case.path)
         command = [*rc.command, "run", rc.row.op, "--variant", rc.row.variant, "--case", case.path, "--out", out,
                    "--warmup", self.warmup, "--iters", self.iters]
+        self._check_empty(out)  # immediately before the runner starts
         try:
             done = run_process(command, self.timeout, self.kill_grace)
         except OSError as error:
@@ -827,15 +986,29 @@ class Harness:
 
     @staticmethod
     def _empty(out, case_dir):
-        """Make out an empty directory, after checking that it neither holds nor lies in the case directory."""
+        """Make out a new, empty directory (module docstring, step 3), after checking that it neither holds nor
+        lies in the case directory: remove whatever is at out (a symbolic link itself, not what it points to; any
+        other file; a directory with everything in it), then create it."""
         resolved, case_dir = out.resolve(), case_dir.resolve()
         if resolved == case_dir or case_dir in resolved.parents or resolved in case_dir.parents:
             pytest.fail(f"the output directory {out} overlaps the case directory {case_dir}", pytrace=False)
-        if out.is_symlink() or out.is_file():
-            out.unlink()
-        elif out.exists():
-            shutil.rmtree(out)
-        out.mkdir(parents=True)
+        try:
+            if out.is_symlink() or (out.exists() and not out.is_dir()):
+                out.unlink()
+            elif out.exists():
+                _remove_tree(out)
+            out.mkdir(parents=True)
+        except OSError as error:
+            pytest.fail(f"the output directory {out} cannot be emptied before the run: {error}", pytrace=False)
+
+    @staticmethod
+    def _check_empty(out):
+        """Fail unless out is an empty directory of its own (not a symbolic link)."""
+        if out.is_symlink() or not out.is_dir():
+            pytest.fail(f"the output directory {out} is not a directory of its own before the run", pytrace=False)
+        left = sorted(path.name for path in out.iterdir())
+        if left:
+            pytest.fail(f"the output directory {out} is not empty before the run: {left}", pytrace=False)
 
     def _judge(self, rc, case, out, done):
         kind, timing = rc.row.kind, out / TIMING_FILE
@@ -852,7 +1025,8 @@ class Harness:
         if done.returncode == 2:
             lines = done.stderr.splitlines()
             if not lines or lines[-1] != sentinel:
-                fail(f"exit 2 without the sentinel {sentinel!r} as the last line of stderr (Q11)")
+                fail(f"exit 2 without the sentinel {sentinel!r} as the last line of stderr (only the sentinel "
+                     f"says not implemented; a usage error is exit 1, and an argument parser's own exit 2 fails)")
             if kind not in NOT_IMPLEMENTABLE_KINDS:
                 fail(f"exit 2, not implemented, from kind {kind}: the skeleton implements it for every op")
             if timing.exists():
@@ -861,7 +1035,7 @@ class Harness:
         if done.returncode != 0:
             fail("the run failed" + (f" ({TIMING_FILE} was written)" if timing.exists() else ""))
         if kind == "stub":
-            fail(f"exit 0 from kind stub: a stub exits 2 with {sentinel!r} (Q11)")
+            fail(f"exit 0 from kind stub: a stub exits 2 with {sentinel!r} as the last line of stderr")
 
         problems = self._file_problems(rc, case, out)
         if timing.is_file():
@@ -887,7 +1061,8 @@ class Harness:
             # docstring. A timing.json older than an output was certainly written before it.
             written = (out / TIMING_FILE).stat().st_mtime_ns
             older = [name for name in sorted(wanted - {TIMING_FILE}) if (out / name).stat().st_mtime_ns > written]
-            problems += [f"{TIMING_FILE} is older than {name}: it must be written last (Q10 (c))" for name in older]
+            problems += [f"{TIMING_FILE} is older than {name}: it must be written last, as it marks a complete run"
+                         for name in older]
         return problems
 
     def _output_problems(self, rc, case, out):
@@ -939,13 +1114,17 @@ class Harness:
                 return [f"{np.count_nonzero(~np.isfinite(actual))} elements are NaN or Inf"]
             self.record.bf16.append((rc.id, name, compare(actual, refs, EXACT)))
             return []
-        # kernel
+        # kernel: the variant's override where it has one (tests/tolerances.py, OVERRIDES), else the table's entry
         try:
-            tol = lookup(rc.backend, row.precision, row.determinism, row.op, name)
+            tol = lookup(rc.backend, row.precision, row.determinism, row.op, name, variant=row.variant)
+            default = lookup(rc.backend, row.precision, row.determinism, row.op, name)
         except KeyError as error:
             return [f"no tolerance: {error.args[0]}"]
         result = compare(actual, refs, tol)
-        return [] if result.ok else [f"compare() under {tol}: {_result(result)}"]
+        if result.ok:
+            return []
+        override = f" (the override of variant {row.variant}, in place of {default})" if tol != default else ""
+        return [f"compare() under {tol}{override}: {_result(result)}"]
 
 
 @pytest.fixture(scope="session")
@@ -959,6 +1138,42 @@ def harness(request):
     options = request.config.stash[OPTIONS]
     return Harness(options.out_dir, options.warmup, options.iters, options.timeout, options.allow_missing,
                    request.config.stash[RECORD])
+
+
+@dataclass(frozen=True)
+class Admission:
+    """A wrong computation that an override's bound accepts (OverrideReport.admits)."""
+
+    key: tuple[str, str, str]
+    op: str
+    variant: str
+    output: str
+    computation: str
+    case: str
+    ratio: float
+
+
+class OverrideReport:
+    """What the fixture override_report records for the summary section "tolerance overrides": each wrong
+    computation that an override's bound accepts, as the candidate tests (tests/test_tolerances.py) find them. An
+    override exists for a correct but less accurate algorithm that the table's entry rejects, so its bound may
+    accept a wrong computation too; that is shown, not failed. Setting the fixture up marks the Record: the
+    candidate tests ran in this session."""
+
+    def __init__(self, record):
+        self.record = record
+        record.candidates_ran = True
+
+    def admits(self, key, op, variant, output, computation, case, ratio):
+        """Record that the override of (key, op, variant, output) accepts the wrong computation on case; ratio is
+        the candidate test's measure of it against the override's bound."""
+        self.record.admissions.append(Admission(tuple(key), op, variant, output, computation, case, ratio))
+
+
+@pytest.fixture(scope="session")
+def override_report(request):
+    """The session's OverrideReport (for the candidate tests of tests/test_tolerances.py)."""
+    return OverrideReport(request.config.stash[RECORD])
 
 
 @pytest.fixture
@@ -980,27 +1195,126 @@ def listed(request, registry_backend, runner_lists, harness):
 # Summary.
 
 
+def _missing_section(reporter, config, record):
+    if not record.missing:
+        return
+    skipped = sum(1 for _, _, skip in record.missing if skip)
+    failed = len(record.missing) - skipped
+    reporter.section("missing runners and cases")
+    tests = "1 test stands" if len(record.missing) == 1 else f"{len(record.missing)} tests stand"
+    reporter.write_line(f"{tests} for a missing runner or missing cases: {skipped} skipped "
+                        f"(--allow-missing-backend), {failed} failed")
+    by_problem = {}
+    for id, problem, skip in record.missing:
+        by_problem.setdefault(problem, []).append(f"{'SKIPPED' if skip else 'FAILED'} {id}")
+    for problem, tests in by_problem.items():
+        reporter.write_line(f"  {problem}:")
+        for test in tests:
+            reporter.write_line(f"    {test}")
+    if any(CPU_ONLY_COMMAND in problem for problem in by_problem):  # a hardware backend's missing runner
+        reporter.write_line(f"Without a GPU or the Tenstorrent card, run the CPU-only checks: `{CPU_ONLY_COMMAND}` "
+                            f"(the NumPy fake runner; README, \"CPU-only checks\").")
+
+
+def _bf16_section(reporter, config, record):
+    if not record.bf16:
+        return
+    reporter.section("passthrough_bf16 error (against the fp32 expected output; reported, not judged)")
+    reporter.write_line(f"{'test':<60} {'output':<8} {'max_abs':>10} {'max_rel':>10} {'differ':>16}")
+    for id, name, result in record.bf16:
+        reporter.write_line(f"{id:<60} {name:<8} {result.max_abs:>10.3g} {result.max_rel:>10.3g} "
+                            f"{f'{result.n_over}/{result.n_total}':>16}")
+
+
+def _dump_notes_section(reporter, config, record):
+    if not record.dump_notes:
+        return
+    reporter.section("dump check notes (ref.dump --check: information, not violations)")
+    for note in record.dump_notes:
+        reporter.write_line(note)
+
+
+def _bound(tol):
+    """A Tol as the overrides section prints it: its bound's repr (isclose(rtol=..., atol=...)) and its file."""
+    if tol is None:
+        return "no table entry"
+    return f"{'bitwise' if tol.bound is None else repr(tol.bound)} against {tol.ref}"
+
+
+def _override_use(config, entry):
+    """Whether a runner of this session lists the variant an override (tolerances.OverrideInForce) is for, as a
+    kernel under the override's key."""
+    options = config.stash.get(OPTIONS, None)
+    if options is None or entry.backend not in options.backends:
+        return "backend not requested"
+    discovered = config.stash.get(DISCOVERY, None)
+    if discovered is None:
+        return "not known: no runner was listed in this session (no runner test was collected)"
+    found = discovered[entry.backend]
+    if found.problem is not None:
+        state = "missing" if found.missing else "not listed (its list failed)"
+        return f"not used by any listed variant: the {entry.backend} runner is {state}"
+    rows = [row for row in found.rows if (row.op, row.variant) == (entry.op, entry.variant)]
+    if any(row.kind == "kernel" and (entry.backend, row.precision, row.determinism) == entry.key for row in rows):
+        return f"used: the {entry.backend} runner lists {entry.op} {entry.variant}, a kernel under this key"
+    listed = ", ".join(f"{row.kind} {row.precision} {row.determinism}" for row in rows)
+    return "not used by any listed variant" + (f" ({entry.op} {entry.variant} is listed as {listed})" if rows else "")
+
+
+ADMISSION_ROLES = ("must fail under the table", "not detectable under the table",
+                   "a correct computation the table rejects")  # in the order the summary lists admissions
+
+
+def _admission_role(admission):
+    """What the admitted computation is under the table's entry: one of ADMISSION_ROLES, from its candidate in
+    tests/fp32_candidates.py (CANDIDATES[op]: a wrong one must fail on the case's label, or is not detectable
+    there; "correct, other" is correct), else that it is none of them. Imported here: only a summary with an
+    admission needs that module."""
+    from tests import fp32_candidates
+
+    found = [candidate for candidate in fp32_candidates.CANDIDATES.get(admission.op, ())
+             if candidate.name == admission.computation]
+    if not found:
+        return f"not a computation of tests/fp32_candidates.py for {admission.op}"
+    (candidate,) = found
+    if candidate.role == "wrong":
+        return ADMISSION_ROLES[0 if candidate.must_fail(fp32_candidates.label_of(admission.case)) else 1]
+    return ADMISSION_ROLES[2] if candidate.role == "correct, other" else f"role {candidate.role!r}"
+
+
+def _overrides_section(reporter, config, record):
+    """Every override of tests/tolerances.py in force, whether this session's runners list its variant, and what
+    the candidate tests found it to admit (OverrideReport), each admission marked with what the computation is
+    under the table's entry, the must-fail ones first."""
+    entries = tolerances.overrides()
+    if not entries:
+        return
+    reporter.section("tolerance overrides (tests/tolerances.py, OVERRIDES: in force in this session)")
+    for entry in entries:
+        reporter.write_line(f"({', '.join(entry.key)}) {entry.op} variant {entry.variant}, output {entry.output}: "
+                            f"{_bound(entry.override)} in place of {_bound(entry.default)}")
+        reporter.write_line(f"    reason: {entry.reason}")
+        reporter.write_line(f"    listed: {_override_use(config, entry)}")
+        admitted = [(_admission_role(admission), admission) for admission in record.admissions
+                    if (admission.key, admission.op, admission.variant, admission.output)
+                    == (entry.key, entry.op, entry.variant, entry.output)]
+        order = {role: rank for rank, role in enumerate(ADMISSION_ROLES)}
+        for role, admission in sorted(admitted, key=lambda pair: order.get(pair[0], len(order))):
+            reporter.write_line(f"    admits ({role}): {admission.computation} on {admission.case} "
+                                f"({admission.output}, ratio {admission.ratio:.3g})")
+        if not admitted:
+            reporter.write_line("    admits: " + ("no wrong computation recorded by the candidate tests that ran in "
+                                                  "this session" if record.candidates_ran
+                                                  else "not evaluated in this session (no candidate test ran)"))
+
+
+# The summary's sections, in this order: each prints nothing when it has nothing to report.
+SUMMARY_SECTIONS = (_missing_section, _bf16_section, _dump_notes_section, _overrides_section)
+
+
 def pytest_terminal_summary(terminalreporter, config):
     record = config.stash.get(RECORD, None)
     if record is None:
         return
-    if record.missing:
-        skipped = sum(1 for _, _, skip in record.missing if skip)
-        failed = len(record.missing) - skipped
-        terminalreporter.section("missing runners and cases")
-        tests = "1 test stands" if len(record.missing) == 1 else f"{len(record.missing)} tests stand"
-        terminalreporter.write_line(f"{tests} for a missing runner or missing cases: {skipped} skipped "
-                                    f"(--allow-missing-backend), {failed} failed")
-        by_problem = {}
-        for id, problem, skip in record.missing:
-            by_problem.setdefault(problem, []).append(f"{'SKIPPED' if skip else 'FAILED'} {id}")
-        for problem, tests in by_problem.items():
-            terminalreporter.write_line(f"  {problem}:")
-            for test in tests:
-                terminalreporter.write_line(f"    {test}")
-    if record.bf16:
-        terminalreporter.section("passthrough_bf16 error (against the fp32 expected output; reported, not judged)")
-        terminalreporter.write_line(f"{'test':<60} {'output':<8} {'max_abs':>10} {'max_rel':>10} {'differ':>16}")
-        for id, name, result in record.bf16:
-            terminalreporter.write_line(f"{id:<60} {name:<8} {result.max_abs:>10.3g} {result.max_rel:>10.3g} "
-                                        f"{f'{result.n_over}/{result.n_total}':>16}")
+    for section in SUMMARY_SECTIONS:
+        section(terminalreporter, config, record)

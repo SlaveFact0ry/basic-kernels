@@ -56,9 +56,10 @@ foreach=False, fused=False) does m.lerp_(g, 1 - beta1); v.mul_(beta2).addcmul_(g
 p -= lr / (1 - beta1**t) * m / (sqrt(v) / sqrt(1 - beta2**t) + eps). Rewritten in the book's form
 p -= lr_t * m / (sqrt(v) + eps') with lr_t = lr * sqrt(1 - beta2**t) / (1 - beta1**t), torch's eps
 becomes eps' = eps * sqrt(1 - beta2**t), which changes with t; the book adds eps itself. With eps = 0
-on both sides (the reference's eps argument, Q5) the two formulas are the same. Every gradient
-element is at least 0.01 in magnitude: with eps = 0 a zero gradient at step 1 gives 0 / 0. So this
-does not check the reference's default eps = 1e-7, which the two libraries place differently.
+on both sides (CONTEXT §9; the reference's Adam takes eps as an argument, a modification listed in
+ref/dlfs/optimizer.py's header) the two formulas are the same. Every gradient element is at least
+0.01 in magnitude: with eps = 0 a zero gradient at step 1 gives 0 / 0. So this does not check the
+reference's default eps = 1e-7, which the two libraries place differently.
 
 SimpleConvNetBN: the model at its default sizes (input (B, 1, 28, 28), Conv1 30 filters 5x5,
 BatchNorm1 in training mode, Pool1 2x2 stride 2, Affine 4320 -> 100 -> 10), built in torch from the

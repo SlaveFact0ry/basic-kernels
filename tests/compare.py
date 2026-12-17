@@ -1,8 +1,9 @@
-"""Comparison of one output of a kernel with its expected output (blueprint, "Compare and Tolerance Contract").
+"""Comparison of one output of a kernel with its expected output (CONTEXT §8).
 
 compare(actual, refs, tol) holds no tolerance values and no form of tolerance: tol.ref selects the expected
 file (the fp32 or the fp64 run of the reference) and tol.bound gives the allowed |a - e| of every element.
-tests/tolerances.py builds every Tol, so the form and the values change there alone (Q9, CONTEXT §1.2).
+tests/tolerances.py builds every Tol, so the form and the values change there alone (CONTEXT §1.2 for the
+values; the repository owner decided to keep the form with them, since it can decide a verdict as much as they do).
 
 The checks, in this order; the first that fails is the reason:
 

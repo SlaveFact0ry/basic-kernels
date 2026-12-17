@@ -17,8 +17,9 @@ of shrinking it (CONTEXT §1.5); a missing or empty directory fails the same way
 
 It does not look at values, nor at the manifest's seed, ref_commit, layout or other keys, environment.json, or
 the .npy headers: `uv run python -m ref.dump --check <dir>` checks those (and refuses links of any kind). The
-CI workflow runs that check; the pytest session does not. Reading an array here checks its dtype and shape
-against the manifest, nothing more.
+pytest session runs that check on the cases directory when it starts and stops on any violation
+(tests/conftest.py, step 0); the CI workflow also runs it as a step of its own. Reading an array here checks its
+dtype and shape against the manifest, nothing more.
 """
 
 import json

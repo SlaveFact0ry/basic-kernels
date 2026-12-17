@@ -1,9 +1,10 @@
-"""The tolerances of the comparison of a kernel's output with the expected outputs: their form and every value.
+"""The tolerances of the comparison of a kernel's output with the expected outputs: their form, every value, and
+the per-variant overrides.
 
 This module holds only the values that compare a kernel's output with an expected output (CONTEXT §1.2); the
 limits of the reference-side checks live in ref/provisional.py.
 
-Form (Q9, decided 2026-12-17): isclose(rtol, atol) allows |a - e| <= atol + rtol |e| at every element, e the
+Form (the repository owner's decision): isclose(rtol, atol) allows |a - e| <= atol + rtol |e| at every element, e the
 expected file the entry's Tol.ref selects (tests/compare.py does the comparison). EXACT is bitwise equality
 with the fp32 file: passthrough, and the negative tests' extra entry. EQUAL is isclose(0, 0), value equality
 with the fp32 file (-0.0 equals +0.0): the outputs that every correct float32 kernel computes exactly.
@@ -11,9 +12,19 @@ with the fp32 file (-0.0 equals +0.0): the outputs that every correct float32 ke
 PROVISIONAL maps a runner's key (backend, precision, determinism) to a table {(op, output): Tol} with an
 entry for every output of every op of ref/case_spec.py's OPS; lookup() reads it and has no default and no
 wildcard, so a missing key or entry is a KeyError and the test that asked fails (CONTEXT §1.5).
+
+OVERRIDES maps a runner's key to {(op, variant, output): Override}: a limit for one registered variant in place
+of the table's entry, for a correct algorithm that the human registers as a variant and that is less accurate
+than the table's entry allows (Welford's update, a one-pass variance, ...). Each carries its reason, and
+overrides() lists them all, with the table's entry next to each, for the test summary, where the computations
+each admits are listed as well (tests/test_tolerances.py). lookup(..., variant=v) returns v's override where
+there is one and the table's entry otherwise; the table's entry must exist either way. override_problems()
+states what makes an override invalid; tests/test_tolerances.py runs it on OVERRIDES. The rules for changing a
+table entry and for an override: the PROVISIONAL block's comment, "Revision rule".
 """
 
 import math
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -40,12 +51,27 @@ class _IsClose:
 
 
 def isclose(rtol: float, atol: float) -> Bound:
-    """The bound atol + rtol |e| per element (Q9); its repr is "isclose(rtol=..., atol=...)"."""
+    """The bound atol + rtol |e| per element (the module's form); its repr is "isclose(rtol=..., atol=...)"."""
     return _IsClose(float(rtol), float(atol))
 
 
 EXACT = Tol(ref="fp32", bound=None)
 EQUAL = Tol(ref="fp32", bound=isclose(0.0, 0.0))
+
+
+@dataclass(frozen=True)
+class Override:
+    """A variant's limit in place of the table's entry (OVERRIDES): tol, and why the variant needs it."""
+
+    tol: Tol
+    reason: str
+
+
+# The variant names of the skeleton kinds (stub, passthrough, passthrough_bf16, zeros: tests/conftest.py, KINDS).
+# Their checks are fixed (stub: exit 2; passthrough: bitwise; zeros: must fail the table's entry), so no override
+# may name them.
+RESERVED_VARIANTS = ("stub", "passthrough", "passthrough_bf16", "zeros")
+VARIANT_NAME = re.compile(r"[A-Za-z0-9_]+")  # a name a runner's `list` can print (tests/conftest.py, NAME)
 
 
 # --- PROVISIONAL (CONTEXT §1.2): every value from here to "end PROVISIONAL" is provisional -----------------
@@ -72,6 +98,41 @@ EQUAL = Tol(ref="fp32", bound=isclose(0.0, 0.0))
 # (about 3 minutes; its output is tests/fp32_candidates_tolerances.md). Each entry's comment quotes s, where it
 # was measured (case, seed, computation), and a0, and names its row: "Reproduce: the block's command, table
 # "Per output", row `<op> <output>`" (columns s, s from, r0, a0, rule); the factor's basis: table "Margin".
+#
+# Known weaknesses. The owner accepted these values as provisional with the two weaknesses below; both are
+# decided again when the first results of real kernels exist.
+# 1. The margin 3 rests on thin evidence: five held-out folds of the numpy computations above, none of them a
+#    kernel. The largest held-out shortfall is 2.23 (table "Margin"), so the headroom is 3 / 2.23 = 1.35; fitted
+#    to seed 0 alone, the values fall short by up to 5.28, more than the margin.
+# 2. One isclose per (op, output) serves every case label of the op, so the label with the largest errors sets it
+#    and the others get a loose limit: a wrong kernel whose error lies between the two levels passes there.
+#    op03_bias_grad db is the named example: its value comes from conv1, whose db sums B * 24 * 24 rows of dout
+#    per channel, while affine1 and affine2 sum B rows, so their correct results stay far below the limit
+#    (`uv run python -m tests.fp32_candidates --op op03_bias_grad` prints the must-pass distances per case, to
+#    the fp64 file at seed 0).
+# Tenstorrent: a TT key gets a table of its own (none exists yet).
+#
+# Revision rule (the owner's), for a table entry. A change that widens a limit (an entry with an rtol or an atol
+# above the rule's value for the pinned measurements, tests/fp32_candidates_tolerances.md, column "rule") must
+# (a) point to a notes/ entry that states the cause of the difference: a line "Widened: `notes/<file>`" in the
+#     entry's comment. tests/test_tolerances.py fails a wider entry without one, and a reference on an entry that
+#     is not wider; an entry equal to the rule's value needs none, and one tighter than it is allowed without one.
+#     Of the reference it checks the form only: a path notes/<file> that is a regular file inside notes/, with no
+#     path part starting with a dot (not notes/.gitkeep), and not empty or blank. The content, the stated cause, is
+#     the owner's to judge;
+# (b) leave every wrong-answer test and the candidate test passing after the change: the wrong-answer tests
+#     (tests/test_harness_negative.py: corrupted expected outputs must fail) and the candidate test
+#     (tests/test_tolerances.py: every correct float32 computation of tests/fp32_candidates.py passes, every
+#     wrong one tagged must fail fails) already check this at every entry, so (b) holds exactly when they pass.
+# A variant override (OVERRIDES, at the end of this block) follows its own rule. It is the owner's instrument for a
+# correct but less accurate algorithm registered as a variant (Welford's update, a one-pass variance, ...), so it
+# may admit computations that are wrong under the table, and what it admits is the owner's responsibility, made
+# visible: an override needs its reason (no notes/ entry), is listed in every test summary together with the
+# computations it admits (each whose output the table's entry rejects and the override accepts, with its ratio:
+# tests/test_tolerances.py, test_what_an_override_admits), and must leave the wrong-answer tests passing under it;
+# the candidate test requires only that every must-pass computation passes under it. Part (b)'s candidate
+# requirement (every must-fail computation fails) is not applied to overrides; what an override admits is listed
+# in the test summary instead.
 FP32: dict[tuple[str, str], Tol] = {
     # s 1.2e-07 (n4x, seed 4, fused multiply-add), a0 3.2e-07.
     # Reproduce: the block's command, table "Per output", row `op00_saxpy y`.
@@ -155,16 +216,100 @@ PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # name as well, so no value here is the fake runner's own.
     ("fake", "fp32", "det"): FP32,
 }
+
+# Per-variant overrides: {runner key: {(op, variant, output): Override(tol, reason)}}, a limit in place of the
+# table's entry for a correct algorithm that the human registers as a variant and that is less accurate than the
+# entry allows (Welford's update, a one-pass variance, ...); the rule above ("A variant override ...") applies.
+# Each needs a reason (a non-blank string), and every test summary lists it next to the table's entry
+# (overrides()) with the computations it admits; no notes/ entry is required. An override for an (op, output)
+# without a table entry, for a reserved variant name, or under a key PROVISIONAL lacks is invalid
+# (override_problems(), run on this table by tests/test_tolerances.py). Empty: no variant has one.
+OVERRIDES: dict[tuple[str, str, str], dict[tuple[str, str, str], Override]] = {}
 # --- end PROVISIONAL ---------------------------------------------------------------------------------------
 
 
-def lookup(backend: str, precision: str, determinism: str, op: str, output: str) -> Tol:
-    """PROVISIONAL[(backend, precision, determinism)][(op, output)]. A missing key or entry raises KeyError
-    naming it, so the calling test fails (CONTEXT §1.5): there is no default and no wildcard."""
+def lookup(backend: str, precision: str, determinism: str, op: str, output: str, *, variant: str | None = None
+           ) -> Tol:
+    """The limit of op's output for a runner's key: OVERRIDES[key][(op, variant, output)].tol when variant has an
+    override for that output, else PROVISIONAL[key][(op, output)], key = (backend, precision, determinism).
+    variant None (the five-argument call) gives the table's entry. The table's entry must exist even where an
+    override does: a missing key or entry raises KeyError naming it, so the calling test fails (CONTEXT §1.5);
+    there is no default and no wildcard, and names match exactly."""
     key = (backend, precision, determinism)
     if key not in PROVISIONAL:
         raise KeyError(f"tests/tolerances.py: no PROVISIONAL key {key} (keys: {sorted(PROVISIONAL)})")
     table = PROVISIONAL[key]
     if (op, output) not in table:
         raise KeyError(f"tests/tolerances.py: PROVISIONAL[{key}] has no entry for output {output!r} of {op}")
+    if variant is not None:
+        override = OVERRIDES.get(key, {}).get((op, variant, output))
+        if override is not None:
+            return override.tol
     return table[(op, output)]
+
+
+@dataclass(frozen=True)
+class OverrideInForce:
+    """One override of OVERRIDES as the test summary lists it: where it applies, the table's entry it replaces
+    (default; None if the table has none, an invalid override), its limit (override) and its reason."""
+
+    backend: str
+    precision: str
+    determinism: str
+    op: str
+    variant: str
+    output: str
+    default: Tol | None
+    override: Tol
+    reason: str
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.backend, self.precision, self.determinism)
+
+
+def overrides() -> list[OverrideInForce]:
+    """Every override in OVERRIDES, in its order, with the table's entry it replaces: for the test summary."""
+    return [OverrideInForce(*key, op, variant, output, PROVISIONAL.get(key, {}).get((op, output)), override.tol,
+                            override.reason)
+            for key, table in OVERRIDES.items() for (op, variant, output), override in table.items()]
+
+
+def override_problems(entries=None, provisional=None) -> list[str]:
+    """What makes an override invalid, one line per problem, for entries (default OVERRIDES) against provisional
+    (default PROVISIONAL); [] when every override is valid. An override must sit under a key of provisional, name
+    a variant a runner can list that is not a reserved one (RESERVED_VARIANTS), and an (op, output) with a table
+    entry; it must be an Override whose reason is a non-blank string and whose tol is an isclose bound against
+    the file of the table's entry (an op is judged against one file whatever the variant) that differs from it."""
+    entries = OVERRIDES if entries is None else entries
+    provisional = PROVISIONAL if provisional is None else provisional
+    problems = []
+    for key, table in entries.items():
+        if key not in provisional:
+            problems.append(f"OVERRIDES key {key}: not a PROVISIONAL key (keys: {sorted(provisional)})")
+            continue
+        if type(table) is not dict:
+            problems.append(f"OVERRIDES[{key}]: not a dict but {type(table).__name__}")
+            continue
+        for (op, variant, output), override in table.items():
+            where = f"OVERRIDES[{key}][{(op, variant, output)}]"
+            if not (isinstance(variant, str) and VARIANT_NAME.fullmatch(variant)):
+                problems.append(f"{where}: variant {variant!r} is not a name a runner can list ([A-Za-z0-9_]+)")
+            elif variant in RESERVED_VARIANTS:
+                problems.append(f"{where}: {variant!r} is a reserved variant name ({', '.join(RESERVED_VARIANTS)})")
+            default = provisional[key].get((op, output))
+            if default is None:
+                problems.append(f"{where}: PROVISIONAL[{key}] has no entry for output {output!r} of {op}")
+            if type(override) is not Override:
+                problems.append(f"{where}: not an Override but {type(override).__name__}")
+                continue
+            if not (isinstance(override.reason, str) and override.reason.strip()):
+                problems.append(f"{where}: no reason (a non-blank string), got {override.reason!r}")
+            tol = override.tol
+            if not (isinstance(tol, Tol) and isinstance(tol.bound, _IsClose)):
+                problems.append(f"{where}: tol {tol!r} is not a Tol with an isclose bound")
+            elif default is not None and tol.ref != default.ref:
+                problems.append(f"{where}: judged against {tol.ref}, the table's entry against {default.ref}")
+            elif tol == default:
+                problems.append(f"{where}: equals the table's entry {tol!r}, so it changes nothing")
+    return problems

@@ -18,7 +18,23 @@ is given (pytest then does not search the other arguments for its configuration)
 `--opt=PATH`, which is one argument and never taken for a test path, or name a test path in the repository
 (`uv run pytest tests --build-dir /elsewhere/build`, without --rootdir) or the configuration
 (`-c pyproject.toml`).
+
+A session without tests/conftest.py is refused (pytest_configure, a usage error, exit 4): the tests need it, as it
+runs the session's dump check of the cases before any test reads them and gives these options their meaning
+(without it, --cases-dir and the rest would be accepted and ignored). pytest leaves it out under --noconftest,
+and when --confcutdir names a directory below tests/ or no test path leads to tests/; `-p no:<its path>` is
+refused by pytest itself. Disabling this plugin as well (`-p no:tests.runner_options`, or `-c` with another
+configuration) leaves nothing of the harness to refuse anything: tests/conftest.py's Known limits.
 """
+
+from pathlib import Path
+
+import pytest
+
+CONFTEST = Path(__file__).resolve().with_name("conftest.py")
+NEEDS_CONFTEST = ("the tests need tests/conftest.py: it runs the session's dump check of the cases (ref.dump --check) "
+                  "before any test reads them, and gives the options --backends, --cases-dir and the others their "
+                  "meaning")
 
 
 def pytest_addoption(parser):
@@ -41,3 +57,18 @@ def pytest_addoption(parser):
                     help="end a runner that runs longer, and fail (default: 600)")
     group.addoption("--fake-runner", default=None, metavar="SCRIPT",
                     help="the fake backend's runner, run with this Python (default: tests/fake_runner.py)")
+
+
+def _conftest_loaded(config):
+    return any(getattr(plugin, "__file__", None) and Path(plugin.__file__).resolve() == CONFTEST
+               for plugin in config.pluginmanager.get_plugins())
+
+
+def pytest_configure(config):
+    """Refuse a session without tests/conftest.py (module docstring)."""
+    if config.getoption("noconftest"):
+        raise pytest.UsageError(f"--noconftest: {NEEDS_CONFTEST}; they must not be run with --noconftest")
+    if not _conftest_loaded(config):
+        raise pytest.UsageError(f"tests/conftest.py is not loaded (a --confcutdir below tests/, or no test path in "
+                                f"tests/?): {NEEDS_CONFTEST}; run pytest with test paths in tests/ (the default) "
+                                f"and no --confcutdir below it")

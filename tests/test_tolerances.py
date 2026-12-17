@@ -1,14 +1,28 @@
-"""Tests for tests/tolerances.py: the form, lookup() without defaults, every table covering every output of OPS,
-condition B on the dumped cases, and the values being the rule's for the pinned must-pass measurements.
+"""Tests for tests/tolerances.py: the form, lookup() without defaults and with per-variant overrides, every
+table covering every output of OPS, the candidate test on the dumped cases, the values being the rule's for the
+pinned must-pass measurements or widened under the revision rule, and the overrides being valid and tested.
 
-Condition B (task 020a): at every fp32 key's values, on every case in cases/ (seed 0), every must-pass
-computation of tests/fp32_candidates.py passes compare() on every output, and every computation tagged must
-fail in the case's label fails it on some output. The tags were set by distances to the fp64 file; these tests
-judge each op against its prescribed file (the entry's Tol.ref: fp64 for BatchNorm, fp32 otherwise). A
-must-fail computation that the values do not catch is not fixed by changing a value: it is pinned in UNCAUGHT
-with its ratio and reason, and its test is a strict xfail (an XFAIL line in the summary; if it starts to be
-caught, XPASS fails the run, so the list stays exact). Computations "not detectable" or "correct, other" are
-not parametrised; `python -m tests.fp32_candidates --tolerances` reports their ratios.
+The candidate test (test_candidates_under_the_table): at every fp32 key's values, on every case in cases/
+(seed 0), every must-pass computation of tests/fp32_candidates.py (a correct float32 computation) passes
+compare() on every output, and every computation tagged must fail in the case's label (a plausible wrong one)
+fails it on some output. The tags were set by distances to the fp64 file; these tests judge each op
+against its prescribed file (the entry's Tol.ref: fp64 for BatchNorm, fp32 otherwise). A must-fail computation
+that the values do not catch is not fixed by changing a value: it is pinned in UNCAUGHT with its ratio and
+reason, and its test is a strict xfail (an XFAIL line in the summary; if it starts to be caught, XPASS fails the
+run, so the list stays exact). Computations "not detectable" or "correct, other" are not parametrised;
+`python -m tests.fp32_candidates --tolerances` reports their ratios.
+
+Overrides (tests/tolerances.py, OVERRIDES, and its rule there): an override is the owner's instrument for a
+correct but less accurate algorithm, so it may admit computations that are wrong under the table, and what it
+admits is made visible, not failed. Under every override of an fp32 key (the op's outputs judged by
+lookup(..., variant=v): the override where there is one, the table's entry elsewhere), the candidate test
+requires every must-pass computation to pass; test_what_an_override_admits reports every other computation
+(must fail; for information, not detectable or correct, other) whose output the table's entry rejects and the
+override accepts, through the session fixture override_report, which the terminal summary prints under the
+override. The wrong-answer tests of tests/test_harness_negative.py (corrupted expected outputs must fail) run
+here under every override's limit, on every case of its op, and must pass. With no override, the admission and
+wrong-answer tests have one parameter each, no-overrides, which asserts that there is none. override_problems()
+must find nothing in OVERRIDES.
 
 The values follow one rule from the must-pass measurements over seeds 0 to 4 (tests/fp32_candidates.py,
 "Tolerances"). Measuring five seeds takes minutes, so the measurements are pinned in VALUES_FILE, the output
@@ -17,10 +31,11 @@ of the command its first line names, exactly as printed:
     uv run python -m tests.fp32_candidates --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 \\
         > tests/fp32_candidates_tolerances.md
 
-The tests check that every table value is the rule's for the file's measurements (s, r0, a0), that the file
-was written against the values now in tests/tolerances.py, that its list of uncaught must-fail computations is
-UNCAUGHT, that each entry's comment quotes the file's measurements, and that no seed-0 measurement (taken here
-anyway) lies above the file's. They cannot detect a measurement edited by hand together with the value it
+The tests check that every table value is the rule's for the file's measurements (s, r0, a0), or tighter, or
+wider with a reference to an existing notes/ entry (the revision rule's part (a), tests/tolerances.py), that the
+file was written against the values now in tests/tolerances.py, that its list of uncaught must-fail computations
+is UNCAUGHT, that each entry's comment quotes the file's measurements, and that no seed-0 measurement (taken
+here anyway) lies above the file's. They cannot detect a measurement edited by hand together with the value it
 gives, as long as it stays at or above its seed-0 value, nor a file left stale by a change that moves only
 seeds 1 to 4; the remedy is to run the command again and compare, which belongs in the CI step that runs the
 sweeps.
@@ -29,14 +44,15 @@ Machine dependence: the pinned figures and the dumped cases are float32 results 
 of the BLAS kernel, so they belong to the environment VALUES_FILE's header names (ref/dump.py's record; the
 cases' own is cases/environment.json). The one test here that compares exact pinned figures with figures
 computed now, test_pinned_measurements_agree_with_seed_0, first requires that environment of this process and
-of the cases (fc.require_pinned_environment): elsewhere it fails, naming the differing fields and what to do (a
-NumPy version that differs fails it by design: NumPy's exp and log code can change between releases). Condition
-B is not gated: it asks whether the values accept this machine's correct computations and reject its wrong ones,
-which is the question on any machine; a failure in another environment carries the environment note
-(fc.environment_note), as the values were derived elsewhere. Every other test checks code, the pinned file
-against the rule, and formats, and runs anywhere.
+of the cases (fc.require_pinned_environment): there it asserts as strictly as ever; elsewhere it is skipped,
+the reason naming each differing field with its pinned and current value and what to do (a NumPy version that
+differs skips it by design: NumPy's exp and log code can change between releases). The candidate test is not
+gated: it asks whether the values accept this machine's correct computations and reject its wrong ones, which is
+the question on any machine; a failure in another environment carries the environment note (fc.environment_note),
+as the values were derived elsewhere. Every other test checks code, the pinned file against the rule, and
+formats, and runs anywhere.
 
-Cost: the computations run once per case (cached), BLAS on one thread; the condition B and seed-0 tests share
+Cost: the computations run once per case (cached), BLAS on one thread; the candidate and seed-0 tests share
 them.
 """
 
@@ -58,13 +74,16 @@ from ref.case_spec import OPS
 from ref.dump import ENVIRONMENT_FILE, spec_case
 from tests import case_files
 from tests import fp32_candidates as fc
+from tests import test_harness_negative as negative
 from tests import tolerances
 from tests.compare import Refs, Tol, compare
-from tests.tolerances import EQUAL, EXACT, PROVISIONAL, isclose, lookup
+from tests.tolerances import EQUAL, EXACT, PROVISIONAL, Override, OverrideInForce, isclose, lookup, override_problems
 
 VALUES_FILE = Path(__file__).with_name("fp32_candidates_tolerances.md")
+REPOSITORY = Path(__file__).resolve().parents[1]  # notes/ references are relative to it
 COMMAND = "uv run python -m tests.fp32_candidates --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4"
 FP32_KEYS = [key for key in PROVISIONAL if key[1] == "fp32"]
+KEY = ("fake", "fp32", "det")  # the key of the unit tests' fabricated overrides
 CASES = case_files.dumped_cases()
 
 # Must-fail computations the values do not catch: {(key, op, case label, computation): (ratio, reason)}. Empty:
@@ -129,20 +148,139 @@ def test_table_covers_every_op_output(key):
 
 def test_the_module_holds_comparison_values_only():
     """No reference-side limit here (those are ref/provisional.py's): the module's dicts are the PROVISIONAL
-    tables, and every Tol in them is a kernel-vs-expected-output entry."""
+    tables and the overrides, and every Tol in them is a kernel-vs-expected-output entry."""
     dicts = {name for name, value in vars(tolerances).items() if isinstance(value, dict) and not name.startswith("_")}
-    assert dicts == {"FP32", "PROVISIONAL"}
+    assert dicts == {"FP32", "PROVISIONAL", "OVERRIDES"}
     assert all(table is tolerances.FP32 for table in PROVISIONAL.values())
+    assert all(isinstance(override.tol, Tol) for table in tolerances.OVERRIDES.values() for override in table.values())
     for name in ("GRADCHECK", "CROSSCHECK", "FP32_BOUND"):
         assert not hasattr(tolerances, name)
 
 
-# --- condition B on the dumped cases -------------------------------------------------------------------------
+# --- per-variant overrides -----------------------------------------------------------------------------------
+
+
+def _wider(tol, factor=2):
+    """tol's isclose bound with rtol and atol multiplied by factor."""
+    return Tol(ref=tol.ref, bound=isclose(factor * tol.bound.rtol, factor * tol.bound.atol))
+
+
+def _fabricate(monkeypatch, tol, op="op00_saxpy", variant="fabricated", output="y", reason="a fabricated override"):
+    """OVERRIDES replaced, for this test only, by one override of the fake key."""
+    override = Override(tol, reason)
+    monkeypatch.setattr(tolerances, "OVERRIDES", {KEY: {(op, variant, output): override}})
+    return override
+
+
+def test_overrides_are_valid():
+    """override_problems() finds nothing in OVERRIDES (tests/tolerances.py states what it checks)."""
+    problems = override_problems()
+    assert not problems, "\n".join(problems)
+
+
+def test_lookup_returns_an_override_for_its_variant_only(monkeypatch):
+    """lookup(..., variant=v) gives v's override for that (op, output) of that key, and the table's entry for no
+    variant (the five-argument call), another variant, another output, or another op; variant is keyword-only."""
+    default = lookup(*KEY, "op00_saxpy", "y")
+    override = _fabricate(monkeypatch, _wider(default), variant="welford")
+    assert lookup(*KEY, "op00_saxpy", "y", variant="welford") is override.tol
+    assert lookup(*KEY, "op00_saxpy", "y") is default and lookup(*KEY, "op00_saxpy", "y", variant=None) is default
+    for variant in ("other", "WELFORD", "welford ", "passthrough"):
+        assert lookup(*KEY, "op00_saxpy", "y", variant=variant) is default, variant
+    assert lookup(*KEY, "op01_adam", "p", variant="welford") is PROVISIONAL[KEY][("op01_adam", "p")]
+    with pytest.raises(TypeError):
+        lookup(*KEY, "op00_saxpy", "y", "welford")
+
+
+def test_an_override_never_stands_in_for_a_missing_table_entry(monkeypatch):
+    """A key or an (op, output) that PROVISIONAL lacks is a KeyError also for a variant that has an override
+    there: the table's entry must exist either way (no default, CONTEXT §1.5)."""
+    tol = _wider(lookup(*KEY, "op00_saxpy", "y"))
+    monkeypatch.setattr(tolerances, "OVERRIDES", {KEY: {("op00_saxpy", "welford", "x"): Override(tol, "why")},
+                                                  ("cuda", "fp32", "det"): {("op00_saxpy", "welford", "y"):
+                                                                            Override(tol, "why")}})
+    with pytest.raises(KeyError, match="'x' of op00_saxpy"):
+        lookup(*KEY, "op00_saxpy", "x", variant="welford")
+    with pytest.raises(KeyError, match="cuda"):
+        lookup("cuda", "fp32", "det", "op00_saxpy", "y", variant="welford")
+
+
+def test_overrides_lists_every_override_with_the_table_entry(monkeypatch):
+    """overrides(): one OverrideInForce per override, in OVERRIDES' order: key, op, variant, output, the table's
+    entry it replaces (None where there is none), its limit and its reason; [] for an empty OVERRIDES."""
+    assert len(tolerances.overrides()) == sum(len(table) for table in tolerances.OVERRIDES.values())
+    default = lookup(*KEY, "op03_bn_fwd", "var")
+    wider = _wider(default)
+    monkeypatch.setattr(tolerances, "OVERRIDES", {KEY: {
+        ("op03_bn_fwd", "welford", "var"): Override(wider, "fabricated: a less accurate algorithm"),
+        ("op03_bn_fwd", "welford", "nope"): Override(wider, "no table entry")}})
+    assert tolerances.overrides() == [
+        OverrideInForce("fake", "fp32", "det", "op03_bn_fwd", "welford", "var", default, wider,
+                        "fabricated: a less accurate algorithm"),
+        OverrideInForce("fake", "fp32", "det", "op03_bn_fwd", "welford", "nope", None, wider, "no table entry")]
+    assert tolerances.overrides()[0].key == KEY
+    monkeypatch.setattr(tolerances, "OVERRIDES", {})
+    assert tolerances.overrides() == []
+
+
+def test_override_problems_names_every_invalid_override():
+    """An override is invalid without a reason (empty, blank or not a string), for a reserved variant name or one
+    a runner cannot list, for an (op, output) without a table entry, under a key PROVISIONAL lacks, when it is not
+    an Override, when its tol is not an isclose bound, is judged against another file than the table's entry, or
+    equals that entry; each is named, and a valid one gives nothing."""
+    default = lookup(*KEY, "op03_bn_fwd", "var")
+    wider = _wider(default)
+
+    def problems(override, key=KEY, op="op03_bn_fwd", variant="welford", output="var"):
+        return override_problems({key: {(op, variant, output): override}})
+
+    assert problems(Override(wider, "fabricated: a less accurate algorithm")) == []
+    assert override_problems({}) == []
+    for reason in ("", "   ", "\n\t", None, 3):
+        [problem] = problems(Override(wider, reason))
+        assert "no reason" in problem, reason
+    for variant in tolerances.RESERVED_VARIANTS:
+        [problem] = problems(Override(wider, "why"), variant=variant)
+        assert "reserved variant name" in problem, variant
+    for variant in ("my variant", "", "welford-2", 7):
+        [problem] = problems(Override(wider, "why"), variant=variant)
+        assert "not a name a runner can list" in problem, variant
+    for op, output in (("op03_bn_fwd", "x"), ("op99", "var")):
+        [problem] = problems(Override(wider, "why"), op=op, output=output)
+        assert f"no entry for output {output!r} of {op}" in problem, (op, output)
+    for key in (("cuda", "fp32", "det"), ("fake", "fp32", "nondet"), ("FAKE", "fp32", "det")):
+        [problem] = problems(Override(wider, "why"), key=key)
+        assert f"OVERRIDES key {key}: not a PROVISIONAL key" in problem, key
+    [problem] = problems(wider)
+    assert "not an Override but Tol" in problem
+    for tol in (EXACT, Tol(ref="fp64", bound=lambda e, refs: np.ones_like(e)), 1e-6):
+        [problem] = problems(Override(tol, "why"))
+        assert "not a Tol with an isclose bound" in problem, tol
+    [problem] = problems(Override(Tol(ref="fp32", bound=wider.bound), "why"))
+    assert "judged against fp32, the table's entry against fp64" in problem
+    [problem] = problems(Override(default, "why"))
+    assert "equals the table's entry" in problem
+    assert len(override_problems({KEY: {("op03_bn_fwd", "zeros", "x"): Override(default, "")}})) == 3
+
+
+def test_reserved_variants_are_the_skeleton_kinds(conftest_module):
+    """The reserved variant names are those of the harness's kinds other than kernel (tests/conftest.py)."""
+    assert set(tolerances.RESERVED_VARIANTS) == set(conftest_module.KINDS) - {"kernel"}
+
+
+# --- the candidate test on the dumped cases -------------------------------------------------------------------
 
 
 def _computations(op, label):
-    """The computations condition B checks in a case label: must pass, and tagged must fail there."""
+    """The computations the candidate test checks in a case label: must pass, and tagged must fail there."""
     return [c for c in fc.CANDIDATES[op] if c.role == "must pass" or c.must_fail(label)]
+
+
+def _spec(case):
+    """The case of ref/case_spec.py that the dumped case is, with the dumped params."""
+    spec = spec_case(case.op, case.name)
+    assert spec is not None, f"{case.path}: not a case of ref/case_spec.py"
+    return dataclasses.replace(spec, params=case.manifest["params"])
 
 
 @functools.cache
@@ -150,9 +288,7 @@ def _results(case):
     """{computation: {output: ({key: CompareResult}, (s, points) for a must-pass computation)}} on the case's
     files (seed 0), each computation run once, BLAS on one thread; s and points against the file the rule
     judges the op by."""
-    spec = spec_case(case.op, case.name)
-    assert spec is not None, f"{case.path}: not a case of ref/case_spec.py"
-    spec = dataclasses.replace(spec, params=case.manifest["params"])
+    spec = _spec(case)
     inputs = case_files.inputs(case)
     refs = {name: case_files.refs(case, name) for name in case.outputs}
     ref = fc.judged_against(case.op)
@@ -173,7 +309,35 @@ def _results(case):
     return results
 
 
-def _condition_b_params():
+def _outputs(case, computation):
+    """The computation's outputs on the case's files (seed 0), computed afresh, BLAS on one thread."""
+    candidate = next(c for c in fc.CANDIDATES[case.op] if c.name == computation)
+    with threadpool_limits(limits=1, user_api="blas"), np.errstate(all="ignore"):
+        return fc.run(case.op, candidate, _spec(case), case_files.inputs(case))
+
+
+def _verdicts(case, computation, key, variant):
+    """{output: CompareResult} of the computation on the case's files under lookup(*key, op, output,
+    variant=variant), computed afresh: _results holds the table entries' verdicts only."""
+    return {name: compare(actual, case_files.refs(case, name), lookup(*key, case.op, name, variant=variant))
+            for name, actual in _outputs(case, computation).items()}
+
+
+def _entry_id(key, variant):
+    """A parameter id's first part: the key's table (variant None), or variant's overrides under the key."""
+    return "/".join(key) if variant is None else f"{'/'.join(key)}/override-{variant}"
+
+
+def _override_entries():
+    """(key, op, variant) of every override under an fp32 key, once each (the candidates are float32)."""
+    return list(dict.fromkeys((item.key, item.op, item.variant) for item in tolerances.overrides()
+                              if item.key in FP32_KEYS))
+
+
+def _candidate_params():
+    """Under every fp32 key's table (variant None), one parameter per computation the candidate test checks in a
+    case: must pass, and tagged must fail there. Under every (key, op, variant) with an override, one per
+    must-pass computation on every case of the op (what the override admits: test_what_an_override_admits)."""
     params = []
     for key in FP32_KEYS:
         for case in CASES:
@@ -183,20 +347,31 @@ def _condition_b_params():
                 if (key, case.op, label, candidate.name) in UNCAUGHT:
                     ratio, reason = UNCAUGHT[(key, case.op, label, candidate.name)]
                     marks = [pytest.mark.xfail(strict=True, reason=f"ratio {ratio}: {reason}")]
-                params.append(pytest.param(key, case, candidate.name, marks=marks,
-                                           id=f"{'/'.join(key)}/{case.op}/{case.name}/{candidate.name}"))
-    return params or [pytest.param(None, None, None, id="no-cases")]
+                params.append(pytest.param(key, None, case, candidate.name, marks=marks,
+                                           id=f"{_entry_id(key, None)}/{case.op}/{case.name}/{candidate.name}"))
+    for key, op, variant in _override_entries():
+        for case in (case for case in CASES if case.op == op):
+            for candidate in (c for c in fc.CANDIDATES[op] if c.role == "must pass"):
+                params.append(pytest.param(key, variant, case, candidate.name,
+                                           id=f"{_entry_id(key, variant)}/{op}/{case.name}/{candidate.name}"))
+    return params or [pytest.param(None, None, None, None, id="no-cases")]
 
 
-@pytest.mark.parametrize("key, case, computation", _condition_b_params())
+@pytest.mark.parametrize("key, variant, case, computation", _candidate_params())
 @fc.environment_note(VALUES_FILE, cases_record=lambda: _cases_record())
-def test_condition_b(key, case, computation):
-    """A must-pass computation passes on every output; a must-fail one fails on some output, as "tolerance"
-    (as "nonfinite_actual" where its output has a NaN or an Inf)."""
+def test_candidates_under_the_table(key, variant, case, computation):
+    """Under the key's table (variant None): a must-pass computation passes on every output; a must-fail one fails
+    on some output, as "tolerance" (as "nonfinite_actual" where its output has a NaN or an Inf). Under a
+    variant's overrides (lookup(..., variant=variant)): a must-pass computation passes on every output; the
+    wrong computations an override admits are reported, not failed (test_what_an_override_admits)."""
     if case is None:
         pytest.fail(case_files.missing_message())
     role = next(c.role for c in fc.CANDIDATES[case.op] if c.name == computation)
-    verdicts = {name: verdict[key] for name, (verdict, _) in _results(case)[computation].items()}
+    if variant is None:
+        verdicts = {name: verdict[key] for name, (verdict, _) in _results(case)[computation].items()}
+    else:
+        assert role == "must pass", (variant, computation, role)
+        verdicts = _verdicts(case, computation, key, variant)
     if role == "must pass":
         assert all(result.ok for result in verdicts.values()), verdicts
         return
@@ -206,12 +381,176 @@ def test_condition_b(key, case, computation):
         assert result.reason == ("nonfinite_actual" if result.max_abs == math.inf else "tolerance"), (name, result)
 
 
-def test_condition_b_cases_are_the_whole_dump():
+def _admitted(key, op, variant, case):
+    """[(output, computation, ratio)]: on the case, every computation of op other than the must-pass ones (must
+    fail, not detectable, correct other) whose output the table's entry rejects and the variant's override for
+    that output accepts, with compare()'s worst ratio |a - e| / bound at the override (<= 1)."""
+    overridden = {item.output: item for item in tolerances.overrides() if (item.key, item.op, item.variant) == (
+        key, op, variant)}
+    assert all(item.default is not None for item in overridden.values()), override_problems()
+    admitted = []
+    for candidate in fc.CANDIDATES[op]:
+        if candidate.role == "must pass":
+            continue
+        outputs = _outputs(case, candidate.name)
+        for output, item in overridden.items():
+            refs = case_files.refs(case, output)
+            ratio, accepted = fc.ratio_at(outputs[output], refs, item.override)
+            if accepted and not compare(outputs[output], refs, item.default).ok:
+                admitted.append((output, candidate.name, ratio))
+    return admitted
+
+
+def _report_admissions(key, op, variant, case, report):
+    """report.admits(key, op, variant, output, computation, case, ratio) for every admission of _admitted, in its
+    order; case is the case's name (its label and batch size: tests/fp32_candidates.py, label_of)."""
+    for output, computation, ratio in _admitted(key, op, variant, case):
+        report.admits(key, op, variant, output, computation, case.name, ratio)
+
+
+def _admission_params():
+    params = [pytest.param(key, op, variant, case, id=f"{_entry_id(key, variant)}/{op}/{case.name}")
+              for key, op, variant in _override_entries() for case in CASES if case.op == op]
+    return params or [pytest.param(None, None, None, None, id="no-overrides")]
+
+
+@pytest.mark.parametrize("key, op, variant, case", _admission_params())
+def test_what_an_override_admits(key, op, variant, case, override_report):
+    """What a variant's overrides admit on a case, made visible: every computation of the op other than the
+    must-pass ones whose output the table's entry rejects and the override accepts (a must-fail computation the
+    override lets through; for information, a not-detectable or correct-other one) goes to the session fixture
+    override_report (tests/conftest.py, which lists them under each override in the terminal summary) as
+    override_report.admits(key, op, variant, output, computation, case, ratio), once per (computation, case,
+    output). An override is the owner's instrument for a correct but less accurate algorithm, and what it admits
+    is the owner's responsibility (tests/tolerances.py, "Revision rule"), so an admission is reported, not failed.
+    no-overrides: there is no override of an fp32 key (with overrides but no cases, it fails). The fixture is set
+    up either way, so the summary can tell that this test ran."""
+    if key is None:
+        assert not _override_entries(), case_files.missing_message()
+        return
+    _report_admissions(key, op, variant, case, override_report)
+
+
+def test_candidate_test_cases_are_the_whole_dump():
     """The cases directory holds exactly the dump of ref/case_spec.py at the dump's batch sizes (tests/case_files.py,
-    dump_problems): a missing or extra case would change the condition B tests above without failing them."""
+    dump_problems): a missing or extra case would change the candidate tests above without failing them."""
     assert CASES, case_files.missing_message()
     problems = case_files.dump_problems()
     assert not problems, "\n".join(problems)
+
+
+# --- the wrong-answer tests under every override -------------------------------------------------------------
+
+
+def _override_negative_params():
+    """tests/test_harness_negative.py's corruptions of every override's output, on every case of its op (the
+    combinations it cannot build left out as there); one parameter no-overrides when there is none."""
+    params = []
+    for item in tolerances.overrides():
+        for case in CASES:
+            if case.op != item.op or item.output not in case.outputs:
+                continue
+            for corruption in negative.CORRUPTIONS:
+                if (item.op, item.output, corruption) not in negative.NOT_APPLICABLE:
+                    params.append(pytest.param(item, case, corruption, id=f"{_entry_id(item.key, item.variant)}/"
+                                               f"{case.op}/{case.name}/{item.output}/{corruption}"))
+    return params or [pytest.param(None, None, None, id="no-overrides")]
+
+
+@pytest.mark.parametrize("item, case, corruption", _override_negative_params())
+def test_corrupted_output_fails_under_every_override(item, case, corruption):
+    """As tests/test_harness_negative.py's test_corrupted_output_fails, under the override's limit (which lookup
+    returns for its variant): the uncorrupted fp32 output passes, the corruption changes some value, and compare()
+    fails it as "tolerance" ("nonfinite_actual" for nan), the corrupted element the only one over the bound and
+    the worst for element and nan. no-overrides: there is no override (with overrides but no cases, it fails)."""
+    if item is None:
+        assert not tolerances.overrides(), case_files.missing_message()
+        return
+    tol = lookup(*item.key, item.op, item.output, variant=item.variant)
+    assert tol is item.override
+    refs = case_files.refs(case, item.output)
+    original = refs.fp32
+    before = compare(original, refs, tol)
+    assert before.ok, f"premise: the uncorrupted fp32 output passes {tol}: {before}"
+    corrupted, index = negative.corrupt(original, corruption, refs, tol)
+    assert corrupted.dtype == np.float32 and corrupted.shape == original.shape
+    assert not np.array_equal(corrupted, original), "premise: the corruption changes some value"
+    result = compare(corrupted, refs, tol)
+    reason = "nonfinite_actual" if corruption == "nan" else "tolerance"
+    assert (result.ok, result.reason) == (False, reason), result
+    if corruption in ("element", "nan"):
+        assert (result.n_over, result.worst_index) == (1, index), result
+
+
+class _Report:
+    """A stand-in for the session fixture override_report: its admits() calls, in order."""
+
+    def __init__(self):
+        self.calls = []
+
+    def admits(self, key, op, variant, output, computation, case, ratio):
+        self.calls.append((key, op, variant, output, computation, case, ratio))
+
+
+def _run_under_the_override(variant):
+    """Runs every parameter of the candidate test, of the admission test and of the wrong-answer tests for the
+    fabricated override's variant directly: (the Report of its admissions, {failed wrong-answer corruptions})."""
+    for values in [param.values for param in _candidate_params() if param.values[1] == variant]:
+        test_candidates_under_the_table(*values)
+    report = _Report()
+    for key, op, variant_, case in [param.values for param in _admission_params()]:
+        _report_admissions(key, op, variant_, case, report)
+    failed = set()
+    for values in [param.values for param in _override_negative_params()]:
+        try:
+            test_corrupted_output_fails_under_every_override(*values)
+        except AssertionError:
+            failed.add(values[2])
+    return report, failed
+
+
+def test_the_candidate_and_wrong_answer_tests_run_under_an_override(monkeypatch):
+    """With an override (fabricated here on the fake key: OVERRIDES is empty), the candidate test (its must-pass
+    computations), the admission test and the wrong-answer tests get parameters for it on every case of its op
+    and judge with its limit:
+    - a modest one (op00_saxpy y, twice the table's entry): every test passes and nothing is admitted;
+    - one wide enough for the one-pass variance with pairwise sums in the stress cases (op03_bn_fwd var, the
+      table's rtol with atol 4.5e-05, where that computation fails the table's entry): every test passes, and of
+      the must-fail computations exactly that one is reported, in both stress cases (no other output is
+      overridden: out keeps the table's entry, which that computation fails as well);
+    - one so wide that every wrong saxpy passes (isclose(1, 1000)): the candidate test still passes and reports
+      every must-fail computation, while the wrong-answer tests fail its transpose, roll and zeros corruptions."""
+    assert CASES, case_files.missing_message()
+    saxpy = [case for case in CASES if case.op == "op00_saxpy"]
+    _fabricate(monkeypatch, _wider(lookup(*KEY, "op00_saxpy", "y")))
+    candidates = [param.values for param in _candidate_params() if param.values[1] == "fabricated"]
+    assert {values[2] for values in candidates} == set(saxpy)
+    assert len(candidates) == len(saxpy) * sum(c.role == "must pass" for c in fc.CANDIDATES["op00_saxpy"])
+    assert [param.values[3] for param in _admission_params()] == saxpy
+    assert len(_override_negative_params()) == len(saxpy) * len(negative.CORRUPTIONS)
+    report, failed = _run_under_the_override("fabricated")
+    assert report.calls == [] and failed == set()
+
+    bn_var = lookup(*KEY, "op03_bn_fwd", "var")
+    _fabricate(monkeypatch, Tol(ref="fp64", bound=isclose(bn_var.bound.rtol, 4.5e-05)), op="op03_bn_fwd",
+               variant="one_pass", output="var")
+    report, failed = _run_under_the_override("one_pass")
+    assert failed == set() and report.calls
+    roles = {c.name: c for c in fc.CANDIDATES["op03_bn_fwd"]}
+    for key, op, variant, output, computation, case, ratio in report.calls:
+        assert (key, op, variant, output) == (KEY, "op03_bn_fwd", "one_pass", "var") and ratio <= 1
+        assert roles[computation].role != "must pass"
+    must_fail = {(computation, case) for _, _, _, _, computation, case, _ in report.calls
+                 if roles[computation].must_fail(fc.label_of(case))}
+    assert must_fail == {("one-pass variance, pairwise sums", "stress_b100"),
+                         ("one-pass variance, pairwise sums", "stress_b128")}
+
+    _fabricate(monkeypatch, Tol(ref="fp32", bound=isclose(1.0, 1e3)))
+    report, failed = _run_under_the_override("fabricated")
+    assert {(computation, case) for *_, computation, case, _ in report.calls} == {
+        (c.name, case.name) for case in saxpy for c in _computations("op00_saxpy", fc.label_of(case.name))
+        if c.role == "wrong"}
+    assert failed == {"transpose", "roll", "zeros"}  # element (10 times its bound) and nan fail it still
 
 
 # --- the values: the rule's, from the pinned measurements ----------------------------------------------------
@@ -273,24 +612,167 @@ def _pinned():
     return lines[0], rows, uncaught
 
 
+def _rules(rows):
+    """{(op, output): the rule's Tol} from the pinned rows (ref, s, a0)."""
+    return {(op, output): fc.tolerance_rule(row["ref"], row["s"], row["a0"] or 0.0)
+            for (op, output), row in rows.items()}
+
+
 def test_values_are_the_rule_for_the_pinned_measurements():
     """VALUES_FILE is the output of COMMAND (its first line); it has a row for every (op, output); in each,
-    r0 = max(s, u), the rule's value from (ref, s, a0) is the one printed and the table's entry of every fp32
-    key, and the entry printed as current is the table's (the file was written against these values)."""
+    r0 = max(s, u), the rule's value from (ref, s, a0) is the one printed, and the entry printed as current is the
+    table's (the file was written against these values). How a table entry may differ from the rule's value:
+    test_every_entry_is_the_rule_or_names_the_cause_of_its_widening."""
     first, rows, _ = _pinned()
     assert first == f"`{COMMAND}`"
     assert set(rows) == _op_outputs()
+    rules = _rules(rows)
     for (op, output), row in rows.items():
         assert row["ref"] == fc.judged_against(op)
         if row["r0"] is None:
             assert row["s"] == 0 and row["a0"] is None and row["ref"] == "fp32", (op, output, row)
         else:
             assert row["r0"] == max(row["s"], fc.U32), (op, output, row)
-        rule = fc.tolerance_rule(row["ref"], row["s"], row["a0"] or 0.0)
-        assert row["rule"] == fc.describe(rule), (op, output, row)
-        for key in FP32_KEYS:
-            assert lookup(*key, op, output) == rule, (key, op, output, row)
+        assert row["rule"] == fc.describe(rules[(op, output)]), (op, output, row)
         assert row["current"] == fc.describe(lookup(*fc.TOLERANCE_KEY, op, output)), (op, output, row)
+
+
+# The revision rule's reference to the notes/ entry that states why an entry is wider than the rule's value: a line
+# "Widened: `notes/<file>`" in the entry's comment (tests/tolerances.py, "Revision rule").
+WIDENED = re.compile(r"Widened: `([^`]*)`")
+
+
+def _is_wider(tol, rule):
+    """Whether tol accepts a result that rule rejects: an rtol or an atol above rule's (EXACT accepts none)."""
+    return tol.bound is not None and (tol.bound.rtol > rule.bound.rtol or tol.bound.atol > rule.bound.atol)
+
+
+def reference_problem(reference, root):
+    """None if reference (the path of a Widened line) has the form part (a) asks: notes/<file>, a regular file
+    inside root/notes, no path part starting with a dot (not notes/.gitkeep, no ..), and not empty or blank;
+    else what is wrong. The file's content, the stated cause, is the owner's to judge, not this test's."""
+    notes = (root / "notes").resolve()
+    path = (root / reference).resolve()
+    if not reference.startswith("notes/") or not path.is_relative_to(notes) or not path.is_file():
+        return f"{reference!r} is not a file under notes/"
+    if any(part.startswith(".") for part in reference.split("/")):
+        return f"{reference!r} has a path part starting with a dot: a hidden or placeholder file states no cause"
+    if not path.read_bytes().strip():
+        return f"{reference!r} is empty or blank: it states no cause"
+    return None
+
+
+def revision_problems(table, rules, comments, root):
+    """Part (a) of the revision rule for one table, one line per problem ([] when it holds): an entry wider than
+    the rule's value names, in its comment, a notes/ entry of the form reference_problem accepts under root; an
+    entry that is not wider names none (an equal entry needs none; a tighter one is allowed without one). rules:
+    {(op, output): the rule's Tol}; comments: {(op, output): the entry's comment text}."""
+    problems = []
+    for (op, output), tol in table.items():
+        rule = rules[(op, output)]
+        where = f"{op} {output}: {fc.describe(tol)}"
+        references = WIDENED.findall(comments.get((op, output), ""))
+        if tol.ref != rule.ref:
+            problems.append(f"{where} is judged against {tol.ref}, the rule's value against {rule.ref}")
+        elif _is_wider(tol, rule) and not references:
+            problems.append(f"{where} is wider than the rule's {fc.describe(rule)} and names no notes/ entry that "
+                            "states the cause (a comment line \"Widened: `notes/<file>`\")")
+        elif references and not _is_wider(tol, rule):
+            problems.append(f"{where} names {', '.join(references)} but is not wider than the rule's "
+                            f"{fc.describe(rule)}")
+        for reference in references:
+            problem = reference_problem(reference, root)
+            if problem is not None:
+                problems.append(f"{where}: {problem}")
+    return problems
+
+
+def _uncovered(provisional):
+    """The keys of provisional whose table the revision test and the candidate test do not cover. They cover a
+    float32 key naming FP32: its values are the rule's (tests/fp32_candidates.py, "Tolerances") from VALUES_FILE's
+    measurements of float32 computations, which the candidate test runs."""
+    return [key for key, table in provisional.items() if not (key[1] == "fp32" and table is tolerances.FP32)]
+
+
+def test_every_key_has_a_derivation_the_tests_cover():
+    """Every key of PROVISIONAL is one whose values the revision test checks against a derivation and the
+    candidate test checks against computations: today the fp32 keys, each naming FP32. A key outside that set (a
+    Tenstorrent key with a table of its own, a key of another precision) would pass only the structural tests, so
+    it fails here until its stage adds what covers it."""
+    uncovered = _uncovered(PROVISIONAL)
+    assert not uncovered, (
+        f"PROVISIONAL keys {uncovered} have no derivation that tests/test_tolerances.py covers (it covers the fp32 "
+        "keys naming FP32): the stage that adds such a key must add its derivation (the rule that gives its "
+        "values), the pinned measurements the rule is applied to, and a candidate test of its correct and wrong "
+        "computations, and extend _uncovered to it")
+
+
+def test_uncovered_names_every_key_outside_the_covered_set():
+    """_uncovered on fabricated tables: an fp32 key naming FP32 is covered; a key of another precision, also one
+    naming FP32, and an fp32 key with a table of its own (even FP32's values copied) are not."""
+    fp32 = tolerances.FP32
+    assert _uncovered({KEY: fp32, ("cuda", "fp32", "nondet"): fp32}) == []
+    assert _uncovered({KEY: fp32, ("tt", "bf16", "det"): fp32, ("tt", "fp32", "det"): dict(fp32)}) == [
+        ("tt", "bf16", "det"), ("tt", "fp32", "det")]
+
+
+def test_every_entry_is_the_rule_or_names_the_cause_of_its_widening():
+    """The revision rule's part (a) at every fp32 key's table, against the rule's values for VALUES_FILE's
+    measurements: an entry wider than the rule's value (an rtol or an atol above it) names an existing notes/
+    entry; an entry equal to it names none, and one tighter than it is allowed without one (the candidate test
+    decides whether it still accepts every must-pass computation). Part (b), every wrong-answer test and the
+    candidate test passing after the change, is what tests/test_harness_negative.py and the candidate tests here
+    check."""
+    _, rows, _ = _pinned()
+    comments, _ = _entry_comments()
+    for key in FP32_KEYS:
+        assert PROVISIONAL[key] is tolerances.FP32, key  # the comments are FP32's
+        problems = revision_problems(PROVISIONAL[key], _rules(rows), comments, REPOSITORY)
+        assert not problems, "\n".join(problems)
+
+
+def test_revision_rule_requires_an_existing_notes_entry_for_a_wider_entry(tmp_path):
+    """revision_problems on fabricated entries and a temporary notes/ tree (the repository's notes/ is the
+    human's): equal or tighter without a reference passes; wider in rtol, in atol, or in one of them while tighter
+    in the other, without a reference fails; with a reference it passes only if the reference is a regular,
+    non-blank file inside notes/ with no path part starting with a dot; a reference on an entry that is not wider
+    fails."""
+    rule = Tol(ref="fp32", bound=isclose(1e-6, 1e-5))
+    (tmp_path / "notes" / "sub").mkdir(parents=True)
+    (tmp_path / "notes" / ".hidden").mkdir()
+    (tmp_path / "notes" / "sub" / "cause.md").write_text("why\n", encoding="utf-8")
+    (tmp_path / "notes" / ".hidden" / "cause.md").write_text("why\n", encoding="utf-8")
+    (tmp_path / "notes" / ".gitkeep").write_text("", encoding="utf-8")
+    (tmp_path / "notes" / ".cause.md").write_text("why\n", encoding="utf-8")
+    (tmp_path / "notes" / "empty.md").write_text("", encoding="utf-8")
+    (tmp_path / "notes" / "blank.md").write_text(" \n\t\n", encoding="utf-8")
+    (tmp_path / "outside.md").write_text("why\n", encoding="utf-8")
+
+    def problems(tol, comment=""):
+        return revision_problems({("op", "out"): tol}, {("op", "out"): rule}, {("op", "out"): comment}, tmp_path)
+
+    wider = _wider(rule)
+    for tol in (rule, Tol(ref="fp32", bound=isclose(1e-6, 0.0)), EQUAL, EXACT):
+        assert problems(tol) == [], tol
+    for tol in (wider, Tol(ref="fp32", bound=isclose(1e-6, 2e-5)), Tol(ref="fp32", bound=isclose(2e-6, 0.0))):
+        [problem] = problems(tol, "s 1.0e-06 (case, seed 0, computation), a0 1.0e-05.")
+        assert "is wider than the rule's fp32 isclose(rtol=1e-06, atol=1e-05) and names no notes/ entry" in problem
+    assert problems(wider, "s 1.0e-06. Widened: `notes/sub/cause.md` (the cause). Reproduce: ...") == []
+    for reference in ("notes/missing.md", "notes/sub", "notes/", "notes/../outside.md", "outside.md", ""):
+        [problem] = problems(wider, f"Widened: `{reference}`")
+        assert f"{reference!r} is not a file under notes/" in problem, reference
+    for reference in ("notes/.gitkeep", "notes/.cause.md", "notes/.hidden/cause.md", "notes/sub/../sub/cause.md"):
+        [problem] = problems(wider, f"Widened: `{reference}`")
+        assert f"{reference!r} has a path part starting with a dot" in problem, reference
+    for reference in ("notes/empty.md", "notes/blank.md"):
+        [problem] = problems(wider, f"Widened: `{reference}`")
+        assert f"{reference!r} is empty or blank" in problem, reference
+    [problem] = problems(wider, "Widened: notes/sub/cause.md")  # without the backticks: not a reference
+    assert "names no notes/ entry" in problem
+    [problem] = problems(rule, "Widened: `notes/sub/cause.md`")
+    assert "names notes/sub/cause.md but is not wider" in problem
+    [problem] = problems(Tol(ref="fp64", bound=rule.bound))
+    assert "judged against fp64, the rule's value against fp32" in problem
 
 
 def test_uncaught_is_the_pinned_measurement():
@@ -305,23 +787,29 @@ def _cases_record():
 
 
 def test_the_seed_0_test_requires_the_cases_environment(tmp_path, monkeypatch):
-    """test_pinned_measurements_agree_with_seed_0 itself fails with the environment message, naming the cases'
-    field, when the cases' environment.json names another environment, whatever this process runs (here a copy
-    with another NumPy version; the test's cases stay the real ones): removing its precondition, or the cases
-    from it, fails here."""
+    """test_pinned_measurements_agree_with_seed_0 itself is skipped, not failed, when the cases' environment.json
+    names another environment, whatever this process runs (here a copy with another NumPy version; the test's
+    cases stay the real ones): the skip's reason names VALUES_FILE and, one line per field, each differing field
+    with its pinned and its current value (here the cases' NumPy version). Removing the precondition, the cases
+    from it, or the skip (a pass or a failure in its place) fails here."""
     record = _cases_record()
     record["numpy"] += "-other"
     (tmp_path / ENVIRONMENT_FILE).write_text(json.dumps(record), encoding="utf-8")
     monkeypatch.setenv(case_files.CASES_DIR_VARIABLE, str(tmp_path))
-    expected = r"numpy: pinned '[^']*', the cases \(environment.json\) '[^']*-other'"
-    with pytest.raises(pytest.fail.Exception, match=expected):
+    with pytest.raises(pytest.skip.Exception) as skipped:
         test_pinned_measurements_agree_with_seed_0()
+    lines = skipped.value.msg.splitlines()
+    assert lines[0] == f"{fc.shown(VALUES_FILE)} was measured in another environment:"
+    pinned = fc.pinned_environment(VALUES_FILE)["numpy"]
+    assert f"  numpy: pinned {pinned!r}, the cases (environment.json) {record['numpy']!r}" in lines
+    assert lines[-1] == fc.WHAT_TO_DO
 
 
 def test_pinned_measurements_agree_with_seed_0():
     """The file's s and a0 are over seeds 0 to 4, so the seed-0 measurements (here, from the dumped files) may
     not exceed them: s at seed 0 <= s, and F at seed 0 of the file's r0 <= a0 (relative slack 1e-9: both run
-    the same float32 computations on bit-identical inputs and expected outputs: hence the precondition)."""
+    the same float32 computations on bit-identical inputs and expected outputs: hence the precondition, which
+    skips this test in another environment)."""
     assert CASES, case_files.missing_message()
     fc.require_pinned_environment(VALUES_FILE, _cases_record())  # exact pinned figures: see the module docstring
     _, rows, _ = _pinned()
@@ -410,9 +898,10 @@ def test_pinned_files_name_one_environment():
     assert pinned == fc.pinned_environment(VALUES_FILE.with_name("fp32_candidates_minima.md"))
 
 
-def test_only_condition_b_carries_the_environment_note():
-    """Condition B runs on any machine and carries the environment note (VALUES_FILE's, with the cases'); the
-    exact-figure seed-0 test has the precondition instead; no other test here depends on the machine."""
+def test_only_the_candidate_test_carries_the_environment_note():
+    """The candidate test runs on any machine and carries the environment note (VALUES_FILE's, with the cases'); the
+    exact-figure seed-0 test has the precondition (a skip elsewhere) instead; no other test here depends on the
+    machine."""
     noted = {name: value.environment_note for name, value in globals().items()
              if name.startswith("test_") and getattr(value, "environment_note", None) is not None}
-    assert noted == {"test_condition_b": VALUES_FILE}
+    assert noted == {"test_candidates_under_the_table": VALUES_FILE}

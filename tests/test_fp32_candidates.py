@@ -1,13 +1,14 @@
-"""Tests for tests/fp32_candidates.py (task 020a, conditions A and B): the candidates' interface and tags,
-the correct ones within the reference's float32 error model, the wrong ones separated from every correct
-one as tagged, and the BatchNorm separations at the values `python -m tests.fp32_candidates` prints
-(seed 0, B = 100 and 128, the dumped cases), so that a change of inputs that erodes them fails here.
+"""Tests for tests/fp32_candidates.py: the candidates' interface and tags, the correct ones within the
+reference's float32 error model, the wrong ones separated from every correct one as tagged, and the BatchNorm
+separations at the values `python -m tests.fp32_candidates` prints (seed 0, B = 100 and 128, the dumped cases),
+so that a change of inputs that erodes them fails here.
 
 Float32 figures depend on the machine: NumPy's exp and log code and the BLAS kernel (the environment that
 MINIMA_FILE's header names, as ref/dump.py records it). One test compares exact pinned figures with figures
 computed now, test_pinned_minima_agree_with_seed_0 (no seed-0 minimum below the pinned one, to the 3 printed
 digits: another kernel moves the GEMM minima by more than that, either way): it first requires that environment
-(fc.require_pinned_environment) and elsewhere fails, naming the differing fields and what to do. The tests of
+(fc.require_pinned_environment), runs as strictly as ever there, and elsewhere is skipped, the reason naming
+each differing field with its pinned and current value and what to do. The tests of
 MACHINE_MEASURED have expectations measured in that environment but hold within margins (separations by 10,
 ratios within 0.9 of the recorded ones, which candidates the reference's bound tells apart): they run on any
 machine, and a failure in another environment carries the environment note (fc.environment_note). The other
@@ -26,12 +27,13 @@ from ref.dump import draw_inputs, environment
 from tests import fp32_candidates as fc
 
 REAL_BATCHES = (100, 128)
-FACTOR = fc.SEPARATION  # the tagging rule's factor (tests/fp32_candidates.py: 10, condition A)
+FACTOR = fc.SEPARATION  # the tagging rule's factor (tests/fp32_candidates.py: 10)
 MARGIN = 0.9            # the recorded BatchNorm ratios may drop by this factor before a test fails
 MINIMA_FILE = Path(__file__).with_name("fp32_candidates_minima.md")  # the rule's data, printed by the command
 
 # The BatchNorm summary ratios (normwise, elementwise) at seed 0, as `python -m tests.fp32_candidates --op
-# op03_bn_fwd --op op03_bn_bwd` prints them: per case, and for the owner's pairs (condition A).
+# op03_bn_fwd --op op03_bn_bwd` prints them: per case, and for the owner's BatchNorm requirement (OWNER_PAIRS: the
+# wrong computations the BatchNorm cases must reject, tests/fp32_candidates.py).
 BN_SUMMARY = {
     ("op03_bn_fwd", "benign_b100"): (155, 94.2), ("op03_bn_fwd", "stress_b100"): (65.6, 58.4),
     ("op03_bn_fwd", "benign_b128"): (152, 50.5), ("op03_bn_fwd", "stress_b128"): (76.6, 38.6),
@@ -187,7 +189,7 @@ def test_every_op_has_tagged_candidates():
 
 
 def test_owner_lists_are_tagged_as_decided():
-    """Condition A's lists: benign must reject the unbiased variance and epsilon 1e-5, stress the one-pass
+    """The owner's BatchNorm requirement: benign must reject the unbiased variance and epsilon 1e-5, stress the one-pass
     variance; the two-pass computations with sequential and pairwise sums must pass in both."""
     bn = {c.name: c for c in fc.CANDIDATES["op03_bn_fwd"]}
     assert [c.name for c in fc.CANDIDATES["op03_bn_fwd"] if c.role == "must pass"] == [
@@ -350,7 +352,7 @@ def test_environment_problem_names_the_differing_fields(tmp_path):
     changed["numpy exp float32"] = current["numpy exp float32"] + "-other"
     path = _pinned_copy(tmp_path, changed)
     message = fc.environment_problem(path)
-    assert message.startswith(f"{path} was measured in another environment:")
+    assert message.startswith(f"{fc.shown(path)} was measured in another environment:")
     assert f"  blas: pinned {changed['blas']!r}, this process {current['blas']!r}" in message
     assert (f"  numpy exp float32: pinned {changed['numpy exp float32']!r}, this process "
             f"{current['numpy exp float32']!r}") in message
@@ -397,7 +399,7 @@ def test_the_environment_note_is_added_to_a_failure_in_another_environment(tmp_p
     with pytest.raises(AssertionError) as info:
         fc.environment_note(other)(failing)(1)
     text = str(info.value)
-    assert "the measured figure" in text and fc.ENVIRONMENT_NOTE.format(path=other) in text
+    assert "the measured figure" in text and fc.ENVIRONMENT_NOTE.format(path=fc.shown(other)) in text
     assert f"  numpy: pinned {current['numpy'] + '-other'!r}, this process {current['numpy']!r}" in text
     assert "OPENBLAS_CORETYPE" in text and "regenerate both" in text
     with pytest.raises(AssertionError) as info:
@@ -413,16 +415,44 @@ def test_the_environment_note_is_added_to_a_failure_in_another_environment(tmp_p
 
 
 def test_the_seed_0_minima_test_requires_the_pinned_environment(tmp_path, monkeypatch):
-    """test_pinned_minima_agree_with_seed_0 itself fails with the environment message when MINIMA_FILE names
-    another environment (here a copy whose NumPy version differs): removing its precondition fails here."""
+    """test_pinned_minima_agree_with_seed_0 itself is skipped, not failed, when MINIMA_FILE names another
+    environment (here a copy whose NumPy version differs), the reason naming the file and the differing field with
+    its pinned and current value: removing its precondition, or a pass or a failure in place of the skip, fails
+    here."""
     lines = MINIMA_FILE.read_text(encoding="utf-8").splitlines()
     numpy = lines.index(f"- numpy: {fc.pinned_environment(MINIMA_FILE)['numpy']}")
     lines[numpy] += "-other"
     altered = tmp_path / MINIMA_FILE.name
     altered.write_text("\n".join(lines) + "\n", encoding="utf-8")
     monkeypatch.setitem(globals(), "MINIMA_FILE", altered)
-    with pytest.raises(pytest.fail.Exception, match=r"numpy: pinned '[^']*-other', this process"):
+    with pytest.raises(pytest.skip.Exception) as skipped:
         test_pinned_minima_agree_with_seed_0(measured=None)
+    reason = skipped.value.msg.splitlines()
+    current = fc.environment_fields()["numpy"]
+    assert reason[0] == f"{fc.shown(altered)} was measured in another environment:"
+    assert f"  numpy: pinned {lines[numpy][len('- numpy: '):]!r}, this process {current!r}" in reason
+
+
+def test_require_pinned_environment_skips_only_on_a_difference(tmp_path):
+    """The precondition returns in the pinned environment (the test then asserts as strictly as ever); skips with
+    environment_problem's message, one line per differing field, where this process or the cases differ; and
+    fails, not skips, for a file that names no environment (a defect of the file, not another environment)."""
+    current = fc.environment_fields()
+    assert fc.require_pinned_environment(_pinned_copy(tmp_path, current)) is None
+    with threadpool_limits(limits=1, user_api="blas"):
+        record = environment()
+    assert fc.require_pinned_environment(_pinned_copy(tmp_path, current), record) is None
+    changed = dict(current, blas=current["blas"] + "-other")
+    path = _pinned_copy(tmp_path, changed)
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        fc.require_pinned_environment(path, record)
+    assert skipped.value.msg == fc.environment_problem(path, record)
+    reason = skipped.value.msg.splitlines()
+    assert reason[0] == f"{fc.shown(path)} was measured in another environment:"
+    assert reason[1:3] == [f"  blas: pinned {changed['blas']!r}, this process {current['blas']!r}",
+                           f"  blas: pinned {changed['blas']!r}, the cases (environment.json) {current['blas']!r}"]
+    with pytest.raises(pytest.fail.Exception, match="names no environment"):
+        fc.require_pinned_environment(_without_environment(tmp_path))
 
 
 def _pinned_copy(tmp_path, fields):
@@ -450,10 +480,11 @@ def test_pinned_minima_agree_with_seed_0(measured):
 
 
 def test_owner_pairs_satisfy_the_rule():
-    """Condition A's must-fail pairs are separated by at least FACTOR at every seed 0 to 4."""
+    """The owner's BatchNorm must-fail pairs are separated by at least FACTOR at every seed 0 to 4."""
     _, table = _pinned_minima()
     for label, name in (("benign", "unbiased variance"), ("benign", "epsilon 1e-5"),
-                        ("stress", "one-pass variance, pairwise sums"), ("stress", "one-pass variance, sequential sums")):
+                        ("stress", "one-pass variance, pairwise sums"),
+                        ("stress", "one-pass variance, sequential sums")):
         normwise, elementwise, rule = table[("op03_bn_fwd", label, name)]
         assert min(normwise, elementwise) >= FACTOR and rule == "must fail", (label, name)
 
@@ -461,7 +492,8 @@ def test_owner_pairs_satisfy_the_rule():
 @pytest.mark.parametrize("key", sorted(BN_SUMMARY))
 @fc.environment_note(MINIMA_FILE)
 def test_bn_summary_ratios_are_as_reported(measured, key):
-    """Condition A: the case's best must-fail over its worst must-pass, at the recorded values."""
+    """The owner's BatchNorm requirement: the case's best must-fail over its worst must-pass, at the recorded
+    values."""
     for name, recorded in zip(("normwise", "elementwise"), BN_SUMMARY[key]):
         ratio = measured[key].summary(name)[2]
         assert ratio >= MARGIN * recorded and ratio >= FACTOR, (key, name, ratio, recorded)

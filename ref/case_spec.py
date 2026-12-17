@@ -11,7 +11,7 @@ What this module defines, and what it leaves to ref/dump.py:
 - A case (Case): the interface a kernel faces, as the manifest carries it: input tensors (name, shape,
   dtype, and the distribution their values are drawn from, or the inputs they are computed from),
   expected outputs (name, shape), and numeric params. A name in both inputs and expected is an
-  in-place tensor (Q12 (a)): the kernel reads it and overwrites it in the same buffer.
+  in-place tensor (CONTEXT §6): the kernel reads it and overwrites it in the same buffer.
 - ref/dump.py owns the rest: the random generator and its seeding, saving the inputs, running the
   reference twice (float inputs raised to float64 for the fp64 file, and as stored, float32, for
   the fp32 file), the files and the manifest.
@@ -20,7 +20,7 @@ Nothing here draws random numbers or touches files at import time; importing nee
 or threadpoolctl).
 
 Conventions; the same concept has the same name in every op, and an op's tensor names are the same in
-all its cases (decided 2026-12-17):
+all its cases (CONTEXT §6):
 
 - Tensor names are the book's names at the reference call: x (forward input), out (forward output),
   dout (gradient of the loss with respect to out, from upstream), dx, dW, db, dgamma, dbeta (gradients),
@@ -65,12 +65,11 @@ all its cases (decided 2026-12-17):
   - <layer>_b<B> when it has several, after the model layer whose shape it is (conv1, relu1, pool1,
     affine1, relu2, affine2; ref/model.py names them Conv1, Relu1, ...);
   - <kind>_b<B> when an op has several input distributions at one model shape: BatchNorm's
-    benign_b<B> and stress_b<B> (decided 2026-12-17);
-  - no _b<B> when a case does not depend on B: saxpy's n1x and n4x (Q10 (h)), and Adam's one case
-    per model parameter, named after it (W1, b1, gamma1, beta1, W2, b2, W3, b3).
-  The blueprint's rule (Case Manifest Contract) has the first two forms and saxpy's names; Adam's
-  names without _b<B> are this module's addition, open for the owner to confirm. A case without
-  _b<B> comes out of every B's generator unchanged; collect_cases() keeps it once.
+    benign_b<B> and stress_b<B> (CONTEXT §6);
+  - no _b<B> when a case does not depend on B: saxpy's n1x and n4x (its sizes N and 4N, CONTEXT §6),
+    and Adam's one case per model parameter, named after it (W1, b1, gamma1, beta1, W2, b2, W3, b3).
+  Adam's names without _b<B> are this module's choice, open for the repository owner to confirm. A
+  case without _b<B> comes out of every B's generator unchanged; collect_cases() keeps it once.
 - Input values: each input's distribution is chosen so that a plausible wrong kernel fails; the
   comments at RELU_X, ADAM_G, SOFTMAX_X, BN_X and POOL_X say which. Labels are balanced, pooling
   inputs have tied maxima in a fixed share of the windows and none elsewhere, and a value that
@@ -419,7 +418,7 @@ class Case:
 
     @property
     def in_place(self):
-        """Names in both inputs and expected: the kernel overwrites these inputs (Q12 (a))."""
+        """Names in both inputs and expected: the kernel overwrites these inputs (CONTEXT §6)."""
         return tuple(name for name in self.expected if name in self.inputs)
 
     def draw_inputs(self, rng):
@@ -459,7 +458,9 @@ class Op:
 # ---------------------------------------------------------------------------------------------------
 # op00_saxpy: y = a * x + y, the harness's own check op (CONTEXT §5); y is in place.
 
-SAXPY_N = 2**20  # PROVISIONAL (Q10 (h)): n1x has N elements, n4x 4N, for the timer check (CONTEXT §9)
+# PROVISIONAL, decided by the repository owner, who may change it: n1x has N elements, n4x 4N, for the
+# timer check (CONTEXT §9).
+SAXPY_N = 2**20
 SAXPY_A = 2.5    # exact in float32, so the param and both references use the same a
 
 
@@ -546,7 +547,7 @@ ADAM_V = Cyclic((ZERO, _ADAM_V_BULK, Uniform(0.0, 1e-14), _ADAM_V_BULK, _ADAM_V_
 
 
 def _adam_params():
-    """The scalars a kernel uses, equal to the ones the float32 reference uses (decided 2026-12-16).
+    """The scalars a kernel uses, equal to the ones the float32 reference uses (CONTEXT §6).
 
     lr_t is Adam.update's expression for step ADAM_STEP, computed in float64 and rounded to float32,
     as Adam.update casts it to the parameter's dtype. one_minus_beta1, one_minus_beta2 are
@@ -624,8 +625,8 @@ def _softmax_ce(inputs, case):
 
 
 # ---------------------------------------------------------------------------------------------------
-# op03_bn_fwd, op03_bn_bwd: ChannelBatchNorm in training mode on the model's Conv1 output (decided
-# 2026-12-17). The forward pass outputs out and the per-channel batch statistics it normalized with,
+# op03_bn_fwd, op03_bn_bwd: ChannelBatchNorm in training mode on the model's Conv1 output (CONTEXT §6).
+# The forward pass outputs out and the per-channel batch statistics it normalized with,
 # mean and var (the biased variance, before epsilon is added). The backward pass gets x, gamma, dout
 # and those statistics, and uses them instead of recomputing them from x: std = sqrt(var + 1e-6),
 # xc = x - mean, xn = xc / std, as the forward pass computes them. Its dx is still the full
@@ -636,7 +637,7 @@ def _softmax_ce(inputs, case):
 # std = sqrt(var + BN_EPS) as the layer's forward pass does (tests check it against the layer).
 BN_EPS = 10e-7
 
-# Two cases per batch size (decided 2026-12-17, condition A): benign_b<B> and stress_b<B>, both judged
+# Two cases per batch size (CONTEXT §6): benign_b<B> and stress_b<B>, both judged
 # against the fp64 expected outputs. tests/fp32_candidates.py holds the float32 computations they are
 # chosen against; `python -m tests.fp32_candidates --op op03_bn_fwd --op op03_bn_bwd` prints how far
 # each is from the expected outputs, and the summary of each case.
@@ -749,7 +750,7 @@ def _bn_bwd(inputs, case):
 
 
 # ---------------------------------------------------------------------------------------------------
-# op03_bias_grad: db, the sum of dout over its rows, for the model's three biases (Q8): b1 (conv1,
+# op03_bias_grad: db, the sum of dout over its rows, for the model's three biases (CONTEXT §6): b1 (conv1,
 # dout NHWC-flattened), b2 (affine1), b3 (affine2). dout is random: the model's own dout for b1 comes
 # out of train-mode BatchNorm1, which makes db1 identically zero.
 
@@ -817,7 +818,7 @@ def _gemm_nt(inputs, case):
 
 
 # ---------------------------------------------------------------------------------------------------
-# op05_im2col: Conv1's im2col (CONTEXT §6). op05_col2im: Conv1's dx (CONTEXT §6) and Pool1's dx (Q7).
+# op05_im2col: Conv1's im2col (CONTEXT §6). op05_col2im: Conv1's dx and Pool1's dx (CONTEXT §6).
 # Column order: channel, filter row, filter column (CONTEXT §4).
 
 
@@ -870,8 +871,8 @@ def _col2im(inputs, case):
 
 
 # ---------------------------------------------------------------------------------------------------
-# int_* (integrated training only, CONTEXT §5; cases from the book's layers at the model's shapes, Q8).
-# int_gemm_nn: c = a @ b, the product of Convolution.forward (conv1, decided 2026-12-17) and of
+# int_* (integrated training only, CONTEXT §5; cases from the book's layers at the model's shapes, CONTEXT §6).
+# int_gemm_nn: c = a @ b, the product of Convolution.forward (conv1) and of
 # Affine.forward (affine1, affine2). int_bias_add: the bias add of Affine.forward and
 # Convolution.forward. int_maxpool_fwd, int_maxpool_bwd: Pool1; the backward pass gets the forward input
 # x and recomputes the argmax from it (the first maximum of each window, POOL_X).

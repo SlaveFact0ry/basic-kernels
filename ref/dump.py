@@ -18,13 +18,13 @@ training batch size is not decided, CONTEXT §1.3) is written to <out>/<op>/<cas
   float64). The dump checks that each run returns its own float dtype (it never casts an output),
   the declared shapes, and outputs that are finite and not all zero; the inputs are read-only
   while the references run, so a reference cannot change what is saved;
-- manifest.json (CONTEXT §6, blueprint "Case Manifest Contract"), written after the case's .npy files,
+- manifest.json (CONTEXT §6), written after the case's .npy files,
   with exactly CONTEXT §6's eight keys: op, case, seed, ref_commit, layout, inputs, expected, params;
 
 and, once for the tree and before the cases, <out>/environment.json: what the files depend on besides
 the seed, ref/case_spec.py and the reference code (below).
 
-A name in both "inputs" and "expected" of a manifest is an in-place tensor (Q12 (a)): the runner starts
+A name in both "inputs" and "expected" of a manifest is an in-place tensor (CONTEXT §6): the runner starts
 the output buffer from that input. Scalar outputs have shape [1], scalar values are "params".
 
 Determinism: everything written is a function of the seed, ref/case_spec.py, the reference code and the
@@ -47,7 +47,7 @@ files with identical hashes (CONTEXT §6):
   exactly that double, which is exactly the float32 value; parsing it as a double and casting, or
   parsing it directly as a float32 (strtof, from_chars), both give the float32 value bit for bit.
 
-environment.json holds ENVIRONMENT_KEYS in this order (decided 2026-12-17: not in the manifests; --check
+environment.json holds ENVIRONMENT_KEYS in this order (CONTEXT §6: not in the manifests; --check
 validates it and compares it with the environment it runs in, as information only):
 
 - "python": {"implementation": "CPython", "version": "3.12.12"}: platform.python_implementation() and
@@ -97,8 +97,8 @@ Contract notes: what a kernel must do that the manifests do not say (ref/case_sp
   of dout) does not use the statistics and cannot change; dx of a kernel that recomputes them with
   sequential float32 sums would stand out; dgamma would not be reliably separated from a correct
   kernel's.
-- op03_bn_fwd, op03_bn_bwd cases (benign_b<B>, stress_b<B>): judged against the fp64 files (decided
-  2026-12-17). Their x lies on an exact grid (ref/case_spec.py, ChannelGrid): every float32 sum of a
+- op03_bn_fwd, op03_bn_bwd cases (benign_b<B>, stress_b<B>): judged against the fp64 files (CONTEXT §6).
+  Their x lies on an exact grid (ref/case_spec.py, ChannelGrid): every float32 sum of a
   channel's values or squared deviations is exact in any order, so a two-pass mean and variance, with
   sequential or pairwise sums, are exact up to the rounding of one division, and a wrong variance
   convention or epsilon stands out. A correct kernel that does not sum the values as they are
@@ -114,11 +114,12 @@ Contract notes: what a kernel must do that the manifests do not say (ref/case_sp
   (np.argmax), also where the maximum is tied (every 5th window holds a tie).
 
 ref_commit is `git rev-parse HEAD` of the repository holding this file, with "-dirty" appended when
-`git status --porcelain` lists anything (Q10 (c)): a tracked file changed relative to HEAD, staged or
-not, or an untracked file that .gitignore does not exclude. Ignored paths (cases/, out/, build/,
-.venv/, design/, and the staging directories next to cases/) do not count. The dump stops with an
-error outside a git work tree, in a repository without a commit, and when --out lies inside the
-repository without being ignored by git (the dump would make the next run's ref_commit dirty).
+`git status --porcelain` lists anything: a tracked file changed relative to HEAD, staged or not, or an
+untracked file that .gitignore does not exclude, either of which can make the files differ from what
+that commit dumps. Ignored paths (cases/, out/, build/, .venv/, and the staging directories next to
+cases/) do not count. The dump stops with an error outside a git work tree, in a repository without a
+commit, and when --out lies inside the repository without being ignored by git (the dump would make
+the next run's ref_commit dirty).
 
 The --out directory belongs to the dump: a run writes a complete new tree into a staging directory
 next to it and only after every case has been written puts it in place of --out, so --out never holds

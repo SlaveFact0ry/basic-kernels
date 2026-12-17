@@ -1,6 +1,6 @@
 """Fake runner: the runner command line of CONTEXT §7 implemented with numpy, so that the test harness
-can be checked without any GPU (blueprint Core Components 11, "Runner CLI Contract", "timing.json
-Contract"). It is the runner of `--backends=fake`.
+can be checked without any GPU (the numpy fake runner of CONTEXT §9 S3). It is the runner of
+`--backends=fake`.
 
     python tests/fake_runner.py run <op> --variant <v> --case <case_dir> --out <out_dir> \\
         [--warmup 10] [--iters 100]
@@ -8,14 +8,18 @@ Contract"). It is the runner of `--backends=fake`.
     python tests/fake_runner.py info
 
 Registry: every op of ref.case_spec.OPS with the variants stub, passthrough and zeros, each of the kind of
-the same name (blueprint "Registry and Variant Kinds"), precision fp32, determinism det (Q10 (a)).
+the same name (stub: CONTEXT §1.1; passthrough, zeros: CONTEXT §5), precision fp32, determinism det.
 
-- list: one line per registered pair, "op variant kind precision determinism", sorted (Q10 (a)).
+- list: one line per registered pair, "op variant kind precision determinism", sorted: CONTEXT §7's
+  (op, variant) pairs with the columns the tests read, the kind (which result to expect) and the
+  precision and determinism (the tolerance key of CONTEXT §8).
 - info: "key: value" lines; there is no device.
 - run, by kind:
   - stub: the not-implemented path. It prints BK_NOT_IMPLEMENTED op=<op> variant=<v> as the last line of
-    stderr and exits 2 (Q11), before it reads the case or touches --out (blueprint "Runner Run
-    Sequence"): a stub run writes nothing, so it deletes nothing.
+    stderr and exits 2, before it reads the case or touches --out: a stub run writes nothing, so it
+    deletes nothing. The line (SENTINEL) tells not implemented from any other exit 2 (a common code for
+    usage errors): the tests take an exit 2 for an xfail only with that line last on stderr
+    (tests/conftest.py).
   - passthrough: writes each output's fp32 expected values (<name>.f32.npy of the manifest), bit for bit.
   - zeros: writes zeros of each output's manifest shape.
   Only passthrough reads expected-output files; zeros takes the shapes from the manifest. Both check
@@ -26,7 +30,7 @@ A run that is not a stub, in this order:
 
 1. delete <out>/timing.json, the mark of a complete run, so that a run that fails leaves none behind;
 2. read and check manifest.json (below);
-3. delete <out>/<name>.npy for every output the manifest names (Q10 (c): the files this run will write),
+3. delete <out>/<name>.npy for every output the manifest names (the files this run will write),
    so that none from an earlier run survives a failure in the steps that follow;
 4. check the .npy files the run reads against the manifest, and read the fp32 expected values
    (passthrough);
@@ -35,9 +39,9 @@ A run that is not a stub, in this order:
    in-place output's shape is its input's (step 2), which matches the input file (step 4); the shape of
    any other output has nothing to be checked against in a zeros run and is held to SHAPE_LIMITS
    (step 2), so that a wrong manifest cannot make the runner allocate and write terabytes;
-6. write timing.json last (Q10 (c)), with CONTEXT §7's keys in its order: backend "fake", op, variant,
-   case (the manifest's), timer "none", warmup (the --warmup given), iters_ms [], median_ms null,
-   host_wall_ms null (Q10 (b): a kind without an iteration loop).
+6. write timing.json last (it marks a complete run, step 1), with CONTEXT §7's keys in its order: backend
+   "fake", op, variant, case (the manifest's), timer "none", warmup (the --warmup given), iters_ms [],
+   median_ms null, host_wall_ms null (a kind without an iteration loop measures no time).
 
 The manifest check rejects: a manifest.json that is missing or not a JSON object (also JSON nested too
 deeply to parse); keys other than exactly CONTEXT §6's eight (a missing key and an unknown key are both
@@ -47,15 +51,15 @@ are not exactly {file, dtype, shape} or {fp64, fp32, shape}, a tensor name not o
 a file (file, fp64, fp32) not a bare file name (no directory part, not "." or "..", no NUL), a dtype
 other than float32 or int32, a shape not a list of non-negative ints (a bool or a float is not an int),
 a shape beyond SHAPE_LIMITS; an empty "expected"; an in-place tensor (a name in both inputs and
-expected, Q12 (a)) whose input is not float32 or whose two shapes differ; "params" not an object of
+expected, CONTEXT §6) whose input is not float32 or whose two shapes differ; "params" not an object of
 finite numbers (a bool is not a number). An .npy file is rejected if it is missing, not .npy
 format 1.0 (what the dump writes and the runners read), stored in Fortran order, of another shape or
 dtype than the manifest says ("<f4" for float32 and the fp32 files, "<i4" for int32), or of another size
 than its header implies.
 
-Exit codes (CONTEXT §7, Q11): 0 success, every output written; 2 not implemented, with the sentinel as
+Exit codes (CONTEXT §7): 0 success, every output written; 2 not implemented, with the sentinel as
 the last line of stderr; 1 everything else: a usage error (also --iters < 1, --warmup < 0, --spec, which
-only bk_vk accepts, and --selftest, not an option here while Q10 (d) is open), a pair that is not
+only bk_vk accepts, and --selftest, planned for the C++ runners only), a pair that is not
 registered, --out naming the case directory, a manifest or .npy check that fails, an error reading the
 case or writing the outputs, running out of memory. Every error is one line "fake_runner: error:
 <reason>" as the last line of stderr (a usage error prints the usage before it), of bounded length
@@ -97,7 +101,7 @@ DETERMINISM = "det"
 REGISTRY = {(op, variant): variant for op in OPS for variant in VARIANTS}  # (op, variant) -> kind
 INFO = {"backend": BACKEND, "device_name": "none"}
 
-SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"  # Q11
+SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"  # a stub's last stderr line (module docstring)
 TIMING_FILE = "timing.json"
 
 MANIFEST_FILE = "manifest.json"

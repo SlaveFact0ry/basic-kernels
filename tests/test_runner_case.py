@@ -1,21 +1,31 @@
 """The runner tests: every requested runner x listed (op, variant) x case, one run each, judged by the outcome table
-of tests/conftest.py (blueprint "pytest Discovery and Outcomes", "Registry and Variant Kinds"; CONTEXT §1.5, §8).
+of tests/conftest.py (CONTEXT §1.5, §7, §8).
 
 test_runner_case is parametrised by tests/conftest.py, id backend/op/variant/case. With --backends=fake every
 passthrough passes, every zeros passes (its comparison fails as required), every stub is an xfail.
 
 The tests after it check the judging itself, Harness.check, on throwaway runners: small Python scripts written
 here that misbehave in one way each, run on a tiny case of op02_softmax_ce (outputs loss (1,) and dx (4, 3))
-written into a temporary directory, so that they need no dumped cases. They call Harness.check directly; the
-outcome of whole pytest sessions (the counts, the skips of --allow-missing-backend, the collection error without
-parameters) is tests/test_harness_meta.py's (task 024).
+written into a temporary directory, so that they need no dumped cases. They call Harness.check directly, so no
+session and no dump check is involved; the outcome of whole pytest sessions (the counts, the skips of
+--allow-missing-backend, the collection error without parameters, the dump check) is
+tests/test_harness_meta.py's. Among them: the output directory a run is given is empty, whatever an earlier run
+or anything else left at its path, and files an earlier run left cannot make a later run pass.
 
-Then tests start pytest sessions in subprocesses for two things a single test cannot see: that a path option
-written as two arguments (`--build-dir DIR`) is the option's value and not a test path (tests/runner_options.py),
-and when the device check runs (tests/conftest.py, step 1), with stand-ins for nvidia-smi and bk_cuda that log
-each call, so that no session here reads or uses a real device. The last tests call the conftest's own functions
-(fixture conftest_module) with a stand-in for pytest's config: the options, BK_CASES_DIR, the device check that
-cannot run, `list`, and the parameters against the case spec (tests/case_files.dump_problems()).
+Then tests start pytest sessions in subprocesses for what a single test cannot see: that a path option written as
+two arguments (`--build-dir DIR`) is the option's value and not a test path (tests/runner_options.py), that no
+session can run tests without tests/conftest.py and its dump check (--noconftest and the like are refused), and
+when the device check runs (tests/conftest.py, step 1), with stand-ins for nvidia-smi and bk_cuda that log
+each call, so that no session here reads or uses a real device. The device-check sessions get a cases directory
+that does not exist, so that they run no dump check (tests/conftest.py, step 0) and need no dump, except the one
+that shows a dump check violation stopping the session before the device check. The last tests call the
+conftest's own functions (fixture conftest_module) with a stand-in for pytest's config: the options,
+BK_CASES_DIR, the dump check (with check_tree replaced where only its result matters), the device check that
+cannot run, `list`, the missing runner's message, and the parameters against the case spec
+(tests/case_files.dump_problems()).
+
+The subprocess sessions inherit this process's environment, TMPDIR included, and get no --basetemp; they use no
+tmp_path, so their temporary files, if any, stay under this session's temporary directory.
 
 Every test that calls Harness.check asserts the outcome it gets (outcome(): passed, failed, skipped or xfailed),
 so that a harness that skipped where it must fail fails the test instead of skipping it.
@@ -25,6 +35,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -39,7 +50,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests import case_files
+from ref.dump_check import Violation
+from tests import case_files, tolerances
+from tests.compare import Tol
 
 
 def test_runner_case(runner_case, harness):
@@ -480,15 +493,104 @@ def test_a_missing_runner_or_case_fails_and_is_a_skip_only_with_the_flag(harness
     assert judge.record.missing == [("fake/op/zeros/no-cases", "no cases", True)]
 
 
-def test_the_output_directory_is_emptied_before_the_run(throwaway):
-    judge, rc = throwaway(GOOD)
-    out = judge.out_dir / "fake" / OP / "passthrough" / CASE
+# The start of a runner body that records what its output directory held when it started (in out.parent / "seen")
+# and whether it was a directory of its own.
+SEE_OUT = ("(out.parent / 'seen').write_text(json.dumps([out.is_dir() and not out.is_symlink(), "
+           "sorted(os.listdir(out))]))\n")
+
+
+def _read_only_file(out):
+    out.mkdir(parents=True)
+    (out / "dx.npy").write_bytes(b"left by an earlier run")
+    (out / "dx.npy").chmod(0o444)
+
+
+def _read_only_directory(out):
+    (out / "tt_profiler" / "device").mkdir(parents=True)
+    (out / "tt_profiler" / "device" / "log.csv").write_text("left by an earlier run")
+    (out / "tt_profiler" / "device").chmod(0o500)  # no write: its file cannot be removed until it is opened up
+    (out / "tt_profiler").chmod(0o500)
+
+
+def _files_directories_and_links(out, elsewhere):
     out.mkdir(parents=True)
     (out / "dx.npy").write_bytes(b"left by an earlier run")
     (out / "timing.json").write_text("{}")
-    (out / "notes.txt").write_text("left by an earlier run")
+    (out / "sub" / "deeper").mkdir(parents=True)
+    (out / "sub" / "deeper" / "loss.npy").write_bytes(b"left")
+    (out / "loss.npy").symlink_to(elsewhere / "kept.npy")  # a link to a file outside: the link goes, the file stays
+    (out / "linked-dir").symlink_to(elsewhere, target_is_directory=True)
+
+
+LEFT_AT_THE_OUTPUT_PATH = {
+    # key: what is at the run's output directory before the run (out, a directory outside it that must survive)
+    "nothing": lambda out, elsewhere: None,
+    "files-directories-and-links": _files_directories_and_links,
+    "a-read-only-file": lambda out, elsewhere: _read_only_file(out),
+    "a-read-only-directory": lambda out, elsewhere: (out.mkdir(parents=True), _read_only_directory(out)),
+    "a-link-to-a-directory": lambda out, elsewhere: (out.parent.mkdir(parents=True), out.symlink_to(elsewhere)),
+    "a-file": lambda out, elsewhere: (out.parent.mkdir(parents=True), out.write_text("not a directory")),
+}
+
+
+@pytest.mark.parametrize("left", LEFT_AT_THE_OUTPUT_PATH.values(), ids=LEFT_AT_THE_OUTPUT_PATH.keys())
+def test_the_runner_starts_with_an_empty_output_directory_of_its_own(throwaway, tmp_path, left):
+    """Whatever is at the run's output path, the runner finds an empty directory there (not a link), and what lay
+    outside it, behind a link, is untouched."""
+    judge, rc = throwaway(SEE_OUT + GOOD)
+    out = judge.out_dir / "fake" / OP / "passthrough" / CASE
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "kept.npy").write_bytes(b"outside the output directory")
+    left(out, elsewhere)
     assert outcome(judge.check, rc) == ("passed", "")
+    assert json.loads((out.parent / "seen").read_text()) == [True, []]
     assert sorted(path.name for path in out.iterdir()) == ["dx.npy", "loss.npy", "timing.json"]
+    assert [path.name for path in elsewhere.iterdir()] == ["kept.npy"]
+    assert (elsewhere / "kept.npy").read_bytes() == b"outside the output directory"
+
+
+# The first run of a case (key) leaves every output and timing.json behind, then ends as the key says; the second
+# run of the same case writes nothing and exits 0.
+EARLIER_RUNS = {
+    "passed": GOOD,
+    "failed": f"{GOOD}\nsys.exit(1)",
+    "timed-out": f"{GOOD}\nimport time\ntime.sleep(60)",
+}
+
+
+@pytest.mark.parametrize("earlier", EARLIER_RUNS.values(), ids=EARLIER_RUNS.keys())
+def test_files_an_earlier_run_left_cannot_make_a_later_run_pass(throwaway, earlier):
+    """A runner that writes nothing and exits 0 fails as missing every file, after an earlier run of the same case
+    that wrote them all, whatever that run's outcome: the later run is not judged on the earlier run's files."""
+    body = f"""
+        marker = out.parent / "earlier-run-done"
+        if not marker.exists():
+            marker.touch()
+            {textwrap.indent(earlier, " " * 12).lstrip()}
+    """
+    judge, rc = throwaway(textwrap.dedent(body), timeout=3.0, kill_grace=0.5)
+    first = outcome(judge.check, rc)
+    assert first[0] == ("passed" if earlier == GOOD else "failed"), first
+    out = judge.out_dir / "fake" / OP / "passthrough" / CASE
+    assert sorted(path.name for path in out.iterdir()) == ["dx.npy", "loss.npy", "timing.json"]
+    problems = failure(judge, rc).split("\n`")[0].splitlines()
+    assert problems == [f"missing {name} in {out}" for name in ("dx.npy", "loss.npy", "timing.json")]
+
+
+def test_an_output_directory_that_is_not_empty_when_the_runner_would_start_fails(conftest_module, throwaway,
+                                                                                 monkeypatch):
+    """The check right before the run: with an emptying that leaves a file behind, the runner is not started."""
+    judge, rc = throwaway("(out.parent / 'started').touch()\n" + GOOD)
+
+    def leave_a_file(out, case_dir):
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "dx.npy").write_bytes(b"left by an earlier run")
+
+    monkeypatch.setattr(conftest_module.Harness, "_empty", staticmethod(leave_a_file))
+    message = failure(judge, rc)
+    assert "is not empty before the run: ['dx.npy']" in message
+    assert not (judge.out_dir / "fake" / OP / "passthrough" / "started").exists()
 
 
 def test_the_runner_is_given_the_runs_arguments(throwaway):
@@ -526,9 +628,12 @@ def pytest_configure(config):
 
 
 def pytest_session(*args, cwd=REPOSITORY, env=()):
-    """`pytest -p no:cacheprovider <args>` in cwd, without PYTEST_ADDOPTS and BK_BUILD_DIR, with env added."""
+    """`pytest -p no:cacheprovider <args>` in cwd, without PYTEST_ADDOPTS, BK_BUILD_DIR and BK_CASES_DIR (which
+    this session sets when it was given --cases-dir; a session here that reads cases is given --cases-dir), with
+    env added."""
     assert PYTEST.is_file(), PYTEST
-    environment = {key: value for key, value in os.environ.items() if key not in ("PYTEST_ADDOPTS", "BK_BUILD_DIR")}
+    unset = ("PYTEST_ADDOPTS", "BK_BUILD_DIR", case_files.CASES_DIR_VARIABLE)
+    environment = {key: value for key, value in os.environ.items() if key not in unset}
     return subprocess.run([str(PYTEST), "-p", "no:cacheprovider", *map(str, args)], cwd=cwd, capture_output=True,
                           text=True, env={**environment, **dict(env)}, timeout=300)
 
@@ -669,6 +774,42 @@ def test_without_the_options_plugin_the_session_stops_with_the_reason():
     assert "the runner options are not loaded" in done.stderr and "-p tests.runner_options" in done.stderr
 
 
+NEEDS_CONFTEST = "the tests need tests/conftest.py: it runs the session's dump check of the cases"
+DUMP_CHECK_STOP = "the session is stopped before any test reads the cases"
+
+
+@pytest.mark.parametrize("arguments, code, says", [
+    (["--noconftest", "tests/test_case_values.py"], 4, f"ERROR: --noconftest: {NEEDS_CONFTEST}"),
+    (["ref"], 4, f"ERROR: tests/conftest.py is not loaded (a --confcutdir below tests/, or no test path in tests/?): "
+                 f"{NEEDS_CONFTEST}"),
+    (["-p", "no:conftest", "tests/test_case_values.py"], 2, DUMP_CHECK_STOP),
+    (["--rootdir={tmp}", "tests/test_case_values.py"], 2, DUMP_CHECK_STOP),
+], ids=["noconftest", "no-test-path-in-tests", "p-no-conftest", "another-rootdir"])
+def test_a_session_cannot_leave_the_dump_check_out(tmp_path, arguments, code, says):
+    """Cases that fail the dump check (op02_softmax_ce's two cases written here) and tests that read every case:
+    a session without tests/conftest.py is refused by tests/runner_options.py (exit 4); the others still run the
+    check, which stops them (exit 2). No test runs in any of them."""
+    for name in SPEC_CASES:
+        write_spec_case(tmp_path / "cases", name, 0.3)
+    done = pytest_session(*(argument.format(tmp=tmp_path) for argument in arguments),
+                          f"--cases-dir={tmp_path / 'cases'}", f"--out-dir={tmp_path / 'out'}")
+    output = done.stdout + done.stderr
+    assert done.returncode == code and says in output, output
+    assert " passed" not in output and " failed" not in output
+
+
+def test_a_session_without_the_conftest_is_refused_by_the_options_plugin(request):
+    """tests/runner_options.py's check, in this process: this session has tests/conftest.py; a config without it
+    (as with a --confcutdir below tests/, where pytest leaves it out) is a usage error."""
+    from tests import runner_options
+
+    runner_options.pytest_configure(request.config)
+    without = SimpleNamespace(getoption={"noconftest": False}.__getitem__,
+                              pluginmanager=SimpleNamespace(get_plugins=lambda: [runner_options, pytest]))
+    with pytest.raises(pytest.UsageError, match=re.escape("tests/conftest.py is not loaded (a --confcutdir below")):
+        runner_options.pytest_configure(without)
+
+
 # Stand-ins: nvidia-smi answers the device check's three queries (a compute process listed when BK_STANDIN_GPU is
 # busy), bk_cuda lists one pair; both log every call to $BK_STANDIN_LOG.
 NVIDIA_SMI = '''\
@@ -690,8 +831,9 @@ exit 0
 
 @pytest.fixture
 def stand_ins(tmp_path):
-    """session(*args, gpu="free" or "busy", runner=True) -> (completed process, log lines): a session with the
-    stand-in nvidia-smi first on PATH and --build-dir=<a directory with the stand-in bk_cuda, if runner>."""
+    """session(*args, gpu="free" or "busy", runner=True, cases=None) -> (completed process, log lines): a session
+    with the stand-in nvidia-smi first on PATH, --build-dir=<a directory with the stand-in bk_cuda, if runner> and
+    --cases-dir=<cases, else a directory that does not exist: no dump check>, --out-dir in tmp_path."""
     stand_in_files = {tmp_path / "path" / "nvidia-smi": NVIDIA_SMI, tmp_path / "build" / "bin" / "bk_cuda": BK_CUDA}
     for path, text in stand_in_files.items():
         path.parent.mkdir(parents=True)
@@ -700,10 +842,11 @@ def stand_ins(tmp_path):
     (tmp_path / "empty").mkdir()
     log = tmp_path / "calls.log"
 
-    def session(*args, gpu="free", runner=True):
+    def session(*args, gpu="free", runner=True, cases=None):
         log.unlink(missing_ok=True)
         build = tmp_path / ("build" if runner else "empty")
-        done = pytest_session(f"--build-dir={build}", *args,
+        done = pytest_session(f"--build-dir={build}", f"--cases-dir={cases or tmp_path / 'no-cases'}",
+                              f"--out-dir={tmp_path / 'out'}", *args,
                               env={"PATH": f"{tmp_path / 'path'}{os.pathsep}{os.environ['PATH']}",
                                    "BK_STANDIN_LOG": str(log), "BK_STANDIN_GPU": gpu})
         return done, log.read_text().splitlines() if log.exists() else []
@@ -745,15 +888,33 @@ def test_the_device_check_runs_once_before_the_runner_starts(stand_ins):
     assert "scripts/device_check.py cuda: exit 0" in done.stdout and "1 passed" in done.stdout
 
 
+# For a session that runs tests of this module: only the runner tests and test_registry's, never this module's own
+# session tests, so that a harness that failed to stop the session cannot make it start sessions again.
+RUNNER_TESTS_ONLY = ("-k", "test_runner_case[ or test_list")
+
+
 @pytest.mark.parametrize("tests", [["tests/test_runner_case.py", "tests/test_registry.py"], ["tests/test_registry.py"]],
                          ids=["at-collection", "at-the-registry-fixture"])
 def test_a_busy_device_stops_the_session_before_the_runner_starts(stand_ins, tests):
-    done, calls = stand_ins("--backends=cuda", *tests, gpu="busy")
+    done, calls = stand_ins("--backends=cuda", *tests, *RUNNER_TESTS_ONLY, gpu="busy")
     assert done.returncode == 2, done.stdout + done.stderr
     assert calls[:2] == DEVICE_CHECK_CALLS and not any(call.startswith("bk_cuda") for call in calls)
     output = done.stdout + done.stderr
     assert "not every device is available; the session is stopped, no runner was started" in output
     assert "busy: compute process" in output and " passed" not in output
+
+
+def test_a_dump_check_violation_stops_the_session_before_the_device_check(stand_ins, tmp_path):
+    """A cases directory that fails the dump check (op02_softmax_ce's two cases written here: no environment.json,
+    every other case missing): the session stops before collection, so before the device check and any runner."""
+    for name in SPEC_CASES:
+        write_spec_case(tmp_path / "cases", name, 0.3)
+    done, calls = stand_ins("--backends=cuda", "tests/test_runner_case.py", "tests/test_registry.py",
+                            *RUNNER_TESTS_ONLY, cases=tmp_path / "cases")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert calls == []
+    assert "environment.json [environment]: missing" in done.stdout and "no tests ran" in done.stdout
+    assert "the session is stopped before any test reads the cases" in done.stdout
 
 
 
@@ -830,13 +991,18 @@ def test_a_last_stderr_line_longer_than_the_tail_is_not_the_sentinel(throwaway):
     assert "exit 2 without the sentinel" in failure(judge, rc)
 
 
-def stub_config(conftest_module, plugin=True, **options):
-    """A stand-in for pytest's config, for the conftest functions that read options and the stash."""
-    values = {"backends": "fake", "build_dir": None, "cases_dir": None, "out_dir": None, "warmup": 10, "iters": 100,
-              "allow_missing_backend": False, "runner_timeout": 600.0, "fake_runner": None, **options}
+def stub_config(conftest_module, plugin=True, reporter=None, **options):
+    """A stand-in for pytest's config, for the conftest functions that read options and the stash; reporter
+    stands in for the terminal reporter (None: there is none). Its --out-dir is out/stub-config, never written,
+    so that it overlaps no cases directory the session may have been given in out/."""
+    values = {"backends": "fake", "build_dir": None, "cases_dir": None,
+              "out_dir": str(REPOSITORY / "out" / "stub-config"), "warmup": 10, "iters": 100,
+              "allow_missing_backend": False, "runner_timeout": 600.0, "fake_runner": None, "collectonly": False,
+              **options}
     return SimpleNamespace(getoption=values.__getitem__, invocation_params=SimpleNamespace(dir=REPOSITORY),
                            stash=pytest.Stash(),
-                           pluginmanager=SimpleNamespace(hasplugin=lambda name: plugin, get_plugin=lambda name: None))
+                           pluginmanager=SimpleNamespace(hasplugin=lambda name: plugin,
+                                                         get_plugin=lambda name: reporter))
 
 
 @pytest.mark.parametrize("line, says", [
@@ -1040,3 +1206,281 @@ def test_no_device_check_for_a_runner_file_that_cannot_be_executed(conftest_modu
             assert checked == [["cuda"]] and found.problem is None and found.rows
         else:
             assert checked == [] and "cannot be started" in found.problem and not found.missing
+
+
+class LinesReporter:
+    """A stand-in for pytest's terminal reporter: the lines written, a section as "== <title>"."""
+
+    def __init__(self):
+        self.lines = []
+
+    def write_line(self, line):
+        self.lines.append(line)
+
+    def section(self, title):
+        self.lines.append(f"== {title}")
+
+
+@pytest.mark.parametrize("backend", ["cuda", "vk", "tt", "fake"])
+def test_a_missing_runner_points_to_the_cpu_only_command(conftest_module, tmp_path, backend):
+    """A missing runner of a hardware backend fails with the way to build it and the CPU-only command, also in the
+    summary section; a missing fake runner (--fake-runner) with neither."""
+    config = stub_config(conftest_module, backends=backend, build_dir=str(tmp_path / "build"),
+                         fake_runner=str(tmp_path / "no-runner.py"))
+    options = conftest_module._options(config)
+    found = conftest_module._discover(backend, conftest_module.runner_path(backend, options), options)
+    hint = "for the CPU-only checks, without a GPU or the Tenstorrent card: `uv run pytest --backends=fake`"
+    assert found.missing and (hint in found.problem) == (backend != "fake"), found.problem
+    record = conftest_module.Record(missing=[(f"test_runner_case[{backend}/no-runner]", found.problem, False)])
+    reporter = LinesReporter()
+    conftest_module.pytest_terminal_summary(reporter, SimpleNamespace(stash={conftest_module.RECORD: record}))
+    summary_line = ("Without a GPU or the Tenstorrent card, run the CPU-only checks: `uv run pytest --backends=fake` "
+                    "(the NumPy fake runner; README, \"CPU-only checks\").")
+    assert reporter.lines[0] == "== missing runners and cases"
+    assert (reporter.lines[-1] == summary_line) == (backend != "fake"), reporter.lines
+
+
+# ---------------------------------------------------------------------------------------------------
+# The dump check (tests/conftest.py, step 0), in this process: check_tree replaced where only its result matters.
+
+
+def checked_config(conftest_module, tmp_path, cases, **options):
+    """(config, reporter): stub_config for the cases directory cases, with its Options and Record in the stash."""
+    reporter = LinesReporter()
+    config = stub_config(conftest_module, reporter=reporter, cases_dir=str(cases), out_dir=str(tmp_path / "out"),
+                         **options)
+    config.stash[conftest_module.OPTIONS] = conftest_module._options(config)
+    config.stash[conftest_module.RECORD] = conftest_module.Record()
+    return config, reporter
+
+
+@pytest.mark.parametrize("state", ["missing", "empty", "a-file", "collect-only"])
+def test_no_dump_check_without_cases_or_under_collect_only(conftest_module, monkeypatch, tmp_path, state):
+    """A missing, empty or non-directory cases directory: one line says the check was not run; --collect-only:
+    nothing at all. check_tree is never called."""
+    cases = tmp_path / "cases"
+    if state == "empty":
+        cases.mkdir()
+    elif state == "a-file":
+        cases.write_text("")
+    elif state == "collect-only":
+        write_case(cases, 0.3)
+    called = []
+    monkeypatch.setattr(conftest_module, "check_tree", called.append)
+    config, reporter = checked_config(conftest_module, tmp_path, cases, collectonly=state == "collect-only")
+    conftest_module.dump_check(config)
+    assert called == []
+    why = {"missing": "missing", "empty": "empty", "a-file": "not a directory"}.get(state)
+    assert reporter.lines == ([] if why is None else [f"ref.dump --check {cases}: not run, the cases directory is "
+                                                      f"{why} (the tests that read the cases fail on that)"])
+
+
+@pytest.mark.parametrize("count", [1, 20, 21, 63])
+def test_a_dump_check_violation_stops_the_session_with_the_first_violations(conftest_module, monkeypatch, tmp_path,
+                                                                            count):
+    """Violations: pytest.exit with exit 2, the count, the first DUMP_CHECK_SHOWN violations, how many more, and
+    the command that prints them all; the notes are kept for the summary."""
+    cases = tmp_path / "cases"
+    write_case(cases, 0.3)
+    violations = [Violation(f"{OP}/case{index}", "finite", "dx.f32.npy", "1 of 12 elements are NaN or Inf")
+                  for index in range(count)]
+    monkeypatch.setattr(conftest_module, "check_tree", lambda root: (violations, [], 2, ["note: another numpy"]))
+    config, reporter = checked_config(conftest_module, tmp_path, cases)
+    with pytest.raises(pytest.exit.Exception) as stopped:
+        conftest_module.dump_check(config)
+    assert stopped.value.returncode == pytest.ExitCode.INTERRUPTED and reporter.lines == []
+    first, *shown, last = str(stopped.value).splitlines()
+    assert re.fullmatch(rf"ref\.dump --check {re.escape(str(cases))}: {count} violations?, 2 case directories "
+                        r"checked in \d+\.\d s; the session is stopped before any test reads the cases "
+                        r"\(CONTEXT §1\.5\)", first), first
+    assert shown == [f"    {violation.line()}" for violation in violations[:20]]
+    command = f"`uv run python -m ref.dump --check {shlex.quote(str(cases))}` prints them all"
+    assert last == (f"    ... {count - 20} more; {command}" if count > 20 else f"    {command}")
+    assert config.stash[conftest_module.RECORD].dump_notes == ["note: another numpy"]
+
+
+def test_a_dump_check_that_cannot_run_stops_the_session(conftest_module, monkeypatch, tmp_path):
+    cases = tmp_path / "cases"
+    write_case(cases, 0.3)
+
+    def broken(root):
+        raise PermissionError(13, "Permission denied", str(root / OP))
+
+    monkeypatch.setattr(conftest_module, "check_tree", broken)
+    config, _ = checked_config(conftest_module, tmp_path, cases)
+    with pytest.raises(pytest.exit.Exception) as stopped:
+        conftest_module.dump_check(config)
+    assert stopped.value.returncode == pytest.ExitCode.INTERRUPTED
+    assert str(stopped.value).startswith(f"ref.dump --check {cases} could not run (PermissionError: ")
+    assert str(stopped.value).endswith("the session is stopped before any test reads the cases (CONTEXT §1.5)")
+
+
+def test_a_dump_check_that_passes_reports_one_line_and_its_notes_in_the_summary(conftest_module, monkeypatch,
+                                                                                 tmp_path):
+    cases = tmp_path / "cases"
+    write_case(cases, 0.3)
+    note = "note: environment.json records another environment than this one (numpy: ...)"
+    monkeypatch.setattr(conftest_module, "check_tree", lambda root: ([], [], 3, [note]))
+    config, reporter = checked_config(conftest_module, tmp_path, cases)
+    conftest_module.dump_check(config)
+    (line,) = reporter.lines
+    assert re.fullmatch(rf"ref\.dump --check {re.escape(str(cases))}: no violation, 3 case directories checked in "
+                        r"\d+\.\d s; 1 note in the summary", line), line
+    conftest_module.pytest_terminal_summary(reporter, config)
+    assert reporter.lines[1:] == ["== dump check notes (ref.dump --check: information, not violations)", note]
+
+
+# ---------------------------------------------------------------------------------------------------
+# Tolerance overrides (tests/tolerances.py, OVERRIDES), fabricated here: the judgement of a kernel variant, the
+# summary section "tolerance overrides" and the fixture override_report.
+
+LOOSE = f"{OP} loose kernel fp32 det"
+FAKE_KEY = ("fake", "fp32", "det")
+LOOSE_DX = tolerances.Override(Tol(ref="fp32", bound=tolerances.isclose(1e-4, 1e-5)),
+                               "fabricated: a correct but less accurate dx")
+DX_OFF = "write_outputs(lambda n, a: a + np.float32({offset}) if n == 'dx' else a)\nwrite_timing()"
+
+
+@pytest.mark.parametrize("line, offset, wanted", [
+    (LOOSE, 1e-6, None),
+    (KERNEL, 1e-6, "dx: compare() under Tol(ref='fp32', bound=isclose(rtol=5e-07, atol=1.6e-09)): reason "),
+    (LOOSE, 1e-3, "dx: compare() under Tol(ref='fp32', bound=isclose(rtol=0.0001, atol=1e-05)) (the override of "
+                  "variant loose, in place of Tol(ref='fp32', bound=isclose(rtol=5e-07, atol=1.6e-09))): reason "),
+], ids=["override-passes", "another-variant-has-the-tables-entry", "override-fails-and-says-so"])
+def test_a_kernel_is_judged_under_its_variants_override(throwaway, monkeypatch, line, offset, wanted):
+    """dx 1e-6 off (dx about 0.3): within the override of variant loose, not within the table's entry, which judges
+    the variant naive; 1e-3 off fails the override too, and the failure names it."""
+    monkeypatch.setattr(tolerances, "OVERRIDES", {FAKE_KEY: {(OP, "loose", "dx"): LOOSE_DX}})
+    judge, rc = throwaway(DX_OFF.format(offset=offset), line)
+    if wanted is None:
+        assert outcome(judge.check, rc) == ("passed", "")
+    else:
+        problems = failure(judge, rc).split("\n`")[0].splitlines()
+        assert len(problems) == 1 and problems[0].startswith(wanted), problems
+
+
+def test_a_skeleton_kind_never_uses_an_override(throwaway, monkeypatch):
+    """An override under the variant name zeros (invalid, fabricated) that zeros would pass: the zeros check still
+    looks up the table's entry, which zeros fail, so the run passes."""
+    everything = tolerances.Override(Tol(ref="fp32", bound=tolerances.isclose(10.0, 10.0)), "fabricated")
+    monkeypatch.setattr(tolerances, "OVERRIDES", {FAKE_KEY: {(OP, "zeros", name): everything
+                                                             for name in ("loss", "dx")}})
+    judge, rc = throwaway("write_outputs(lambda name, array: np.zeros_like(array))\nwrite_timing()", ZEROS)
+    assert outcome(judge.check, rc) == ("passed", "")
+
+
+def summary_config(conftest_module, backends, listing=None, missing=False):
+    """stub_config with the Options of backends and a Record; with listing, the Discovery of each backend: its
+    runner lists listing (missing: no runner)."""
+    config = stub_config(conftest_module, backends=backends)
+    config.stash[conftest_module.OPTIONS] = conftest_module._options(config)
+    config.stash[conftest_module.RECORD] = conftest_module.Record()
+    if listing is not None:
+        config.stash[conftest_module.DISCOVERY] = {
+            backend: conftest_module.Discovery(backend, Path("bk"), problem="missing", missing=True) if missing
+            else conftest_module.Discovery(backend, Path("bk"), rows=conftest_module.parse_list(listing))
+            for backend in config.stash[conftest_module.OPTIONS].backends}
+    return config
+
+
+def overrides_section(conftest_module, config):
+    reporter = LinesReporter()
+    conftest_module._overrides_section(reporter, config, config.stash[conftest_module.RECORD])
+    return reporter.lines
+
+
+SECTION = "== tolerance overrides (tests/tolerances.py, OVERRIDES: in force in this session)"
+LOOSE_LINE = ("(fake, fp32, det) op02_softmax_ce variant loose, output dx: isclose(rtol=0.0001, atol=1e-05) against "
+              "fp32 in place of isclose(rtol=5e-07, atol=1.6e-09) against fp32")
+
+
+def test_the_overrides_section_lists_each_override_its_use_and_what_it_admits(conftest_module, monkeypatch):
+    other = tolerances.Override(Tol(ref="fp32", bound=tolerances.isclose(1e-3, 1e-3)), "fabricated: another")
+    welford = tolerances.Override(Tol(ref="fp64", bound=tolerances.isclose(1e-5, 0.0)), "fabricated: Welford")
+    monkeypatch.setattr(tolerances, "OVERRIDES", {
+        FAKE_KEY: {(OP, "loose", "dx"): LOOSE_DX, (OP, "loose", "loss"): other, (OP, "atomic", "dx"): other,
+                   (OP, "unlisted", "dx"): other, ("op03_bn_fwd", "welford", "var"): welford},
+        ("cuda", "fp32", "det"): {(OP, "loose", "dx"): LOOSE_DX}})
+    config = summary_config(conftest_module, "fake", f"{LOOSE}\n{OP} atomic kernel fp32 nondet\n")
+    report = conftest_module.OverrideReport(config.stash[conftest_module.RECORD])
+    # In the order the candidate test might report them; the summary lists the must-fail ones first. The roles
+    # are tests/fp32_candidates.py's: "loss without +1e-7" is wrong but must fail nowhere, the other two wrong
+    # ones must fail everywhere.
+    for computation, case, ratio in (("loss without +1e-7", "model_b100", 0.31), ("unknown", "model_b100", 0.5),
+                                     ("no row-max subtraction", "model_b100", 0.4213),
+                                     ("dx not divided by the batch size", "model_b128", 0.9)):
+        report.admits(list(FAKE_KEY), OP, "loose", "dx", computation, case, ratio)
+    report.admits(FAKE_KEY, "op03_bn_fwd", "welford", "var", "Welford, sequential", "stress_b100", 0.2)
+    report.admits(FAKE_KEY, "op03_bn_fwd", "welford", "var", "one-pass variance, pairwise sums", "benign_b100", 0.3)
+    report.admits(FAKE_KEY, "op03_bn_fwd", "welford", "var", "one-pass variance, pairwise sums", "stress_b100", 0.894)
+    assert overrides_section(conftest_module, config) == [
+        SECTION,
+        LOOSE_LINE,
+        "    reason: fabricated: a correct but less accurate dx",
+        "    listed: used: the fake runner lists op02_softmax_ce loose, a kernel under this key",
+        "    admits (must fail under the table): no row-max subtraction on model_b100 (dx, ratio 0.421)",
+        "    admits (must fail under the table): dx not divided by the batch size on model_b128 (dx, ratio 0.9)",
+        "    admits (not detectable under the table): loss without +1e-7 on model_b100 (dx, ratio 0.31)",
+        "    admits (not a computation of tests/fp32_candidates.py for op02_softmax_ce): unknown on model_b100 (dx, "
+        "ratio 0.5)",
+        "(fake, fp32, det) op02_softmax_ce variant loose, output loss: isclose(rtol=0.001, atol=0.001) against fp32 "
+        "in place of isclose(rtol=5.2e-07, atol=1.5e-06) against fp32",
+        "    reason: fabricated: another",
+        "    listed: used: the fake runner lists op02_softmax_ce loose, a kernel under this key",
+        "    admits: no wrong computation recorded by the candidate tests that ran in this session",
+        "(fake, fp32, det) op02_softmax_ce variant atomic, output dx: isclose(rtol=0.001, atol=0.001) against fp32 "
+        "in place of isclose(rtol=5e-07, atol=1.6e-09) against fp32",
+        "    reason: fabricated: another",
+        "    listed: not used by any listed variant (op02_softmax_ce atomic is listed as kernel fp32 nondet)",
+        "    admits: no wrong computation recorded by the candidate tests that ran in this session",
+        "(fake, fp32, det) op02_softmax_ce variant unlisted, output dx: isclose(rtol=0.001, atol=0.001) against "
+        "fp32 in place of isclose(rtol=5e-07, atol=1.6e-09) against fp32",
+        "    reason: fabricated: another",
+        "    listed: not used by any listed variant",
+        "    admits: no wrong computation recorded by the candidate tests that ran in this session",
+        "(fake, fp32, det) op03_bn_fwd variant welford, output var: isclose(rtol=1e-05, atol=0.0) against fp64 in "
+        "place of isclose(rtol=1.8e-07, atol=0.0) against fp64",
+        "    reason: fabricated: Welford",
+        "    listed: not used by any listed variant",
+        "    admits (must fail under the table): one-pass variance, pairwise sums on stress_b100 (var, ratio 0.894)",
+        "    admits (not detectable under the table): one-pass variance, pairwise sums on benign_b100 (var, ratio "
+        "0.3)",
+        "    admits (a correct computation the table rejects): Welford, sequential on stress_b100 (var, ratio 0.2)",
+        "(cuda, fp32, det) op02_softmax_ce variant loose, output dx: isclose(rtol=0.0001, atol=1e-05) against fp32 "
+        "in place of no table entry",
+        "    reason: fabricated: a correct but less accurate dx",
+        "    listed: backend not requested",
+        "    admits: no wrong computation recorded by the candidate tests that ran in this session"]
+
+
+@pytest.mark.parametrize("listing, missing, use", [
+    (None, False, "not known: no runner was listed in this session (no runner test was collected)"),
+    ("", True, "not used by any listed variant: the fake runner is missing"),
+], ids=["no-runner-listed", "runner-missing"])
+def test_an_override_whose_use_is_not_known_or_whose_runner_is_missing(conftest_module, monkeypatch, listing,
+                                                                       missing, use):
+    """Also: no candidate test ran (no override_report), so nothing was evaluated."""
+    monkeypatch.setattr(tolerances, "OVERRIDES", {FAKE_KEY: {(OP, "loose", "dx"): LOOSE_DX}})
+    config = summary_config(conftest_module, "fake", listing, missing)
+    assert overrides_section(conftest_module, config) == [
+        SECTION, LOOSE_LINE, "    reason: fabricated: a correct but less accurate dx", f"    listed: {use}",
+        "    admits: not evaluated in this session (no candidate test ran)"]
+
+
+def test_no_overrides_section_without_an_override(conftest_module, monkeypatch):
+    monkeypatch.setattr(tolerances, "OVERRIDES", {})
+    config = summary_config(conftest_module, "fake", f"{LOOSE}\n")
+    conftest_module.OverrideReport(config.stash[conftest_module.RECORD]).admits(FAKE_KEY, OP, "loose", "dx", "x",
+                                                                                "model_b100", 1.0)
+    assert overrides_section(conftest_module, config) == []
+    reporter = LinesReporter()
+    conftest_module.pytest_terminal_summary(reporter, config)
+    assert reporter.lines == []
+
+
+def test_override_report_is_a_session_fixture():
+    """The candidate tests of tests/test_tolerances.py request it by this name; one instance per session."""
+    done = pytest_session("--fixtures", "-v", "tests/test_registry.py")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert re.search(r"^override_report \[session scope\] -- tests/conftest\.py:\d+$", done.stdout, re.MULTILINE), \
+        done.stdout
