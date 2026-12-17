@@ -907,6 +907,35 @@ def test_a_busy_device_stops_the_session_before_the_runner_starts(stand_ins, tes
     assert "busy: compute process" in output and " passed" not in output
 
 
+BACKEND_MODULES = ("tests/test_registry.py", "tests/test_runner_cli.py", "tests/test_runner_bad_cases.py",
+                   "tests/test_runner_iterations.py")  # the modules whose tests take registry_backend
+
+
+@pytest.mark.parametrize("allow", [False, True], ids=["fails", "skips-with-the-flag"])
+def test_a_missing_runner_is_one_test_per_module(tmp_path, allow):
+    """--backends=vk with no bk_vk: of the tests that take the backend, the first of each module stands for the
+    missing runner (fails; skips with --allow-missing-backend) and the others are deselected; the summary section
+    counts both and names the CPU-only command once. No cases directory: no dump check; no runner: no device check."""
+    done = pytest_session("-v", "--backends=vk", f"--build-dir={tmp_path / 'no-build'}",
+                          f"--cases-dir={tmp_path / 'no-cases'}", f"--out-dir={tmp_path / 'out'}", *BACKEND_MODULES,
+                          *(["--allow-missing-backend"] if allow else []))
+    output = done.stdout + done.stderr
+    counts = {word: int(number) for number, word in re.findall(r"(\d+) (failed|passed|skipped|deselected)",
+                                                                 output.splitlines()[-1])}
+    outcome_word = "skipped" if allow else "failed"
+    assert done.returncode == (0 if allow else 1), output
+    assert counts.get(outcome_word) == len(BACKEND_MODULES) and counts.get("deselected", 0) > 100, output
+    results = re.findall(r"^(tests/\w+\.py)::(\S+) (PASSED|FAILED|SKIPPED)", done.stdout, re.MULTILINE)
+    stood = [(module, test) for module, test, result in results if result == outcome_word.upper()]
+    assert sorted(module for module, _ in stood) == sorted(BACKEND_MODULES), output
+    assert all("vk" in test for _, test in stood) and not any("vk" in test for _, test, result in results
+                                                                if result == "PASSED"), output
+    assert (f"{len(BACKEND_MODULES)} tests stand for a missing runner or missing cases: "
+            f"{len(BACKEND_MODULES) if allow else 0} skipped") in output
+    assert f"{counts['deselected']} more tests of a missing runner deselected" in output
+    assert output.count("run the CPU-only checks: `uv run pytest --backends=fake`") == 1
+
+
 def test_a_dump_check_violation_stops_the_session_before_the_device_check(stand_ins, tmp_path):
     """A cases directory that fails the dump check (op02_softmax_ce's two cases written here: no environment.json,
     every other case missing): the session stops before collection, so before the device check and any runner."""

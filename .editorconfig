@@ -24,3 +24,7 @@ trim_trailing_whitespace = false
 # The vendored cnpy files keep the upstream text byte for byte (third_party/cnpy/README.md).
 [third_party/cnpy/{cnpy.h,cnpy.cpp,LICENSE}]
 trim_trailing_whitespace = false
+
+# The copies of the v4g2b GEMM files keep the original text byte for byte (backends/cuda/gemm/README.md).
+[backends/cuda/gemm/{v4g2b.cu,common.cuh,gemm.h}]
+trim_trailing_whitespace = false

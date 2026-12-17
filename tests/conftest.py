@@ -68,8 +68,12 @@ The session:
    Besides: backend/no-runner for a missing runner (missing as above), backend/list-error for a runner whose
    `list` failed, printed no line, printed more than LIST_OUTPUT_LIMIT bytes or a line that is not "op variant
    kind precision determinism" (fails always). No parameter at all (no backend requested) is a collection error
-   (empty_parameter_set_mark = fail_at_collect, pyproject.toml). test_registry's tests take one parameter per
-   requested backend (fixture registry_backend).
+   (empty_parameter_set_mark = fail_at_collect, pyproject.toml). The tests of tests/test_registry.py,
+   test_runner_cli.py, test_runner_bad_cases.py and test_runner_iterations.py take one parameter per requested
+   backend (fixture registry_backend); for a backend whose runner file is missing, the first of them in each
+   module stands for the missing runner (missing as above) and the others are deselected, their number shown in
+   the summary section "missing runners and cases" (one_stand_in_per_module), so that a missing runner is one
+   failure per module and not one per test.
 3. Each parameter runs its runner once (Harness.check):
    `<runner> run <op> --variant <v> --case <case dir> --out <out dir> --warmup <w> --iters <i>`, and the
    outcome follows the table below. The out dir is <out-dir>/<backend>/<op>/<variant>/<case>/. The harness
@@ -117,19 +121,19 @@ The case manifest is read before the run and must have exactly CONTEXT §6's eig
 key fails the parameter), name the op and the case directory, and have expected-output entries of exactly the
 keys fp64, fp32, shape.
 
-The summary (SUMMARY_SECTIONS, each printed only when it has something to report): "missing runners and cases"
-(the parameters that stand for them, skipped or failed, and the CPU-only command when a hardware runner is
-missing); "passthrough_bf16 error"; "dump check notes" (step 0); "tolerance overrides", in every session in
-which tests/tolerances.py has one (tolerances.overrides()), whether or not a test of its variant ran: per
-override its key, op, variant and output, its bound and the table's entry it replaces, its reason; whether a
-runner of this session lists the variant as a kernel under that key ("used"; "not used by any listed variant";
-"backend not requested"; "not known" when no runner was listed in the session); and what the candidate tests
-(tests/test_tolerances.py, through the session fixture override_report) found its bound to accept that the
-table's entry rejects, "admits (<role>): <computation> on <case> (<output>, ratio r)", the role what the
-computation is under the table (tests/fp32_candidates.py: "must fail under the table", listed first, "not
+The summary (SUMMARY_SECTIONS, each printed only when it has something to report): "missing runners and cases" (the
+parameters that stand for them, skipped or failed, the number of tests deselected for a missing runner, and the
+CPU-only command, once, when a hardware runner is missing); "passthrough_bf16 error"; "dump check notes" (step 0);
+"tolerance overrides", in every session in which tests/tolerances.py has one (tolerances.overrides()), whether or
+not a test of its variant ran: per override its key, op, variant and output, its bound and the table's entry it
+replaces, its reason; whether a runner of this session lists the variant as a kernel under that key ("used"; "not
+used by any listed variant"; "backend not requested"; "not known" when no runner was listed in the session); and
+what the candidate tests (tests/test_tolerances.py, through the session fixture override_report) found its bound to
+accept that the table's entry rejects, "admits (<role>): <computation> on <case> (<output>, ratio r)", the role what
+the computation is under the table (tests/fp32_candidates.py: "must fail under the table", listed first, "not
 detectable under the table", "a correct computation the table rejects"), or that none was recorded, or "not
-evaluated in this session" when no candidate test ran. Information, not failures: an override is how a correct
-but less accurate algorithm is registered, and the summary makes what it admits visible.
+evaluated in this session" when no candidate test ran. Information, not failures: an override is how a correct but
+less accurate algorithm is registered, and the summary makes what it admits visible.
 
 The runner contract: CONTEXT §7 (the commands, the outputs, the exit codes 0, 1, 2, the timers), and these rules
 of this harness, which the outcomes above judge and which the runners and other files follow by this docstring:
@@ -171,9 +175,10 @@ not left to the CI workflow's own `ref.dump --check` step. Its limits: it adds i
 dump) to every session with cases, also one that reads no case (`uv run pytest tests/test_compare.py`); it sees
 the directory as it is when the session starts, not a change made during the session; it bounds each fp32 file
 against its fp64 file and does not compare bits, so a change within the bound passes it and every test (two ulps
-of one element of op03_bn_fwd/benign_b128/out.f32.npy were tried; only a byte comparison with a new dump, the CI
-workflow's determinism step, sees such a change); and a dump that lacks a
-case of a batch size it has (a missing-case violation) stops the session, so --allow-missing-backend makes
+of one element of op03_bn_fwd/benign_b128/out.f32.npy were tried; only a byte comparison of the cases directory
+with a fresh dump sees such a change, and nothing runs one automatically: the CI workflow's determinism step
+compares two dumps it makes in the same job, not a cases directory changed after it was dumped); and a dump that
+lacks a case of a batch size it has (a missing-case violation) stops the session, so --allow-missing-backend makes
 missing cases a skip only for a missing or empty cases directory and for a batch size of
 tests/case_files.DUMP_BATCHES that was not dumped at all. Each of tests/runner_options.py and this file refuses a
 session without the other, but a session that disables both (`-p no:tests.runner_options --noconftest`, or -c
@@ -671,12 +676,47 @@ def discover(config):
     return found
 
 
-def pytest_collection_modifyitems(config):
-    """A device check that stopped the session while test_runner_case was collected (runner_cases): end the session
-    here, after collection and before any test runs, with the check's reason."""
+def missing_runners(config):
+    """The requested backends whose runner file is not there (a Discovery's missing), found without starting
+    anything."""
+    options = config.stash[OPTIONS]
+    return {backend for backend in options.backends if not runner_path(backend, options).is_file()}
+
+
+def one_stand_in_per_module(config, items):
+    """The tests that take a backend through the fixture registry_backend (one parameter per requested backend):
+    for a backend whose runner is missing, keep the first of each module and deselect the others. The one kept
+    stands for the missing runner in its module (it fails, or skips with --allow-missing-backend, through the
+    fixture listed, and the summary counts it), instead of every test of the module failing for the same reason.
+    The number deselected is kept for the summary section "missing runners and cases"."""
+    missing = missing_runners(config)
+    if not missing:
+        return
+    kept, deselected, seen = [], [], set()
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        backend = callspec.params.get("registry_backend") if callspec is not None else None
+        if backend in missing:
+            if (item.path, backend) in seen:
+                deselected.append(item)
+                continue
+            seen.add((item.path, backend))
+        kept.append(item)
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = kept
+        config.stash[RECORD].deselected_for_missing += len(deselected)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """After every other selection (-k, -m), so that the test kept for a missing runner is one that runs: a device
+    check that stopped the session while test_runner_case was collected (runner_cases) ends the session here,
+    before any test runs, with the check's reason; otherwise one_stand_in_per_module."""
     stopped = config.stash.get(DEVICE_STOP, None)
     if stopped is not None:
         pytest.exit(stopped, returncode=pytest.ExitCode.INTERRUPTED)
+    one_stand_in_per_module(config, items)
 
 
 @pytest.fixture(scope="session")
@@ -901,6 +941,7 @@ class Record:
     file), the dump check's notes, and what the candidate tests found the tolerance overrides to admit."""
 
     missing: list = field(default_factory=list)
+    deselected_for_missing: int = 0  # the tests one_stand_in_per_module left out for a missing runner
     bf16: list = field(default_factory=list)
     dump_notes: list = field(default_factory=list)
     admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
@@ -1196,7 +1237,7 @@ def listed(request, registry_backend, runner_lists, harness):
 
 
 def _missing_section(reporter, config, record):
-    if not record.missing:
+    if not (record.missing or record.deselected_for_missing):
         return
     skipped = sum(1 for _, _, skip in record.missing if skip)
     failed = len(record.missing) - skipped
@@ -1204,6 +1245,9 @@ def _missing_section(reporter, config, record):
     tests = "1 test stands" if len(record.missing) == 1 else f"{len(record.missing)} tests stand"
     reporter.write_line(f"{tests} for a missing runner or missing cases: {skipped} skipped "
                         f"(--allow-missing-backend), {failed} failed")
+    if record.deselected_for_missing:
+        reporter.write_line(f"{_plural(record.deselected_for_missing, 'more test')} of a missing runner "
+                            f"deselected: one test per module and runner stands for it")
     by_problem = {}
     for id, problem, skip in record.missing:
         by_problem.setdefault(problem, []).append(f"{'SKIPPED' if skip else 'FAILED'} {id}")

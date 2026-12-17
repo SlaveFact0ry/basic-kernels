@@ -86,6 +86,9 @@ std::vector<std::string> problems_of(unsigned backend) {
     if (!registration->info.deterministic.has_value()) {
       problems.push_back(name + ": .deterministic is missing (true, or false when the order of additions can change)");
     }
+    if (const std::string_view problem = registration->entry_problem(); !problem.empty()) {
+      problems.push_back(name + ": " + std::string(problem));
+    }
     const auto [first, inserted] = seen.emplace(std::pair(registration->op, registration->variant), registration);
     if (!inserted) problems.push_back(name + ": registered twice, also at " + where(*first->second));
   }

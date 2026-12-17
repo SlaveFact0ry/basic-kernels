@@ -21,3 +21,6 @@ BK_REGISTER_CUDA(op01_relu_fwd, zeros, {.launch = launch}, {.precision = "fp32",
 // A tolerance key without its precision or its determinism.
 BK_REGISTER_CUDA(op02_softmax_ce, no_precision, {.launch = launch}, {.deterministic = true});
 BK_REGISTER_CUDA(op02_softmax_ce, no_determinism, {.launch = launch}, {.precision = "fp32"});
+
+// An entry without the function that launches the op (prepare alone is not enough).
+BK_REGISTER_CUDA(op02_softmax_ce, no_launch, {.prepare = launch}, {.precision = "fp32", .deterministic = true});

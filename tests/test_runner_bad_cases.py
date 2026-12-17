@@ -4,8 +4,9 @@ runner contract): each requested runner refuses them as the fake runner does.
 The cases are the tables of tests/test_fake_runner.py (BAD_CASES, OVERSIZED, ESCAPES, OUT_PROBLEMS and
 ZEROS_UNREAD), so that one list holds every runner to the same manifest and .npy rules; that module also checks what
 is the fake runner's own (its messages, the order of its file operations, its memory limit). Each test takes one
-requested backend through the fixture listed (tests/conftest.py), runs on copies of cases from the cases directory
-(tests/case_files.py), and asserts what tests/test_fake_runner.py asserts of the fake runner:
+requested backend through the fixture listed (tests/conftest.py; for a missing runner the first test of the module
+stands for it and the others are deselected, one_stand_in_per_module), runs on copies of cases from the cases
+directory (tests/case_files.py), and asserts what tests/test_fake_runner.py asserts of the fake runner:
 
 - a bad case exits 1 with one line on stderr, "<runner>: error: ..." naming the file at fault
   (<case directory>/<file>:); an earlier run's timing.json is gone and so is every output the manifest names, when

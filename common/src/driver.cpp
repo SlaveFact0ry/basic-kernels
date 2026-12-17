@@ -1,11 +1,16 @@
 #include "bk/driver.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "bk/cli.h"
@@ -49,6 +54,51 @@ bool same_directory(const std::filesystem::path& a, const std::filesystem::path&
   return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
 }
 
+// The last line of stderr of a run that is not implemented (CONTEXT §7); the run exits 2.
+void print_not_implemented(const Variant& variant) {
+  std::cerr << "BK_NOT_IMPLEMENTED op=" << variant.op << " variant=" << variant.variant << std::endl;
+}
+
+// The median as the tests compute it (Python's statistics.median): the middle value, or the mean of the two middle
+// values. values is not empty.
+double median(std::vector<double> values) {
+  std::sort(values.begin(), values.end());
+  const size_t middle = values.size() / 2;
+  return values.size() % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
+}
+
+// The iteration path: prepare once, then --warmup untimed and --iters timed iterations, each a reset (restore and
+// poison, outside the timer) and the op body (inside it). The device timer times the op body alone, and the host
+// wall clock the same span from the host, device wait included (CONTEXT §7); each is the median over the timed
+// iterations. --selftest skip-op leaves the body out, so nothing is timed and timing keeps timer "none". Returns the
+// outputs of the last iteration, or nullopt when prepare or the body is not implemented.
+std::optional<std::vector<HostTensor>> iterate(Backend& backend, const Case& case_, const Variant& variant,
+                                               const std::vector<HostTensor>& inputs, const RunArgs& args,
+                                               const Runner& runner, Timing& timing) {
+  const std::unique_ptr<Iterations> device = backend.open_iterations(case_, variant, inputs);
+  if (device->prepare() == Status::NotImplemented) return std::nullopt;
+  const bool skip_op = args.selftest == Selftest::SkipOp;
+  std::vector<double> wall_ms;
+  const int64_t count = int64_t{args.warmup} + args.iters;
+  for (int64_t i = 0; i < count; ++i) {
+    device->reset();
+    if (skip_op) continue;
+    const auto start = std::chrono::steady_clock::now();
+    const Status status = device->body();
+    const auto stop = std::chrono::steady_clock::now();
+    if (status == Status::NotImplemented) return std::nullopt;
+    if (i < args.warmup) continue;
+    timing.iters_ms.push_back(device->device_ms());
+    wall_ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
+  }
+  if (!skip_op) {
+    timing.timer = runner.device_timer;
+    timing.median_ms = median(timing.iters_ms);
+    timing.host_wall_ms = median(wall_ms);
+  }
+  return device->outputs();
+}
+
 int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner& runner, Backend& backend) {
   const auto found = std::find_if(variants.begin(), variants.end(), [&args](const Variant& variant) {
     return variant.op == args.op && variant.variant == args.variant;
@@ -59,14 +109,16 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   }
   if (found->kind == Kind::Stub) {
     // Before the case is read or anything is written: a stub run reads and changes nothing.
-    std::cerr << "BK_NOT_IMPLEMENTED op=" << found->op << " variant=" << found->variant << std::endl;
+    print_not_implemented(*found);
     return 2;
   }
-  if (args.selftest != Selftest::None) {
-    throw Error(std::string("--selftest ") + (args.selftest == Selftest::SkipOp ? "skip-op" : "drop-barrier") +
-                " is not implemented in this runner yet");
+  if (args.selftest == Selftest::DropBarrier) {
+    throw Error("--selftest drop-barrier is not implemented in this runner yet");
   }
-  if (found->kind != Kind::Passthrough && found->kind != Kind::Zeros) {
+  // A kernel runs on the iteration path; passthrough and zeros, which have no op body, run directly, except under
+  // --selftest skip-op, which takes every kind through the iteration path without its body.
+  const bool iterated = found->kind == Kind::Kernel || args.selftest == Selftest::SkipOp;
+  if (!iterated && found->kind != Kind::Passthrough && found->kind != Kind::Zeros) {
     throw Error(found->op + " " + found->variant + ": running a variant of kind " +
                 std::string(kind_name(found->kind)) + " is not implemented in this runner yet");
   }
@@ -81,24 +133,35 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   const Case case_ = Case::read(args.case_dir, args.op);
   for (const ExpectedEntry& entry : case_.expected()) remove_file_if_present(args.out_dir / (entry.name + ".npy"));
 
-  // Every file is checked before the device is opened.
+  // Every file is checked before the device is opened. Only a direct passthrough run reads expected values: under
+  // --selftest skip-op the body that would write them is left out.
   std::vector<HostTensor> inputs, expected;
   for (const InputEntry& entry : case_.inputs()) inputs.push_back(case_.load_input(entry));
-  if (found->kind == Kind::Passthrough) {
+  if (found->kind == Kind::Passthrough && !iterated) {
     for (const ExpectedEntry& entry : case_.expected()) expected.push_back(case_.load_expected_fp32(entry));
   }
-  const std::vector<HostTensor> outputs = backend.run_direct(case_, found->kind, inputs, expected);
-
-  std::filesystem::create_directories(args.out_dir);
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    write_npy_f32(args.out_dir / (case_.expected()[i].name + ".npy"), outputs[i]);
-  }
-  Timing timing;  // timer "none": a kind without an iteration loop measures no time
+  Timing timing;  // timer "none" unless the iteration path times the op body
   timing.backend = runner.backend;
   timing.op = found->op;
   timing.variant = found->variant;
   timing.case_name = case_.name();
   timing.warmup = args.warmup;
+  std::vector<HostTensor> outputs;
+  if (iterated) {
+    std::optional<std::vector<HostTensor>> last = iterate(backend, case_, *found, inputs, args, runner, timing);
+    if (!last) {  // nothing is written: the device is closed and the outputs of this run were deleted above
+      print_not_implemented(*found);
+      return 2;
+    }
+    outputs = std::move(*last);
+  } else {
+    outputs = backend.run_direct(case_, found->kind, inputs, expected);
+  }
+
+  std::filesystem::create_directories(args.out_dir);
+  for (size_t i = 0; i < outputs.size(); ++i) {
+    write_npy_f32(args.out_dir / (case_.expected()[i].name + ".npy"), outputs[i]);
+  }
   write_timing_json(timing_file, timing);
   return 0;
 }

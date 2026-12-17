@@ -42,6 +42,12 @@ struct Registration {
   Registration(std::string_view op, std::string_view variant, VariantInfo info, std::string_view file, int line);
   Registration(const Registration&) = delete;
   Registration& operator=(const Registration&) = delete;
+  virtual ~Registration() = default;
+
+  // What the backend's entry lacks for the runner to run the variant, e.g. ".launch is missing"; empty when it is
+  // complete. Checked when the runner starts, with the fields below, so that a missing host function is a start-up
+  // error and never a call through a null pointer.
+  virtual std::string_view entry_problem() const { return {}; }
 
   std::string_view op;
   std::string_view variant;
@@ -73,7 +79,8 @@ class RegistryError : public std::runtime_error {
 // The variants of the runner of one backend (kCuda, kVk or kTt), sorted by op and variant: for each op of ops.def
 // that runs on the backend, its registered kernels, passthrough, zeros, and stub when it has no kernel. Throws
 // RegistryError, naming every problem, when a registration names an op that is not one of the backend's ops in
-// ops.def, uses a reserved variant name, repeats an (op, variant) pair, or lacks a valid precision or determinism.
+// ops.def, uses a reserved variant name, repeats an (op, variant) pair, lacks a valid precision or determinism, or
+// has an incomplete entry (Registration::entry_problem).
 std::vector<Variant> variants(unsigned backend);
 
 }  // namespace bk

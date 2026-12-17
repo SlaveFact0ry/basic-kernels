@@ -3,9 +3,10 @@ tests/conftest.py's runner contract): a stub exits 2 with the sentinel, a usage 
 registered exits 1, and none of them reads a case, writes into --out or uses a device.
 
 Each test takes one requested backend through the fixture listed (tests/conftest.py: the runner and its `list`,
-after the session's device check), so a missing runner fails them (a skip with --allow-missing-backend). The runs
-are given a case directory that does not exist and an output directory under tmp_path; a stub or an error must
-leave both as they were.
+after the session's device check). A missing runner fails the first of them (a skip with --allow-missing-backend),
+which stands for it, and the others are deselected (tests/conftest.py, one_stand_in_per_module). The runs are given
+a case directory that does not exist and an output directory under tmp_path; a stub or an error must leave both as
+they were.
 
 The usage errors are the contract's, the same for every runner; where runners differ by design the table says so:
 --spec and --selftest drop-barrier are accepted by bk_vk only, and --selftest by the C++ runners only (the fake runner

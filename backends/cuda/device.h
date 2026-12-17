@@ -51,6 +51,20 @@ class DeviceBuffer {
   size_t bytes_ = 0;
 };
 
+// A CUDA event that records time (cudaEventCreate's default flags), destroyed with the object.
+class Event {
+ public:
+  Event();
+  ~Event();
+  Event(const Event&) = delete;
+  Event& operator=(const Event&) = delete;
+
+  cudaEvent_t get() const { return event_; }
+
+ private:
+  cudaEvent_t event_ = nullptr;
+};
+
 // The buffers of one run: one per input and one per output, except that an in-place output (CONTEXT §6) is its
 // input's buffer, which starts as the input's values.
 class RunBuffers {

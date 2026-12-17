@@ -13,7 +13,8 @@ set(_patterns
   "op01_relu_fwd passthrough_bf16${_at}variant name passthrough_bf16 is reserved "
   "op01_relu_fwd zeros${_at}variant name zeros is reserved "
   "op02_softmax_ce no_precision${_at}\\.precision is missing "
-  "op02_softmax_ce no_determinism${_at}\\.deterministic is missing ")
+  "op02_softmax_ce no_determinism${_at}\\.deterministic is missing "
+  "op02_softmax_ce no_launch${_at}\\.launch is missing ")
 
 execute_process(COMMAND "${RUNNER}" list RESULT_VARIABLE _code OUTPUT_VARIABLE _stdout ERROR_VARIABLE _stderr)
 set(_failures "")

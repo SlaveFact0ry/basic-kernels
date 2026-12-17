@@ -31,8 +31,9 @@ if(_bk_cuda_unbuilt)
     "per variant, named op<nn>_<name>_<variant>). Rename or move them; headers (.h, .hpp, .cuh) may stay anywhere.")
 endif()
 
-# runner.cu and device.cu, compiled once for bk_cuda and for the copy of it that the registry test builds.
-add_library(bk_cuda_runner OBJECT runner.cu device.cu)
+# The runner (runner.cu, device.cu, and op.cu behind op.h), compiled once for bk_cuda and for the copies of it that
+# the checks below build.
+add_library(bk_cuda_runner OBJECT runner.cu device.cu op.cu)
 target_include_directories(bk_cuda_runner PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(bk_cuda_runner PUBLIC bk_common)
 target_compile_options(bk_cuda_runner PRIVATE "-Xcompiler=-Wall,-Wextra")
@@ -52,6 +53,14 @@ add_test(NAME bk_cuda_bad_registrations
   COMMAND "${CMAKE_COMMAND}" -D "RUNNER=$<TARGET_FILE:bk_cuda_bad_registrations>"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/bad_registrations.cmake")
 add_test(NAME bk_cuda_list COMMAND bk_cuda list)
+
+# Kernel variants that break the iteration path's contract on purpose (checks/iteration_variants.cu), in another
+# copy of bk_cuda: tests/test_runner_iterations.py runs it as <build>/checks/bk_cuda_iteration_checks.
+add_executable(bk_cuda_iteration_checks checks/iteration_variants.cu)
+target_link_libraries(bk_cuda_iteration_checks PRIVATE bk_cuda_runner)
+set_target_properties(bk_cuda_iteration_checks PROPERTIES
+  LINKER_LANGUAGE CUDA
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/checks")
 
 # A registration whose variant is not a name (checks/bad_variant_name.cu) must fail to compile with one error that
 # states the rule. Not part of the build: the test builds it and expects that failure.

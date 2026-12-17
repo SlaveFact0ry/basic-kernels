@@ -55,6 +55,10 @@ void DeviceBuffer::fill_zero() {
   if (bytes_ > 0) check(cudaMemset(data_, 0, bytes_), "cudaMemset");
 }
 
+Event::Event() { check(cudaEventCreate(&event_), "cudaEventCreate"); }
+
+Event::~Event() { cudaEventDestroy(event_); }
+
 RunBuffers::RunBuffers(const Case& case_, const std::vector<HostTensor>& inputs) {
   inputs_.reserve(case_.inputs().size());
   for (size_t i = 0; i < case_.inputs().size(); ++i) {

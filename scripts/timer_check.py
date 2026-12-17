@@ -1,0 +1,254 @@
+"""The timer check (CONTEXT §9, "timer check (S4-S6)"): op00_saxpy naive on its cases n1x (N elements) and n4x
+(4N), and three figures from their timing.json, printed with the paths of the two files. There is no pass mark:
+the figures are reported, not judged.
+
+- size ratio: median_ms(n4x) / median_ms(n1x), the device time's growth with four times the work;
+- device-to-wall difference, per size: host_wall_ms - median_ms, what the host's wall clock adds (launch, wait);
+- iteration spread, per size: the min, median and max of iters_ms.
+
+A fourth line shows the timer's steps as the run saw them, per size: the finest difference between two iters_ms
+values and the two most frequent values. On the RTX 3090 with CUDA 12.4 a run showed most values on multiples of
+1.024 us (n1x: 13.312 us 27 times and 14.336 us 43 times, one such step apart) and the others on a grid of 32 ns.
+For n1x's kernel of about 14 us one 1.024 us step is about 7 %, so most of n1x's spread is that quantisation, not
+a change in the kernel's time.
+
+Usage: uv run python scripts/timer_check.py BACKEND [--build-dir DIR] [--cases-dir DIR] [--out-dir DIR]
+
+    BACKEND      cuda, vk or tt
+    --build-dir  the runner is DIR/bin/bk_<backend>; without it $BK_BUILD_DIR/bin/bk_<backend>, else
+                 build/<preset>/bin/bk_<backend> (cuda: cuda, vk: vulkan, tt: tt): the tests' rule
+                 (tests/conftest.py, runner_path), mirrored in runner_path below
+    --cases-dir  the cases: without it $BK_CASES_DIR, else cases/ (tests/case_files.py, cases_dir)
+    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/. The script marks
+                 <out-dir>/<backend> as its own (MARKER) and removes only those two directories in it before it runs
+                 again; it refuses (exit 1, nothing deleted) a <out-dir>/<backend> that holds files and no MARKER.
+
+Before each of the two runs, scripts/device_check.py BACKEND (CONTEXT §1.7): when the device is not available, that
+run and the ones after it are not started and the check's output is printed as the reason. (A missing runner or
+case and a refused output directory are reported before the first check, as the tests do: a check that would
+start nothing reads no device.) Each run is the runner's default, --warmup 10 --iters 100.
+
+Exit status: 0 the figures were printed; 1 they were not: the device is busy or cannot be checked, the runner or a
+case is missing, the output directory is refused, or a run failed (its command, exit code and last stderr lines are
+printed).
+"""
+
+import argparse
+import json
+import math
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+DEVICE_CHECK = REPOSITORY / "scripts" / "device_check.py"
+BACKENDS = ("cuda", "vk", "tt")
+PRESETS = {"cuda": "cuda", "vk": "vulkan", "tt": "tt"}  # CMakePresets.json; tests/conftest.py, PRESETS
+BUILD_DIR_VARIABLE = "BK_BUILD_DIR"
+CASES_DIR_VARIABLE = "BK_CASES_DIR"
+DEFAULT_OUT = REPOSITORY / "out" / "timer_check"
+MARKER = ".timer_check"  # in <out-dir>/<backend>: the directory was made by this script
+
+OP, VARIANT = "op00_saxpy", "naive"
+CASE_N, CASE_4N = "n1x", "n4x"  # N and 4N elements (ref/case_spec.py, SAXPY_N)
+WARMUP, ITERS = 10, 100  # the runner's defaults (CONTEXT §7)
+
+DEVICE_CHECK_TIMEOUT_S = 300  # device_check.py runs up to three nvidia-smi queries of at most 30 s each
+RUN_TIMEOUT_S = 600  # the tests' --runner-timeout
+STDERR_TAIL_LINES = 20
+DIGITS = 4  # decimals of the times in ms: 0.1 us, finer than the 1.024 us step of most times seen (module docstring)
+STEP_DIGITS = 3  # decimals of the step line, in us: 1 ns, finer than the 32 ns grid seen
+
+EXIT_PRINTED = 0
+EXIT_NOT_MEASURED = 1
+
+
+class CheckError(Exception):
+    """Nothing was measured; the message says why."""
+
+
+def runner_path(backend, build_dir=None, environ=os.environ):
+    """bk_<backend> by the tests' rule (tests/conftest.py, runner_path): <build_dir>/bin/ when given, else
+    $BK_BUILD_DIR/bin/, else build/<preset>/bin/ in the repository."""
+    if build_dir is None and environ.get(BUILD_DIR_VARIABLE):
+        build_dir = environ[BUILD_DIR_VARIABLE]
+    if build_dir is not None:
+        return Path(build_dir).resolve() / "bin" / f"bk_{backend}"
+    return REPOSITORY / "build" / PRESETS[backend] / "bin" / f"bk_{backend}"
+
+
+def cases_dir(given=None, environ=os.environ):
+    """The cases: given, else $BK_CASES_DIR, else cases/ in the repository (tests/case_files.py, cases_dir)."""
+    return Path(given or environ.get(CASES_DIR_VARIABLE) or REPOSITORY / "cases").resolve()
+
+
+@dataclass(frozen=True)
+class Figures:
+    ratio: float  # median_ms(4N) / median_ms(N)
+    wall_minus_device: dict  # {case: host_wall_ms - median_ms}
+    spread: dict  # {case: (min, median, max) of iters_ms}
+    finest_step: dict  # {case: the smallest difference between two distinct iters_ms values, or None}
+    frequent: dict  # {case: [(value, count)] of the two most frequent iters_ms values, the larger count first}
+
+
+def _is_time(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _finest_step(times):
+    distinct = sorted(set(times))
+    return min((b - a for a, b in zip(distinct, distinct[1:])), default=None)
+
+
+def _frequent(times):
+    return sorted(Counter(times).items(), key=lambda item: (-item[1], item[0]))[:2]
+
+
+def figures(timings):
+    """The figures from {case: timing.json as a dict} for CASE_N and CASE_4N; CheckError if a file holds no device
+    times (timer "none"; iters_ms empty; a time that is not a finite number) or median_ms(N) is not positive."""
+    for case, timing in timings.items():
+        times = timing.get("iters_ms") if isinstance(timing.get("iters_ms"), list) else []
+        values = [*times, timing.get("median_ms"), timing.get("host_wall_ms")]
+        if timing.get("timer") in (None, "none") or not times or not all(_is_time(value) for value in values):
+            raise CheckError(f"{case}: timing.json holds no device times (timer {timing.get('timer')!r})")
+    if not timings[CASE_N]["median_ms"] > 0:
+        raise CheckError(f"{CASE_N}: median_ms is {timings[CASE_N]['median_ms']!r}, not a positive time")
+    return Figures(
+        ratio=timings[CASE_4N]["median_ms"] / timings[CASE_N]["median_ms"],
+        wall_minus_device={case: timing["host_wall_ms"] - timing["median_ms"] for case, timing in timings.items()},
+        spread={case: (min(timing["iters_ms"]), statistics.median(timing["iters_ms"]), max(timing["iters_ms"]))
+                for case, timing in timings.items()},
+        finest_step={case: _finest_step(timing["iters_ms"]) for case, timing in timings.items()},
+        frequent={case: _frequent(timing["iters_ms"]) for case, timing in timings.items()})
+
+
+def report(backend, timer, paths, found):
+    """The lines printed for found (Figures), the timing.json files read at paths ({case: path})."""
+    ms = f"{{:.{DIGITS}f}}"
+
+    def us(value):
+        return f"{value * 1000:.{STEP_DIGITS}f} us"
+
+    def per_case(values, form, unit=" ms"):
+        return "; ".join(f"{case} {form(value)}{unit}" for case, value in values.items())
+
+    def steps(case):
+        finest = "one value only" if found.finest_step[case] is None else us(found.finest_step[case])
+        frequent = ", ".join(f"{us(value)} x{count}" for value, count in found.frequent[case])
+        return f"{case} {finest}; {frequent}"
+
+    return [f"timer check, {backend}: {OP} {VARIANT}, --warmup {WARMUP} --iters {ITERS}, timer {timer}",
+            *(f"  read {case}: {path}" for case, path in paths.items()),
+            f"size ratio, median_ms({CASE_4N}) / median_ms({CASE_N}): {found.ratio:.{DIGITS}f}",
+            "device-to-wall difference, host_wall_ms - median_ms: " + per_case(found.wall_minus_device, ms.format),
+            "iteration spread, iters_ms min / median / max: "
+            + per_case(found.spread, lambda spread: " / ".join(ms.format(value) for value in spread)),
+            "timer steps, finest difference between two iters_ms values; the two most frequent values: "
+            + " | ".join(steps(case) for case in found.finest_step)]
+
+
+def device_available(backend):
+    """scripts/device_check.py BACKEND: (available, its output)."""
+    try:
+        done = subprocess.run([sys.executable, str(DEVICE_CHECK), backend], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=DEVICE_CHECK_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"scripts/device_check.py could not run: {error}"
+    return done.returncode == 0, (done.stdout + done.stderr).rstrip()
+
+
+def refuse_foreign(own):
+    """CheckError if own (<out-dir>/<backend>) is there and is not this script's to write into: not a directory of
+    its own, or holding files without MARKER. Nothing is changed."""
+    if own.is_symlink() or (own.exists() and not own.is_dir()):
+        raise CheckError(f"{own} is not a directory of its own; give another --out-dir")
+    if own.is_dir() and not (own / MARKER).is_file() and any(own.iterdir()):
+        raise CheckError(f"{own} holds files that this script did not write (no {MARKER} there); nothing was deleted "
+                         f"or run; give another --out-dir")
+
+
+def prepare_own(own):
+    """own (<out-dir>/<backend>) with MARKER and without the case directories this run writes."""
+    own.mkdir(parents=True, exist_ok=True)
+    (own / MARKER).write_text(f"written by scripts/timer_check.py, which removes {CASE_N}/ and {CASE_4N}/ here "
+                              f"before it runs again\n")
+    for case in (CASE_N, CASE_4N):
+        path = own / case
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path)
+
+
+def run_case(runner, case_dir, out):
+    """One run of OP VARIANT on case_dir into out; CheckError with its command, exit code and stderr tail if it
+    fails. Returns timing.json as a dict."""
+    command = [str(runner), "run", OP, "--variant", VARIANT, "--case", str(case_dir), "--out", str(out),
+               "--warmup", str(WARMUP), "--iters", str(ITERS)]
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=RUN_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CheckError(f"`{' '.join(command)}` did not run to its end: {error}") from error
+    if done.returncode != 0:
+        tail = "\n".join(f"    {line}" for line in done.stderr.splitlines()[-STDERR_TAIL_LINES:])
+        raise CheckError(f"`{' '.join(command)}` exited {done.returncode}\n{tail}")
+    try:
+        return json.loads((out / "timing.json").read_text())
+    except (OSError, ValueError) as error:
+        raise CheckError(f"{out / 'timing.json'} cannot be read: {error}") from error
+
+
+def check(backend, build_dir, cases, out_dir):
+    """Run both cases and return the lines to print; CheckError when the figures cannot be had."""
+    runner = runner_path(backend, build_dir)
+    if not runner.is_file():
+        raise CheckError(f"runner {runner} is missing (cmake --preset {PRESETS[backend]} && "
+                         f"cmake --build --preset {PRESETS[backend]}, or --build-dir or ${BUILD_DIR_VARIABLE})")
+    case_dirs = {case: cases / OP / case for case in (CASE_N, CASE_4N)}
+    missing = [str(path) for path in case_dirs.values() if not path.is_dir()]
+    if missing:
+        raise CheckError(f"missing cases: {', '.join(missing)} (uv run python -m ref.dump --batch 100 --batch 128 "
+                         f"--out cases, or --cases-dir or ${CASES_DIR_VARIABLE})")
+    own = out_dir / backend
+    refuse_foreign(own)
+    timings, paths = {}, {}
+    for case, case_dir in case_dirs.items():
+        available, output = device_available(backend)
+        if not available:
+            raise CheckError(f"the device is not available, so the run of {case} was not started (CONTEXT §1.7):\n"
+                             f"{output}")
+        if not timings:
+            prepare_own(own)
+        out = own / case
+        out.mkdir()
+        timings[case] = run_case(runner, case_dir, out)
+        paths[case] = out / "timing.json"
+    return report(backend, timings[CASE_N].get("timer"), paths, figures(timings))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="The timer check: three figures from op00_saxpy naive on N and 4N.")
+    parser.add_argument("backend", choices=BACKENDS, help="cuda, vk or tt")
+    parser.add_argument("--build-dir", default=None, help="the runner is DIR/bin/bk_<backend>")
+    parser.add_argument("--cases-dir", default=None, help="the cases (default: $BK_CASES_DIR, else cases/)")
+    parser.add_argument("--out-dir", default=str(DEFAULT_OUT), help="the runs' outputs (default: out/timer_check)")
+    arguments = parser.parse_args(argv)
+    try:
+        lines = check(arguments.backend, arguments.build_dir, cases_dir(arguments.cases_dir),
+                      Path(arguments.out_dir).resolve())
+    except CheckError as error:
+        print(f"timer_check: {error}", file=sys.stderr)
+        return EXIT_NOT_MEASURED
+    print("\n".join(lines))
+    return EXIT_PRINTED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

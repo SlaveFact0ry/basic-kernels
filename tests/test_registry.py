@@ -2,9 +2,10 @@
 line, "op variant kind precision determinism", is tests/conftest.py's runner contract).
 
 `list` is called once per backend per session (tests/conftest.py, fixture runner_lists); each test gets one
-backend's result by calling the function the fixture listed gives. A missing runner fails every test here (a skip
-with --allow-missing-backend); a `list` that failed or printed a line that is not "op variant kind precision
-determinism" fails them.
+backend's result by calling the function the fixture listed gives. A missing runner fails the first test here (a skip
+with --allow-missing-backend), which stands for it, and the others are deselected (tests/conftest.py,
+one_stand_in_per_module); a `list` that failed or printed a line that is not "op variant kind precision
+determinism" fails them all.
 
 For every backend: the list is sorted, names each (op, variant) once, and gives each skeleton variant its own kind;
 every op it lists is in ref/case_spec.py's OPS and has passthrough and zeros (bk_tt also passthrough_bf16) and a
