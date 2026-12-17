@@ -115,11 +115,11 @@ def test_isclose_form():
 
 def test_lookup_has_no_default():
     """A key or an (op, output) that is not in PROVISIONAL is a KeyError naming it; the tables are plain dicts."""
-    assert list(PROVISIONAL) == [("fake", "fp32", "det")]
+    assert list(PROVISIONAL) == [("fake", "fp32", "det"), ("cuda", "fp32", "det")]
     for key, table in PROVISIONAL.items():
         assert type(table) is dict, key
-    with pytest.raises(KeyError, match="cuda"):
-        lookup("cuda", "fp32", "det", "op00_saxpy", "y")
+    with pytest.raises(KeyError, match="fp64"):
+        lookup("cuda", "fp64", "det", "op00_saxpy", "y")
     with pytest.raises(KeyError, match="nondet"):
         lookup("fake", "fp32", "nondet", "op00_saxpy", "y")
     with pytest.raises(KeyError, match="'x' of op00_saxpy"):
@@ -132,6 +132,7 @@ def test_lookup_has_no_default():
         with pytest.raises(KeyError):  # names match exactly: no case folding, no stripping
             lookup(*changed)
     assert lookup("fake", "fp32", "det", "op00_saxpy", "y") is PROVISIONAL[("fake", "fp32", "det")][("op00_saxpy", "y")]
+    assert lookup("cuda", "fp32", "det", "op00_saxpy", "y") is lookup("fake", "fp32", "det", "op00_saxpy", "y")
 
 
 @pytest.mark.parametrize("key", list(PROVISIONAL), ids="/".join)
@@ -197,12 +198,12 @@ def test_an_override_never_stands_in_for_a_missing_table_entry(monkeypatch):
     there: the table's entry must exist either way (no default, CONTEXT §1.5)."""
     tol = _wider(lookup(*KEY, "op00_saxpy", "y"))
     monkeypatch.setattr(tolerances, "OVERRIDES", {KEY: {("op00_saxpy", "welford", "x"): Override(tol, "why")},
-                                                  ("cuda", "fp32", "det"): {("op00_saxpy", "welford", "y"):
+                                                  ("cuda", "fp64", "det"): {("op00_saxpy", "welford", "y"):
                                                                             Override(tol, "why")}})
     with pytest.raises(KeyError, match="'x' of op00_saxpy"):
         lookup(*KEY, "op00_saxpy", "x", variant="welford")
-    with pytest.raises(KeyError, match="cuda"):
-        lookup("cuda", "fp32", "det", "op00_saxpy", "y", variant="welford")
+    with pytest.raises(KeyError, match="fp64"):
+        lookup("cuda", "fp64", "det", "op00_saxpy", "y", variant="welford")
 
 
 def test_overrides_lists_every_override_with_the_table_entry(monkeypatch):
@@ -248,7 +249,7 @@ def test_override_problems_names_every_invalid_override():
     for op, output in (("op03_bn_fwd", "x"), ("op99", "var")):
         [problem] = problems(Override(wider, "why"), op=op, output=output)
         assert f"no entry for output {output!r} of {op}" in problem, (op, output)
-    for key in (("cuda", "fp32", "det"), ("fake", "fp32", "nondet"), ("FAKE", "fp32", "det")):
+    for key in (("cuda", "fp64", "det"), ("fake", "fp32", "nondet"), ("FAKE", "fp32", "det")):
         [problem] = problems(Override(wider, "why"), key=key)
         assert f"OVERRIDES key {key}: not a PROVISIONAL key" in problem, key
     [problem] = problems(wider)

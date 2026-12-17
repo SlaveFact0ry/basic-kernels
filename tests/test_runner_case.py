@@ -425,8 +425,8 @@ TIMING_FAILURES = {
     "iters-ms-with-timer-none": (PASSTHROUGH, "fake", "write_timing(iters_ms=[1.0])", "\"iters_ms\" is [1.0]"),
     "median-with-timer-none": (PASSTHROUGH, "fake", "write_timing(median_ms=0.0)", "\"median_ms\" is 0.0"),
     "host-wall-with-timer-none": (PASSTHROUGH, "fake", "write_timing(host_wall_ms=0)", "\"host_wall_ms\" is 0"),
-    # A kernel of bk_cuda: tests/tolerances.py has no cuda key yet, so these runs also fail on "no tolerance";
-    # the test checks the timing.json line (and test_a_device_timer_that_keeps_the_schema the absence of one).
+    # A kernel of bk_cuda or bk_vk: the test checks the timing.json line (and test_a_device_timer_that_keeps_the_schema
+    # the absence of one).
     "kernel-without-its-device-timer": (KERNEL, "cuda", "write_timing(backend='cuda')", "\"timer\" is 'none'"),
     "iters-ms-not-iters-long": (KERNEL, "cuda", "write_timing(**{**CUDA, 'iters_ms': [1.0, 2.0, 3.0]})",
                                 "\"iters_ms\" is not a list of 4"),
@@ -458,11 +458,14 @@ def test_a_timing_json_out_of_the_schema_fails(throwaway, line, backend, timing,
 @pytest.mark.parametrize("backend, timing", [("cuda", "write_timing(**CUDA)"),
                                              ("vk", "write_timing(**VK, spec={'0': 64})")])
 def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
-    """A kernel's timing.json with its backend's timer: no timing.json problem (the run fails on "no tolerance"
-    alone, as tests/tolerances.py has no key of these backends yet)."""
+    """A kernel's timing.json with its backend's timer: no timing.json problem. The run passes where
+    tests/tolerances.py has the backend's key (cuda), and fails on "no tolerance" alone where it has none yet (vk)."""
     judge, rc = throwaway(f"{DEVICE_TIMINGS}\nwrite_outputs()\n{timing}", KERNEL, backend)
-    problems = failure(judge, rc).split("\n`")[0].splitlines()
-    assert problems and all(": no tolerance: tests/tolerances.py: no PROVISIONAL key" in line for line in problems)
+    if (backend, "fp32", "det") in tolerances.PROVISIONAL:
+        assert outcome(judge.check, rc) == ("passed", "")
+    else:
+        problems = failure(judge, rc).split("\n`")[0].splitlines()
+        assert problems and all(": no tolerance: tests/tolerances.py: no PROVISIONAL key" in line for line in problems)
 
 
 # --- the case manifest and the stand-ins -----------------------------------------------------------------
@@ -1400,7 +1403,7 @@ def test_the_overrides_section_lists_each_override_its_use_and_what_it_admits(co
     monkeypatch.setattr(tolerances, "OVERRIDES", {
         FAKE_KEY: {(OP, "loose", "dx"): LOOSE_DX, (OP, "loose", "loss"): other, (OP, "atomic", "dx"): other,
                    (OP, "unlisted", "dx"): other, ("op03_bn_fwd", "welford", "var"): welford},
-        ("cuda", "fp32", "det"): {(OP, "loose", "dx"): LOOSE_DX}})
+        ("cuda", "fp64", "det"): {(OP, "loose", "dx"): LOOSE_DX}})  # a key without a table
     config = summary_config(conftest_module, "fake", f"{LOOSE}\n{OP} atomic kernel fp32 nondet\n")
     report = conftest_module.OverrideReport(config.stash[conftest_module.RECORD])
     # In the order the candidate test might report them; the summary lists the must-fail ones first. The roles
@@ -1446,7 +1449,7 @@ def test_the_overrides_section_lists_each_override_its_use_and_what_it_admits(co
         "    admits (not detectable under the table): one-pass variance, pairwise sums on benign_b100 (var, ratio "
         "0.3)",
         "    admits (a correct computation the table rejects): Welford, sequential on stress_b100 (var, ratio 0.2)",
-        "(cuda, fp32, det) op02_softmax_ce variant loose, output dx: isclose(rtol=0.0001, atol=1e-05) against fp32 "
+        "(cuda, fp64, det) op02_softmax_ce variant loose, output dx: isclose(rtol=0.0001, atol=1e-05) against fp32 "
         "in place of no table entry",
         "    reason: fabricated: a correct but less accurate dx",
         "    listed: backend not requested",

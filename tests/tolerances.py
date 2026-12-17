@@ -215,6 +215,12 @@ PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # negative tests look up the runner's own key; it names FP32, the float32 table the fp32 backend keys will
     # name as well, so no value here is the fake runner's own.
     ("fake", "fp32", "det"): FP32,
+    # bk_cuda's deterministic float32 kernels. The owner accepted FP32, the fake key's table above, as the provisional
+    # table of float32 kernels whatever their order of summation, so this key names the same table object and none
+    # of its values is CUDA's own. An entry that a CUDA kernel shows to need another value is changed under the
+    # revision rule above, with its own basis; a key whose values differ from FP32 needs a derivation of its own that
+    # tests/test_tolerances.py covers.
+    ("cuda", "fp32", "det"): FP32,
 }
 
 # Per-variant overrides: {runner key: {(op, variant, output): Override(tol, reason)}}, a limit in place of the

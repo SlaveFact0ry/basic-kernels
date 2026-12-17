@@ -12,6 +12,7 @@ harness's own (tests/test_runner_case.py with --backends=fake).
 """
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -329,6 +330,29 @@ def replace_with_directory(file):
     return corrupt
 
 
+def replace_with_fifo(file):
+    """file replaced by a FIFO that no process writes: opening it for reading would block."""
+    def corrupt(case_dir):
+        (case_dir / file).unlink()
+        os.mkfifo(case_dir / file)
+    return corrupt
+
+
+def replace_with_link(file, target):
+    def corrupt(case_dir):
+        (case_dir / file).unlink()
+        (case_dir / file).symlink_to(target)
+    return corrupt
+
+
+def rewrite_manifest(change):
+    """The manifest's text replaced by change(text) as bytes."""
+    def corrupt(case_dir):
+        path = case_dir / "manifest.json"
+        path.write_bytes(change(path.read_text()))
+    return corrupt
+
+
 def rename_tensor(section, old, new):
     def edit(manifest):
         manifest[section] = {new if name == old else name: entry for name, entry in manifest[section].items()}
@@ -349,10 +373,12 @@ def both(*corruptions):
     return corrupt
 
 
-def bad(corrupt, where="manifest.json", case=SOFTMAX, zeros=True):
+def bad(corrupt, where="manifest.json", case=SOFTMAX, zeros=True, says=""):
     """A corruption of a copy of case; where: the file the error line names (manifest.json for a manifest
-    rule, so the manifest still names its outputs otherwise); zeros: whether zeros must reject it too."""
-    return {"corrupt": corrupt, "where": where, "case": case, "zeros": zeros}
+    rule, so the manifest still names its outputs otherwise); zeros: whether zeros must reject it too; says: text
+    the error line must hold after the file's name, where the reason matters (a FIFO or a device must be refused
+    for what it is, not for what reading it gives)."""
+    return {"corrupt": corrupt, "where": where, "case": case, "zeros": zeros, "says": says}
 
 
 def set_input(name, **values):
@@ -374,7 +400,23 @@ def set_param(**values):
 BAD_CASES = {
     # The manifest: CONTEXT §6's keys, values, tensor entries, shapes.
     "missing-manifest": bad(delete("manifest.json")),
+    "manifest-is-a-directory": bad(replace_with_directory("manifest.json"), says="Is a directory"),
+    "manifest-is-a-fifo": bad(replace_with_fifo("manifest.json"), says="not a regular file"),
+    "manifest-is-a-character-device": bad(replace_with_link("manifest.json", "/dev/zero"), says="not a regular file"),
+    "manifest-over-1-mib": bad(rewrite_manifest(lambda text: (text + " " * 2**20).encode())),
     "not-json": bad(write_manifest("{")),
+    # UTF-8 without a byte order mark, as the dump writes it (Python's json would take the others from bytes).
+    "manifest-utf-8-bom": bad(rewrite_manifest(lambda text: text.encode("utf-8-sig"))),
+    "manifest-utf-16-bom": bad(rewrite_manifest(lambda text: text.encode("utf-16"))),
+    "manifest-utf-16-no-bom": bad(rewrite_manifest(lambda text: text.encode("utf-16-le"))),
+    # A repeated key would make the manifest mean what its last occurrence says, unseen by a reader.
+    "repeated-key": bad(rewrite_manifest(lambda text: ('{"seed": 1, ' + text.lstrip()[1:]).encode())),
+    "repeated-key-in-an-entry": bad(rewrite_manifest(
+        lambda text: text.replace('"file": "x.npy"', '"file": "x.npy", "file": "x.npy"', 1).encode())),
+    "unpaired-surrogate": bad(set_key(ref_commit="\ud800")),  # no UTF-8 form
+    # Python's json refuses an integer of more than 4300 digits (written as text: json.dumps refuses it too).
+    "seed-of-a-million-digits": bad(rewrite_manifest(
+        lambda text: text.replace('"seed": 0', '"seed": 1' + "0" * 10**6, 1).encode())),
     "json-nested-too-deeply": bad(write_manifest("[" * 100000 + "]" * 100000)),
     "not-an-object": bad(write_manifest("[]")),
     "unknown-key": bad(set_key(extra=1)),
@@ -417,6 +459,9 @@ BAD_CASES = {
     # The input files: every non-stub variant checks them.
     "missing-input-file": bad(delete("t.npy"), where="t.npy"),
     "input-is-a-directory": bad(replace_with_directory("t.npy"), where="t.npy"),
+    "input-is-a-fifo": bad(replace_with_fifo("t.npy"), where="t.npy", says="not a regular file"),
+    "input-is-a-character-device": bad(replace_with_link("t.npy", "/dev/zero"), where="t.npy",
+                                       says="not a regular file"),
     "input-file-shape": bad(resave("x.npy", lambda a: a[:, :9]), where="x.npy"),
     "manifest-input-shape": bad(set_input("x", shape=[10, 100]), where="x.npy"),
     "input-file-dtype": bad(resave("t.npy", lambda a: a.astype("<i8")), where="t.npy"),
@@ -427,6 +472,8 @@ BAD_CASES = {
     "input-not-npy": bad(overwrite("x.npy", b"not an npy file"), where="x.npy"),
     # The fp32 expected files: only passthrough reads them (test_zeros_reads_no_expected_output_file).
     "missing-fp32-file": bad(delete("dx.f32.npy"), where="dx.f32.npy", zeros=False),
+    "fp32-file-is-a-fifo": bad(replace_with_fifo("dx.f32.npy"), where="dx.f32.npy", zeros=False,
+                               says="not a regular file"),
     "fp32-file-shape": bad(resave("dx.f32.npy", lambda a: a[:, :9]), where="dx.f32.npy", zeros=False),
     "fp32-file-dtype": bad(resave("dx.f32.npy", lambda a: a.astype("<f8")), where="dx.f32.npy", zeros=False),
 }
@@ -445,7 +492,7 @@ def test_a_bad_case_exits_1_and_leaves_no_output_of_an_earlier_run(tmp_path, spe
         (out / name).write_text("earlier")
     spec["corrupt"](case_dir)
     line = assert_error(run_case(op, variant, case_dir, out), one_line=True)
-    assert f"{case_dir.name}/{spec['where']}:" in line
+    assert f"{case_dir.name}/{spec['where']}: {spec['says']}" in line
     left = names(out)
     assert "timing.json" not in left and "notes.txt" in left
     if spec["where"] != "manifest.json":  # the manifest named the outputs: none of them is left
@@ -481,7 +528,7 @@ OVERSIZED = {
     "shape-dimension-of-4000-digits": (set_expected("dx", shape=[10**4000]), "more than"),
     "seed-of-4000-digits": (set_key(seed=-10**4000), '"seed"'),
     "long-unknown-key": (set_key(**{"k" * 10**6: 1}), "unknown keys"),
-    "many-unknown-keys": (set_key(**{f"k{i}": i for i in range(100000)}), "unknown keys"),
+    "many-unknown-keys": (set_key(**{f"k{i}": i for i in range(50000)}), "unknown keys"),  # within 1 MiB
     "long-invalid-name": (rename_tensor("inputs", "x", "-" * 10**6), "not letters"),
     "long-op": (set_key(op="o" * 10**6), '"op"'),
     "long-layout": (set_key(layout="N" * 10**6), '"layout"'),
@@ -589,11 +636,13 @@ def test_an_unusable_out_directory_is_a_one_line_error_that_changes_nothing(case
 
 
 def test_out_of_memory_is_a_one_line_error(tmp_path):
-    """zeros of 2**30 elements (within the runner's shape limits, 4 GiB) under a 2 GiB address-space
-    limit: the allocation fails."""
+    """zeros with 2**30 elements in all the case's tensors (within the runner's limits; dx about 4 GiB) under a
+    2 GiB address-space limit: the allocation fails."""
     resource = pytest.importorskip("resource")
     case_dir, out = copy_case(tmp_path, *SOFTMAX), tmp_path / "out"
-    set_expected("dx", shape=[2**30])(case_dir)
+    others = sum(math.prod(entry["shape"]) for section in ("inputs", "expected")
+                 for name, entry in manifest_of(case_dir)[section].items() if name != "dx")
+    set_expected("dx", shape=[2**30 - others])(case_dir)
     limit = 2 * 2**30
 
     def limit_memory():

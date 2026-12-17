@@ -27,7 +27,8 @@ cmake --build --preset <preset>
 ```
 
 Runners are written to `build/<preset>/bin/`. Machine-specific paths come from environment variables or CMake cache
-variables (for example `TT_METAL_HOME` for the `tt` preset), never from committed files.
+variables (for example `TT_METAL_HOME` for the `tt` preset), never from committed files. After a build,
+`ctest --preset cuda` runs the CUDA runner's start-up checks of its registry; they use no GPU.
 
 ## CPU-only checks
 

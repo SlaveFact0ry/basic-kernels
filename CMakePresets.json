@@ -90,5 +90,14 @@
       "name": "all",
       "configurePreset": "all"
     }
+  ],
+  "testPresets": [
+    {
+      "name": "cuda",
+      "configurePreset": "cuda",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
   ]
 }

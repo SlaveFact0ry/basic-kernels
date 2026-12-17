@@ -43,23 +43,28 @@ A run that is not a stub, in this order:
    "fake", op, variant, case (the manifest's), timer "none", warmup (the --warmup given), iters_ms [],
    median_ms null, host_wall_ms null (a kind without an iteration loop measures no time).
 
-The manifest check rejects: a manifest.json that is missing or not a JSON object (also JSON nested too
-deeply to parse); keys other than exactly CONTEXT §6's eight (a missing key and an unknown key are both
+The manifest check rejects: a manifest.json that is missing, not a regular file (a FIFO or a device, which
+would make reading block or never end), larger than MANIFEST_BYTES_LIMIT, not UTF-8 (UTF-16 and a byte order mark
+included, which json.loads would take from bytes), not JSON or not a JSON object (also JSON nested too deeply to
+parse, a key repeated in an object, a string with an unpaired surrogate, an integer of more than 4300 digits:
+Python's own limit); keys other than exactly CONTEXT §6's eight (a missing key and an unknown key are both
 errors); "op" other than the op run; "case" not a non-empty string, "seed" not a non-negative int,
 "ref_commit" not a string, "layout" not NCHW; "inputs" or "expected" not an object, an entry whose keys
 are not exactly {file, dtype, shape} or {fp64, fp32, shape}, a tensor name not of letters, digits and _,
 a file (file, fp64, fp32) not a bare file name (no directory part, not "." or "..", no NUL), a dtype
 other than float32 or int32, a shape not a list of non-negative ints (a bool or a float is not an int),
 a shape beyond SHAPE_LIMITS; an empty "expected"; an in-place tensor (a name in both inputs and
-expected, CONTEXT §6) whose input is not float32 or whose two shapes differ; "params" not an object of
-finite numbers (a bool is not a number). An .npy file is rejected if it is missing, not .npy
-format 1.0 (what the dump writes and the runners read), stored in Fortran order, of another shape or
-dtype than the manifest says ("<f4" for float32 and the fp32 files, "<i4" for int32), or of another size
-than its header implies.
+expected, CONTEXT §6) whose input is not float32 or whose two shapes differ; tensors of more than
+CASE_ELEMENTS_LIMIT elements in all; "params" not an object of finite numbers (a bool is not a number). An .npy
+file is rejected if it is missing, not a regular file, not .npy format 1.0 (what the dump writes and the runners
+read), stored in Fortran order, of another shape or dtype than the manifest says ("<f4" for float32 and the fp32
+files, "<i4" for int32), or of another size than its header implies. These are the C++ runners' rules as well
+(tests/test_runner_bad_cases.py holds both to them); where those are stricter, that module's STRICTER says so.
 
 Exit codes (CONTEXT §7): 0 success, every output written; 2 not implemented, with the sentinel as
-the last line of stderr; 1 everything else: a usage error (also --iters < 1, --warmup < 0, --spec, which
-only bk_vk accepts, and --selftest, planned for the C++ runners only), a pair that is not
+the last line of stderr; 1 everything else: a usage error (also --iters < 1, --warmup < 0, an empty op, --variant,
+--case or --out (an empty --out would name the current directory), --spec, which only bk_vk accepts, and
+--selftest, planned for the C++ runners only), a pair that is not
 registered, --out naming the case directory, a manifest or .npy check that fails, an error reading the
 case or writing the outputs, running out of memory. Every error is one line "fake_runner: error:
 <reason>" as the last line of stderr (a usage error prints the usage before it), of bounded length
@@ -77,6 +82,7 @@ import math
 import os
 import re
 import reprlib
+import stat
 import sys
 from pathlib import Path
 
@@ -118,6 +124,12 @@ NAME = re.compile(r"[A-Za-z0-9_]+")
 # tensor, 4 GiB as float32: about 10 times the larger case ref/case_spec.py suggests for performance
 # measurements (512 x 64 x 56 x 56), and 256 times the largest dumped tensor (saxpy n4x, 2**22).
 SHAPE_LIMITS = {"rank": 32, "elements": 2**30}
+# At most 2**30 elements in all the tensors of a case (inputs and expected outputs), 4 GiB as float32: about ten
+# tensors of the performance case ref/case_spec.py gives as an example, (512, 64, 56, 56); the C++ runners' limit,
+# which bounds their device buffers, host memory and output files.
+CASE_ELEMENTS_LIMIT = 2**30
+# The manifests are a few hundred bytes; a larger file is refused before it is read and parsed.
+MANIFEST_BYTES_LIMIT = 2**20
 
 # An error message is one line, however large the values a manifest or the command line holds: every value
 # it quotes is shortened (_show), and the line is cut after MAX_MESSAGE characters (_one_line), which also
@@ -216,16 +228,65 @@ def _tensors(where, manifest, section, keys):
     return entries
 
 
+def regular_file(path):
+    """os.stat(path), which must be a regular file (a symbolic link is followed); RunnerError otherwise. Opening a
+    FIFO without a writer would block, and reading a device need not end. The check comes before the file is
+    opened, so a file replaced in between is not caught; that race does not matter for a test double, and the C++
+    runners open without blocking and check what they opened."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        raise RunnerError(f"{path}: missing") from None
+    except OSError as error:
+        raise RunnerError(f"{path}: {error.strerror or error}") from None
+    if stat.S_ISDIR(info.st_mode):
+        raise RunnerError(f"{path}: Is a directory")
+    if not stat.S_ISREG(info.st_mode):
+        raise RunnerError(f"{path}: not a regular file")
+    return info
+
+
+def _no_repeated_key(pairs):
+    """object_pairs_hook of json.loads: a key repeated in an object is an error (json keeps the last)."""
+    keys = set()
+    for key, _ in pairs:
+        if key in keys:
+            raise ValueError(f"key {_show(key)} repeated in an object")
+        keys.add(key)
+    return dict(pairs)
+
+
+def _check_strings(value):
+    """ValueError for a string with an unpaired surrogate (a \\u escape of half a pair), which has no UTF-8 form;
+    without recursion, so that any depth json.loads read is walked."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            item.encode("utf-8")  # UnicodeEncodeError, a ValueError
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item)
+            stack.extend(item.values())
+
+
 def read_manifest(case_dir, op):
     """The case's manifest as a dict, checked as the module docstring says."""
     where = case_dir / MANIFEST_FILE
+    size = regular_file(where).st_size
+    if size > MANIFEST_BYTES_LIMIT:
+        raise RunnerError(f"{where}: {size} bytes, more than the limit of {MANIFEST_BYTES_LIMIT}")
     try:
-        manifest = json.loads(where.read_bytes())
-    except FileNotFoundError:
-        raise RunnerError(f"{where}: missing") from None
+        data = where.read_bytes()
     except OSError as error:
         raise RunnerError(f"{where}: {error.strerror or error}") from None
-    except ValueError as error:
+    try:
+        # UTF-8, as the dump writes it: json.loads(bytes) would also take UTF-16 and UTF-32 and a byte order mark,
+        # and json.loads(str) refuses a leading byte order mark.
+        manifest = json.loads(data.decode("utf-8"), object_pairs_hook=_no_repeated_key)
+        _check_strings(manifest)
+    except ValueError as error:  # UnicodeDecodeError and UnicodeEncodeError included
         raise RunnerError(f"{where}: not JSON ({error})") from None
     except RecursionError:
         raise RunnerError(f"{where}: JSON nested too deeply to parse") from None
@@ -267,6 +328,11 @@ def read_manifest(case_dir, op):
             raise RunnerError(f"{where}: in-place tensor {_show(name)} is input {inputs[name]['dtype']} "
                               f"{_show(inputs[name]['shape'])} and output float32 {_show(entry['shape'])}")
 
+    elements = sum(math.prod(entry["shape"]) for entry in [*inputs.values(), *expected.values()])
+    if elements > CASE_ELEMENTS_LIMIT:
+        raise RunnerError(f"{where}: the tensors have {elements} elements in all, more than the runner's limit of "
+                          f"{CASE_ELEMENTS_LIMIT}")
+
     params = manifest["params"]
     if not isinstance(params, dict):
         raise RunnerError(f'{where}: "params" is not an object')
@@ -278,7 +344,8 @@ def read_manifest(case_dir, op):
 
 def check_npy(path, shape, dtype):
     """Check that path is an .npy file of format 1.0, in C order, holding an array of shape and dtype, of
-    the size its header implies."""
+    the size its header implies; path must be a regular file."""
+    regular_file(path)
     try:
         with open(path, "rb") as file:
             version = np.lib.format.read_magic(file)
@@ -363,6 +430,9 @@ def main(argv=None):
             print(f"{key}: {value}")
         return 0
 
+    for name, value in (("<op>", args.op), ("--variant", args.variant), ("--case", args.case), ("--out", args.out)):
+        if value == "":  # an empty --out or --case would name the current directory
+            run_parser.error(f"{name} is empty")
     if args.spec is not None:
         run_parser.error("--spec is accepted only by bk_vk")
     if args.iters < 1:

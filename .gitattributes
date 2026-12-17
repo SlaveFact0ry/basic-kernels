@@ -6,3 +6,7 @@
 #   `git diff --check` leave the upstream trailing whitespace alone.
 ref/dlfs/*.py -text -whitespace
 ref/dlfs_upstream.diff -text -whitespace
+# The vendored cnpy files, byte for byte as upstream has them (third_party/cnpy/README.md).
+third_party/cnpy/cnpy.h -text -whitespace
+third_party/cnpy/cnpy.cpp -text -whitespace
+third_party/cnpy/LICENSE -text -whitespace

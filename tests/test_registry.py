@@ -11,7 +11,16 @@ every op it lists is in ref/case_spec.py's OPS and has passthrough and zeros (bk
 stub or a kernel, every kernel with a tolerance entry for each output of its op. For the C++ runners, the ops
 listed are exactly the ops OPS gives the backend. The fake runner builds its list from OPS, so that comparison is
 left out for it (it would compare OPS with itself); the other assertions apply to it as to every runner.
+
+The C++ runners take their ops from common/include/bk/ops.def. test_ops_def_is_the_op_table reads that file and
+compares it with OPS in every session, so that an op or a backend missing from it is found also for a backend whose
+runner is not built (and in the CPU-only sessions).
 """
+
+import re
+from pathlib import Path
+
+import pytest
 
 from ref.case_spec import BACKENDS as CPP_BACKENDS
 from ref.case_spec import OPS
@@ -20,6 +29,55 @@ from tests.tolerances import lookup
 SKELETON = {"passthrough", "zeros"}  # every op of every runner
 SKELETON_TT = SKELETON | {"passthrough_bf16"}
 RESERVED = {"stub", "passthrough", "passthrough_bf16", "zeros"}  # variant names of the kinds of the same name
+
+OPS_DEF = Path(__file__).resolve().parents[1] / "common" / "include" / "bk" / "ops.def"
+OPS_DEF_BITS = {"kCuda": "cuda", "kVk": "vk", "kTt": "tt"}  # the backend bits of ops.def (common/include/bk/registry.h)
+OPS_DEF_LINE = re.compile(r"BK_OP\((\w+), (\w+(?: \| \w+)*)\)")
+
+
+def read_ops_def(text):
+    """[(op, backends)] of ops.def's text, in its order; ValueError naming the first line that is neither a comment,
+    blank, nor "BK_OP(<op>, <bit> | ...)" with known bits, each at most once."""
+    found = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("//"):
+            continue
+        match = OPS_DEF_LINE.fullmatch(line)
+        bits = match.group(2).split(" | ") if match else []
+        if not match or not set(bits) <= set(OPS_DEF_BITS) or len(set(bits)) != len(bits):
+            raise ValueError(f"ops.def line {number} {line!r} is not 'BK_OP(<op>, <bits>)' with <bits> some of "
+                             f"{', '.join(OPS_DEF_BITS)} joined by ' | ', or a // comment")
+        found.append((match.group(1), frozenset(OPS_DEF_BITS[bit] for bit in bits)))
+    return found
+
+
+def test_ops_def_is_the_op_table():
+    """common/include/bk/ops.def names every op of OPS once, each with the backends OPS gives it, and nothing else."""
+    rows = read_ops_def(OPS_DEF.read_text())
+    names = [op for op, _ in rows]
+    repeated = sorted({op for op in names if names.count(op) > 1})
+    assert not repeated, f"ops.def lists more than once: {repeated}"
+    found = dict(rows)
+    wanted = {op: frozenset(spec.backends) for op, spec in OPS.items()}
+    assert found.keys() == wanted.keys(), (f"not in ops.def: {sorted(wanted.keys() - found.keys())}, "
+                                           f"not in OPS: {sorted(found.keys() - wanted.keys())}")
+    differ = {op: (sorted(found[op]), sorted(wanted[op])) for op in wanted if found[op] != wanted[op]}
+    assert not differ, f"backends in ops.def and in OPS differ: {differ}"
+
+
+def test_read_ops_def_takes_the_lines_of_its_format():
+    text = "// a comment\n\nBK_OP(op_a, kCuda | kVk | kTt)\nBK_OP(op_b, kVk)\n"
+    assert read_ops_def(text) == [("op_a", frozenset({"cuda", "vk", "tt"})), ("op_b", frozenset({"vk"}))]
+
+
+@pytest.mark.parametrize("line", ["BK_OP(op_a, kCuda|kVk)", "BK_OP(op_a, kCuda | kMetal)", "BK_OP(op_a, kCuda | kCuda)",
+                                  "BK_OP(op_a)", " BK_OP(op_a, kCuda)", "BK_OP(op_a, kCuda) // tail",
+                                  "/* BK_OP(op_a, kCuda) */", "#define X"])
+def test_read_ops_def_refuses_any_other_line(line):
+    """Any other line is an error, so that an op cannot drop out of test_ops_def_is_the_op_table by a line the reader
+    skips."""
+    with pytest.raises(ValueError, match="ops.def line 2 "):
+        read_ops_def(f"BK_OP(op_b, kVk)\n{line}\n")
 
 
 def _variants(rows):

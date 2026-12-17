@@ -20,3 +20,7 @@ trim_trailing_whitespace = false
 # The approved diff of those copies quotes upstream lines, trailing whitespace included.
 [ref/dlfs_upstream.diff]
 trim_trailing_whitespace = false
+
+# The vendored cnpy files keep the upstream text byte for byte (third_party/cnpy/README.md).
+[third_party/cnpy/{cnpy.h,cnpy.cpp,LICENSE}]
+trim_trailing_whitespace = false

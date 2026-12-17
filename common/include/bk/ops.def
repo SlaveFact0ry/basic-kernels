@@ -1,0 +1,25 @@
+// The ops of the runners and the backends each one runs on (CONTEXT §5): the C++ side of ref/case_spec.py's OPS,
+// which must name the same ops with the same backends (tests/test_registry.py compares the two files).
+//
+// One line per op:  BK_OP(<op>, <backends>)  with <backends> some of kCuda, kVk, kTt joined by " | ".
+// Comments are whole lines starting with //; tests/test_registry.py reads this file line by line.
+//
+// Each runner registers passthrough and zeros for every op of its backend, and stub for every such op that has no
+// registered kernel (common/src/registry.cpp). Include this file with BK_OP defined.
+
+BK_OP(op00_saxpy, kCuda | kVk | kTt)
+BK_OP(op01_relu_fwd, kCuda | kVk | kTt)
+BK_OP(op01_relu_bwd, kCuda | kVk | kTt)
+BK_OP(op01_adam, kCuda | kVk | kTt)
+BK_OP(op02_softmax_ce, kCuda | kVk | kTt)
+BK_OP(op03_bn_fwd, kCuda | kVk | kTt)
+BK_OP(op03_bn_bwd, kCuda | kVk | kTt)
+BK_OP(op03_bias_grad, kCuda | kVk | kTt)
+BK_OP(op04_gemm_tn, kCuda | kVk | kTt)
+BK_OP(op04_gemm_nt, kCuda | kVk | kTt)
+BK_OP(op05_im2col, kCuda | kVk | kTt)
+BK_OP(op05_col2im, kCuda | kVk)
+BK_OP(int_gemm_nn, kCuda | kVk | kTt)
+BK_OP(int_maxpool_fwd, kCuda | kVk | kTt)
+BK_OP(int_maxpool_bwd, kCuda | kVk | kTt)
+BK_OP(int_bias_add, kCuda | kVk | kTt)
