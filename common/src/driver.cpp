@@ -73,7 +73,8 @@ double median(std::vector<double> values) {
 // host wall clock: LaunchChecks). The device timer times the op body alone, and the host wall clock the same span
 // from the host, device wait included (CONTEXT §7); each is the median over the timed iterations. --selftest skip-op
 // leaves the body out, so nothing is timed, timing keeps timer "none", and the guards are checked once, after the
-// last reset. Returns the outputs to write, or nullopt when prepare or the body is not implemented.
+// last reset. Then the inputs are checked, once (LaunchChecks::check_inputs). Returns the outputs to write, or
+// nullopt when prepare or the body is not implemented.
 std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Variant& variant,
                                   const std::vector<HostTensor>& inputs, const RunArgs& args, const Runner& runner,
                                   Timing& timing) {
@@ -98,7 +99,9 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
   }
   if (skip_op) {
     checks.after_reset(*device);
+    checks.check_inputs(*device, inputs, "after the last reset (--selftest skip-op runs no launch)");
   } else {
+    checks.check_inputs(*device, inputs, "after launch " + std::to_string(count) + ", the last");
     timing.timer = runner.device_timer;
     timing.median_ms = median(timing.iters_ms);
     timing.host_wall_ms = median(wall_ms);

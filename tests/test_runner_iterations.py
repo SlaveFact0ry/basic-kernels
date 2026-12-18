@@ -52,6 +52,15 @@ that it lists no kernel and refuses --selftest (iteration_command).
   (the comparison never sees the output); one element read one past the end or one before the start of x fails the
   comparison as not finite. op00_saxpy without its bound check passes on n1x (a whole number of blocks) and ends
   with exit 1 on a size that leaves a partial block, by the guard of y.
+- The inputs, once after the last launch (after the last reset under skip-op): a kernel that gives the right output
+  of op01_relu_fwd (|x| on cases with no negative x) and stores -|x[0]| into its input x, in every launch (also in a
+  run of a single launch, where no determinism check can see it), in launch 2 alone, or in prepare alone, ends the run
+  with exit 1 and one line naming x, element [0] and both bit patterns, and writes nothing; so does +0.0 made -0.0
+  (bytes, not values, are compared), and 1 added to g, op01_adam's second input. The same kernel without the store
+  passes, and so does one that puts the bytes back in launch 3 (the check compares the state after the last launch,
+  a known limit). A store into an in-place tensor is not an input overwrite: op00_saxpy naive (y) and an op01_adam
+  variant that adds 1 to p, m and v in every launch exit 0. Under --selftest skip-op bk_cuda's prepare still stores
+  and the run ends after the last reset; bk_vk's priming run is left out, so nothing stores.
 - Several operations in one launch: a cudaMemsetAsync zero-fill then a kernel that accumulates into the output passes,
   and the same kernel without the zero-fill fails as not finite (the poison); op00_saxpy as two kernels through a
   scratch buffer passes.
@@ -776,6 +785,135 @@ def test_saxpy_without_its_bound_check_ends_the_run_by_the_guard(listed, harness
                         r"in-place tensor 'y' \(1031 elements\) changed, a write out of range: index 1031 holds "
                         r"0x[0-9a-f]{8}, not the marker 0x7fc5a001; 249 of its 4096 elements changed", lines[0]), \
         describe(done)
+
+
+# --- the inputs: the check after the last launch ------------------------------------------------------------------
+
+
+def store_case(root, first):
+    """root/op01_relu_fwd/first_<first>: the positive case's kind of x (no negative element) with x[0] = first, and
+    out = x expected: the result of the input_store variants, which write |x| and store -|x[0]| into x."""
+    x = (np.abs(np.random.default_rng(POSITIVE).standard_normal(POSITIVE)) + 0.5).astype(np.float32)
+    x[0] = first
+    return write_case(root, RELU, f"first_{first}".replace(".", "_"), {"x": x}, {"out": [POSITIVE]}, {},
+                      values={"out": (x, x.astype(np.float64))})
+
+
+def element_text(value):
+    """A float32 element as the runner's messages print it: its bits and its value, "%.9g"."""
+    value = np.float32(value)
+    return f"{int(value.view(np.uint32)):#010x} ({float(value):.9g})"
+
+
+def input_message(found, op, variant, when, name, index, now, uploaded):
+    return (f"bk_{found.backend}: error: {op} {variant}: {when}: input '{name}' differs from its uploaded values, but "
+            f"only an in-place tensor (one in the manifest's inputs and expected) may be written: first at element "
+            f"{index} (flat index 0), {element_text(now)} now, {element_text(uploaded)} uploaded")
+
+
+ONE_LAUNCH, THREE_LAUNCHES = ("--warmup", "0", "--iters", "1"), ("--warmup", "1", "--iters", "2")
+# key: (variant, x[0] of the case, the run's options, its last launch)
+INPUT_STORES = {
+    "every-launch": ("input_store_every_launch", 1.5, THREE_LAUNCHES, 3),
+    "every-launch-one-launch": ("input_store_every_launch", 1.5, ONE_LAUNCH, 1),
+    "in-launch-2": ("input_store_in_launch_2", 1.5, THREE_LAUNCHES, 3),
+    "in-prepare": ("input_store_in_prepare", 1.5, THREE_LAUNCHES, 3),
+    "positive-zero-made-negative": ("input_store_every_launch", 0.0, THREE_LAUNCHES, 3),
+}
+
+
+@pytest.mark.parametrize("key", INPUT_STORES)
+def test_a_store_into_an_input_ends_the_run(listed, tmp_path, key):
+    """The input_store variants give the right output in every launch (|x| reads -|x[0]| back as x[0]) and store
+    -|x[0]| into x: after the last launch the run ends with exit 1 and one line naming x, its element [0] and both bit
+    patterns, and writes nothing. +0.0 made -0.0 is a store too: bytes, not values, are compared."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    variant, first, options, last = INPUT_STORES[key]
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, variant, store_case(tmp_path / "cases", first), out, *options)
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == input_message(found, RELU, variant, f"after launch {last}, the last", "x", "[0]",
+                                     -np.float32(first), first), describe(done)
+    assert not out.exists()
+
+
+def test_a_store_into_a_second_input_is_named(listed, tmp_path):
+    """input_store_into_g adds 1 to g[0, 0], op01_adam's second input and one that is not in place, in every launch
+    (bk_vk: every run, the priming run included), and leaves p, m and v as restored: the run ends naming g."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    case = adam_case(tmp_path / "cases")
+    g = np.load(case / "g.npy")
+    now = g[0, 0]
+    for _ in range(3 + (found.backend == "vk")):
+        now = np.float32(now + np.float32(1))
+    out = tmp_path / "out"
+    done = run(check_command(found), "op01_adam", "input_store_into_g", case, out, *THREE_LAUNCHES)
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == input_message(found, "op01_adam", "input_store_into_g", "after launch 3, the last", "g",
+                                     "[0, 0]", now, g[0, 0]), describe(done)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("variant", ["input_store_none", "input_store_and_back"])
+def test_without_a_store_at_the_end_the_run_passes(listed, harness, tmp_path, variant):
+    """input_store_none, the same kernel without the store, passes. input_store_and_back stores -|x[0]| in launch 2
+    and |x[0]| back in launch 3, the last of the run: x holds its uploaded bytes again, and the run passes. That is a
+    known limit, not a rule: the check compares the inputs after the last launch, not after every launch."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    assert kernel_outcome(found, harness, tmp_path, RELU, variant, store_case(tmp_path / "cases", 1.5)) == (
+        "passed", "")
+
+
+@pytest.mark.parametrize("op", [SAXPY, "op01_adam"])
+def test_a_store_into_an_in_place_tensor_is_not_an_input_overwrite(listed, tmp_path, op):
+    """An in-place tensor is written on purpose and judged by the comparison of its output, not by the check of the
+    inputs: op00_saxpy naive (y in place) on n1x exits 0, and so does add_one_in_place_every_launch, which adds 1 to
+    p, m and v of op01_adam in every launch; its outputs are its inputs with element [0, 0] plus 1."""
+    found = listed()
+    command = iteration_command(found, tmp_path)
+    if command is None:
+        return
+    if op == SAXPY:
+        saxpy_naive(found)
+        done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), tmp_path / "saxpy", *THREE_LAUNCHES)
+        assert done.returncode == 0 and done.stderr == "", describe(done)
+        return
+    case, out = adam_case(tmp_path / "cases"), tmp_path / "adam"
+    done = run(check_command(found), op, "add_one_in_place_every_launch", case, out, *THREE_LAUNCHES)
+    assert done.returncode == 0 and done.stderr == "", describe(done)
+    for name in ("p", "m", "v"):
+        expected = np.load(case / f"{name}.npy")
+        expected[0, 0] += np.float32(1)
+        assert np.load(out / f"{name}.npy").tobytes() == expected.tobytes(), name
+
+
+def test_skip_op_checks_the_inputs_after_the_last_reset(listed, tmp_path):
+    """Under --selftest skip-op the inputs are checked after the last reset. bk_cuda runs prepare, where
+    input_store_in_prepare stores -|x[0]|: exit 1, naming the reset. bk_vk's prepare is the priming run, which skip-op
+    leaves out with the op body: nothing stores, and the run exits 0."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, "input_store_in_prepare", store_case(tmp_path / "cases", 1.5), out,
+               *THREE_LAUNCHES, "--selftest", "skip-op")
+    if found.backend == "vk":
+        assert done.returncode == 0 and done.stderr == "", describe(done)
+        return
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == input_message(found, RELU, "input_store_in_prepare",
+                                     "after the last reset (--selftest skip-op runs no launch)", "x", "[0]",
+                                     np.float32(-1.5), np.float32(1.5)), describe(done)
+    assert not out.exists()
 
 
 # --- several operations in one launch ------------------------------------------------------------------------------

@@ -1,9 +1,9 @@
 // Kernel variants that probe the iteration path or break its contract on purpose, for the harness's tests of that
 // path (tests/test_runner_iterations.py). backends/cuda/CMakeLists.txt builds a copy of bk_cuda with this file in
 // place of the per-op files (bk_cuda_iteration_checks). None of them is a kernel of a human's op (CONTEXT §1.1):
-// where one must give a right output of op01_relu_fwd it copies or adds x into out, which is that op's result only on
-// the cases the tests write for it, whose x has no negative element; the ones that compute op00_saxpy compute the
-// harness's own op (CONTEXT §5).
+// where one must give a right output of op01_relu_fwd it copies x into out (or its absolute value), or adds it, which
+// is that op's result only on the cases the tests write for it, whose x has no negative element; the ones that compute
+// op00_saxpy compute the harness's own op (CONTEXT §5).
 #include <limits>
 
 #include "device.h"
@@ -213,6 +213,67 @@ static bk::Status nan_in_launch_2(bk::cuda::OpCtx& c) {
 }
 BK_REGISTER_CUDA(op00_saxpy, nondet_nan_in_launch_2, {.launch = nan_in_launch_2},
                  {.precision = "fp32", .deterministic = false});
+
+// --- Stores into an input (the check of the inputs after the last launch, bk/driver.h) ------------------------------
+
+// out = |x| element by element (op01_relu_fwd's result where x has no negative element, as copy_x's), and, by
+// store, a store into the input x through its read-only address: 1 x[0] = -|x[0]|, 2 x[0] = |x[0]| (the value back
+// on those cases). A launch reads x[0] as |x[0]|, so the store changes no output, and a variant registered
+// deterministic gives the same output in every launch: the check of the inputs alone sees the store.
+static __global__ void abs_storing_kernel(int n, float* x, float* out, int store) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float value = x[i];
+  out[i] = fabsf(value);
+  if (i == 0 && store == 1) x[0] = -fabsf(value);
+  if (i == 0 && store == 2) x[0] = fabsf(value);
+}
+static __global__ void negate_first_kernel(float* x) { x[0] = -fabsf(x[0]); }
+// The store into a read-only input: the address of c.in("x") made writable.
+static float* writable_x(bk::cuda::OpCtx& c) { return const_cast<float*>(c.in("x").f32()); }
+static int store_launches = 0;
+// kWhen: 0 never (the control), 1 every launch, 2 launch 2 alone, 3 launch 2 and the value back in launch 3 (the
+// bytes of x at the end are those uploaded: not detected, since the check compares the state after the last launch).
+template <int kWhen>
+static bk::Status input_store(bk::cuda::OpCtx& c) {
+  const int launch = ++store_launches;
+  int store = 0;
+  if (kWhen == 1 || (kWhen >= 2 && launch == 2)) store = 1;
+  if (kWhen == 3 && launch == 3) store = 2;
+  const int n = static_cast<int>(c.in("x").numel());
+  abs_storing_kernel<<<bk::div_up(n, 256), 256, 0, c.stream()>>>(n, writable_x(c), c.out("out").f32(), store);
+  return bk::Status::Ok;
+}
+// The store in prepare alone: --selftest skip-op still runs prepare, so its run is checked after the last reset.
+static bk::Status negate_first_in_prepare(bk::cuda::OpCtx& c) {
+  negate_first_kernel<<<1, 1, 0, c.stream()>>>(writable_x(c));
+  return bk::Status::Ok;
+}
+BK_REGISTER_CUDA(op01_relu_fwd, input_store_none, {.launch = input_store<0>},
+                 {.precision = "fp32", .deterministic = true});
+BK_REGISTER_CUDA(op01_relu_fwd, input_store_every_launch, {.launch = input_store<1>},
+                 {.precision = "fp32", .deterministic = true});
+BK_REGISTER_CUDA(op01_relu_fwd, input_store_in_launch_2, {.launch = input_store<2>},
+                 {.precision = "fp32", .deterministic = true});
+BK_REGISTER_CUDA(op01_relu_fwd, input_store_and_back, {.launch = input_store<3>},
+                 {.precision = "fp32", .deterministic = true});
+BK_REGISTER_CUDA(op01_relu_fwd, input_store_in_prepare, {.prepare = negate_first_in_prepare, .launch = input_store<0>},
+                 {.precision = "fp32", .deterministic = true});
+
+// op01_adam (p, g, m, v in; p, m, v in place): 1 added to the first element of g, an input that is not in place, in
+// every launch (the check of the inputs names g, the second input); or of p, m and v, written on purpose, which the
+// check leaves to the comparison of the outputs. Each launch leaves the outputs as the restore made them otherwise.
+static bk::Status add_one_to_g(bk::cuda::OpCtx& c) {
+  add_one_kernel<<<1, 1, 0, c.stream()>>>(const_cast<float*>(c.in("g").f32()));
+  return bk::Status::Ok;
+}
+static bk::Status add_one_in_place(bk::cuda::OpCtx& c) {
+  for (const char* name : {"p", "m", "v"}) add_one_kernel<<<1, 1, 0, c.stream()>>>(c.out(name).f32());
+  return bk::Status::Ok;
+}
+BK_REGISTER_CUDA(op01_adam, input_store_into_g, {.launch = add_one_to_g}, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_CUDA(op01_adam, add_one_in_place_every_launch, {.launch = add_one_in_place},
+                 {.precision = "fp32", .deterministic = true});
 
 // --- Out-of-range accesses (the guard regions, bk/guard.h) ---------------------------------------------------------
 

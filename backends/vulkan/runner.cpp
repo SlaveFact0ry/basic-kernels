@@ -286,6 +286,10 @@ class VkIterations final : public Iterations {
     state_->buffers.output(case_.expected().at(index).name).download(bytes);
   }
 
+  void download_input(size_t index, std::vector<std::byte>& bytes) override {
+    state_->buffers.input(case_.inputs().at(index).name).download(bytes);
+  }
+
   void close() override {
     applied_ = state_->context.specialization();
     state_.reset();

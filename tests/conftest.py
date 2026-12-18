@@ -463,6 +463,10 @@ class Completed:
     stderr_lines: int = 0
     note: str | None = None
     exited: int | None = None  # timed out: the runner's own exit code if it had ended and a child held its output
+    pid: int | None = None  # the runner's pid, also the id of its process group (start_new_session)
+    # Each os.killpg to that group, in order: (signal number, "delivered", "ProcessLookupError" (no member left) or
+    # "PermissionError", time.monotonic() when it returned); empty for a run that ended by itself.
+    signals: tuple = ()
 
     @property
     def timed_out(self):
@@ -509,24 +513,29 @@ class _Output:
         return True
 
 
-def _signal_group(process, signum):
+def _signal_group(process, signum, sent):
     """Send signum to the process group the runner leads: start_new_session made its id the runner's pid, which
-    stays reserved while any member lives, so the signal reaches the runner and its children and nothing else."""
+    stays reserved while any member lives, so the signal reaches the runner and its children and nothing else. Appends
+    (signum, outcome, time) to sent (Completed.signals); a PermissionError is raised after it is recorded."""
     try:
         os.killpg(process.pid, signum)
-    except ProcessLookupError:
-        pass  # the whole group has exited
+        sent.append((signum, "delivered", time.monotonic()))
+    except ProcessLookupError:  # the whole group has exited
+        sent.append((signum, "ProcessLookupError", time.monotonic()))
+    except PermissionError:
+        sent.append((signum, "PermissionError", time.monotonic()))
+        raise
 
 
-def _end_group(process, grace, output):
+def _end_group(process, grace, output, sent):
     """SIGTERM to the group, SIGKILL after grace seconds (also to children that outlived the runner), then read
-    what is left of the output for at most grace seconds."""
-    _signal_group(process, signal.SIGTERM)
+    what is left of the output for at most grace seconds. Each signal's outcome is appended to sent."""
+    _signal_group(process, signal.SIGTERM, sent)
     try:
         process.wait(timeout=grace)
     except subprocess.TimeoutExpired:
         pass
-    _signal_group(process, signal.SIGKILL)
+    _signal_group(process, signal.SIGKILL, sent)
     process.wait()
     if not output.read(time.monotonic() + grace):
         output.note = "(output not read to the end: a process that left the runner's process group holds it)"
@@ -541,7 +550,7 @@ def run_process(command, timeout, grace=KILL_GRACE_S, stdout_limit=OUTPUT_TAIL_B
     process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
     output = _Output(process, stdout_limit, stderr_limit)
-    finished, exited = False, None
+    finished, exited, sent = False, None, []
     try:
         deadline = started + timeout
         if output.read(deadline):
@@ -552,16 +561,17 @@ def run_process(command, timeout, grace=KILL_GRACE_S, stdout_limit=OUTPUT_TAIL_B
                 pass
         if not finished:
             exited = process.poll()  # not None: the runner has ended, a process left in its group holds the output
-            _end_group(process, grace, output)
+            _end_group(process, grace, output, sent)
     except BaseException:  # interrupted (Ctrl-C): leave no runner behind
-        _end_group(process, grace, output)
+        _end_group(process, grace, output, sent)
         raise
     finally:
         output.selector.close()
         process.stdout.close()
         process.stderr.close()
     return Completed(command, process.returncode if finished else None, output.stdout.text(), output.stderr.text(),
-                     time.monotonic() - started, output.stdout.bytes, output.stderr.lines, output.note, exited)
+                     time.monotonic() - started, output.stdout.bytes, output.stderr.lines, output.note, exited,
+                     process.pid, tuple(sent))
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1027,6 +1037,7 @@ class Record:
     dump_notes: list = field(default_factory=list)
     admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
     candidates_ran: bool = False  # override_report was set up: the candidate tests ran in this session
+    last_run: Completed | None = None  # the run Harness.check made last (for the harness's own tests)
 
 
 def _open_up(directory):
@@ -1092,6 +1103,7 @@ class Harness:
             done = run_process(command, self.timeout, self.kill_grace)
         except OSError as error:
             pytest.fail(f"cannot start `{shlex.join(map(str, command))}`: {error}", pytrace=False)
+        self.record.last_run = done
         self._judge(rc, case, out, done)
 
     def _case(self, rc):

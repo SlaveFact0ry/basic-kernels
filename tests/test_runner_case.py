@@ -31,6 +31,7 @@ Every test that calls Harness.check asserts the outcome it gets (outcome(): pass
 so that a harness that skipped where it must fail fails the test instead of skipping it.
 """
 
+import importlib.util
 import itertools
 import json
 import os
@@ -297,6 +298,146 @@ def alive(pid):
         return False
 
 
+DEVICE_CHECK = Path(__file__).resolve().parent.parent / "scripts" / "device_check.py"
+
+
+def process_report(pid):
+    """What /proc shows of pid, bounded: from stat its state letter, ppid, pgrp, session, comm and start time (to tell
+    a reused pid), its wchan, and the State and signal lines of its status; or why each could not be read."""
+    parts = []
+    try:
+        with open(f"/proc/{pid}/stat") as file:
+            stat = file.read()
+        fields = stat.rsplit(")", 1)[1].split()
+        comm = stat[stat.find("(") + 1:stat.rfind(")")][:32]
+        parts.append(f"state {fields[0]}, ppid {fields[1]}, pgrp {fields[2]}, session {fields[3]}, comm {comm!r}, "
+                     f"start {fields[19]} ticks after boot")
+    except (OSError, IndexError) as error:
+        parts.append(f"stat unreadable ({type(error).__name__})")
+    try:
+        with open(f"/proc/{pid}/wchan") as file:
+            parts.append(f"wchan {file.read(64).strip() or '0'!r}")
+    except OSError as error:
+        parts.append(f"wchan unreadable ({type(error).__name__})")
+    try:
+        with open(f"/proc/{pid}/status") as file:
+            keys = ("State", "SigQ", "SigPnd", "ShdPnd", "SigBlk", "SigIgn", "SigCgt")
+            parts += [" ".join(line.split())[:60] for line in file if line.startswith(tuple(f"{k}:" for k in keys))]
+    except OSError as error:
+        parts.append(f"status unreadable ({type(error).__name__})")
+    return "; ".join(parts)
+
+
+def group_members(pgid, limit=8):
+    """The processes now in process group pgid, as "pid (state)", at most limit of them, from /proc/*/stat."""
+    members = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/stat") as file:
+                fields = file.read().rsplit(")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        if fields[2] == str(pgid):
+            members.append(f"{entry.name} ({fields[0]})")
+    return ", ".join(members[:limit]) + (f" and {len(members) - limit} more" if len(members) > limit else "") \
+        if members else "none"
+
+
+def device_state(backend):
+    """The device's state for a failure message: for a hardware backend the passive check of
+    scripts/device_check.py (its own function: nvidia-smi's compute processes, or the p150a's device nodes and
+    hugepages; no device opened), for any other that it has none."""
+    spec = importlib.util.spec_from_file_location("device_check", DEVICE_CHECK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if backend in module.GPU_BACKENDS:
+        verdict = module.check_nvidia_gpu()
+    elif backend == module.TT_BACKEND:
+        verdict = module.check_tt()
+    else:
+        return f"backend {backend}: no device (its runner opens none)"
+    return "; ".join([f"{backend}: {verdict.reason}", *verdict.notes])
+
+
+def held_output_report(child, done, polling_since, message, backend):
+    """Why the child of test_a_runner_that_exits_while_a_child_holds_its_output_fails_as_such is still alive, bounded:
+    the child (process_report), the runner's pid and process group with the group's members now, each signal sent to
+    the group with its outcome, the times, the run's note and length, the load, the device, and the message the
+    harness gave."""
+    now = time.monotonic()
+    signals = "; ".join(f"{signal.Signals(number).name} {outcome} {now - at:.2f} s ago"
+                        for number, outcome, at in done.signals) if done else "unknown"
+    since = f"{now - done.signals[0][2]:.2f} s" if done and done.signals else "never"
+    return "\n".join([
+        f"child {child} still alive: {process_report(child)}",
+        f"runner pid {done.pid if done else '?'}, its process group's id; members now: "
+        f"{group_members(done.pid) if done else '?'}",
+        f"killpg to that group: {signals or 'none'}",
+        f"elapsed: {now - polling_since:.2f} s polling; since the group was first signalled: {since}",
+        f"the run: {done.seconds:.2f} s, note {done.note!r}" if done else "the run: unknown",
+        f"load average (1, 5, 15 min): {os.getloadavg()}",
+        f"device: {device_state(backend)}",
+        "the harness's message:",
+        message,
+    ])
+
+
+def test_run_process_records_each_signal_to_the_group(conftest_module, throwaway, monkeypatch):
+    """Completed.signals: a runner that exits by itself got none; one that ignores SIGTERM got SIGTERM and, the grace
+    later, SIGKILL, both delivered; one that ends on SIGTERM got SIGTERM, and SIGKILL found no member
+    (ProcessLookupError). Harness.check keeps its run (Record.last_run). A killpg the system refuses (os.killpg
+    replaced here: no real group is refused to a process that started it) is recorded, then raised as before."""
+    judge, rc = throwaway(GOOD)
+    assert outcome(judge.check, rc) == ("passed", "")
+    done = judge.record.last_run
+    assert done.returncode == 0 and done.pid > 0 and done.signals == ()
+    run_process = conftest_module.run_process
+    body = "import signal, sys, time; {}print('started', flush=True); time.sleep(600)"
+    for ignore, kill_outcome in ((True, "delivered"), (False, "ProcessLookupError")):
+        ignored = "signal.signal(signal.SIGTERM, signal.SIG_IGN); " if ignore else ""
+        done = run_process([sys.executable, "-c", body.format(ignored)], timeout=1.0, grace=0.3)
+        assert done.timed_out and done.stdout == "started\n", done.describe()
+        (term, term_outcome, term_at), (kill, outcome_, kill_at) = done.signals
+        assert (term, term_outcome, kill, outcome_) == (signal.SIGTERM, "delivered", signal.SIGKILL, kill_outcome)
+        assert kill_at - term_at >= (0.3 if ignore else 0), done.signals
+    def refuse(pgid, number):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(conftest_module.os, "killpg", refuse)
+    sent = []
+    with pytest.raises(PermissionError):
+        conftest_module._signal_group(SimpleNamespace(pid=12345), signal.SIGTERM, sent)
+    assert [entry[:2] for entry in sent] == [(signal.SIGTERM, "PermissionError")]
+
+
+def test_the_report_of_a_child_still_alive_reads_proc(conftest_module):
+    """held_output_report, the failure message of the test below if its child outlives the deadline, on a sleeping
+    process of a group of its own and on a pid that no longer exists: every line is there, and the message last."""
+    done = conftest_module.run_process([sys.executable, "-c", "import time; time.sleep(600)"], timeout=0.5, grace=0.2)
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
+    try:
+        time.sleep(0.2)
+        report = held_output_report(sleeper.pid, done, time.monotonic() - 1, "the message", "fake").splitlines()
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+    assert re.match(rf"child {sleeper.pid} still alive: state S, ppid {os.getpid()}, pgrp {sleeper.pid}, session "
+                    rf"{sleeper.pid}, comm 'python[0-9.]*', start [0-9]+ ticks after boot; wchan '.+'; State: S "
+                    r"\(sleeping\); SigQ: .*SigCgt: [0-9a-f]+$", report[0]), report[0]
+    assert report[1] == f"runner pid {done.pid}, its process group's id; members now: none", report
+    assert re.fullmatch(r"killpg to that group: SIGTERM delivered [0-9.]+ s ago; SIGKILL ProcessLookupError [0-9.]+ "
+                        r"s ago", report[2]), report
+    assert re.fullmatch(r"elapsed: 1\.[0-9]{2} s polling; since the group was first signalled: [0-9.]+ s", report[3])
+    assert report[4].startswith("the run: ") and report[5].startswith("load average (1, 5, 15 min): (")
+    assert report[6:] == ["device: backend fake: no device (its runner opens none)", "the harness's message:",
+                          "the message"]
+    gone = held_output_report(sleeper.pid, done, time.monotonic(), "", "fake").splitlines()[0]
+    assert gone == (f"child {sleeper.pid} still alive: stat unreadable (FileNotFoundError); wchan unreadable "
+                    "(FileNotFoundError); status unreadable (FileNotFoundError)"), gone
+
+
 def test_a_runner_that_hangs_is_ended_with_its_children_and_nothing_else(throwaway, tmp_path):
     """The runner starts a child, then ignores SIGTERM and sleeps: after --runner-timeout its process group gets
     SIGTERM (which ends the child) and SIGKILL (which ends the runner); a process outside the group survives."""
@@ -341,10 +482,11 @@ def test_a_runner_that_exits_while_a_child_holds_its_output_fails_as_such(throwa
         in message and "exited 0, but a process in its group still held its output after" in message
     assert "took longer" not in message and "\n    leaving" in message
     child = int((judge.out_dir / "fake" / OP / "passthrough" / "pids").read_text())
-    deadline = time.monotonic() + 5
+    polling_since = time.monotonic()
+    deadline = polling_since + 5
     while alive(child) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert not alive(child)
+    assert not alive(child), held_output_report(child, judge.record.last_run, polling_since, message, rc.backend)
 
 
 # --- runs that exit 0 and fail: the files ----------------------------------------------------------------

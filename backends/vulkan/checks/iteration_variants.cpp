@@ -2,9 +2,9 @@
 // path (tests/test_runner_iterations.py, tests/test_vk_runner.py). backends/vulkan/CMakeLists.txt builds a copy of
 // bk_vk with this file in place of the per-op files (bk_vk_iteration_checks); their shaders are checks/glsl/*.comp,
 // compiled by the same rule into a directory of their own. None of them is a kernel of a human's op (CONTEXT §1.1):
-// where one must give a right output of op01_relu_fwd it copies or adds x into out, which is that op's result only on
-// the cases the tests write for it, whose x has no negative element; the ones that compute op00_saxpy compute the
-// harness's own op (CONTEXT §5).
+// where one must give a right output of op01_relu_fwd it copies x into out (or its absolute value), or adds it, which
+// is that op's result only on the cases the tests write for it, whose x has no negative element; the ones that compute
+// op00_saxpy compute the harness's own op (CONTEXT §5).
 //
 // The variants carry the names of backends/cuda/checks/iteration_variants.cu where their meaning carries over. A
 // Vulkan host file has one function, run, called once in the priming run and then once per iteration, so a variant
@@ -13,6 +13,7 @@
 // priming run out with the body); prepare_not_implemented and unknown_tensor_in_prepare are the priming run's.
 #include <bit>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 
 #include "op.h"
@@ -256,6 +257,52 @@ Status copy_x(OpCtx& c) {
   return Status::Ok;
 }
 
+// --- Stores into an input (the check of the inputs after the last launch, bk/driver.h) ------------------------------
+
+// out = |x| (op01_relu_fwd's result where x has no negative element, as copy_x's), and by store a store into the
+// input x: 1 x[0] = -|x[0]|, 2 x[0] = |x[0]| (the value back on those cases); check_abs_store. A launch reads x[0] as
+// |x[0]|, so the store changes no output, and a variant registered deterministic gives the same output in every
+// launch: the check of the inputs alone sees the store.
+void record_abs_store(OpCtx& c, Cmd& cmd, uint32_t store) {
+  const auto& pipe = c.pipeline("check_abs_store", {.bindings = 2, .push_bytes = 8});
+  cmd.bind(pipe, c.descriptor_set("abs", pipe, {c.in("x"), c.out("out")}));
+  const struct {
+    uint32_t n;
+    uint32_t store;
+  } push{elements(c.in("x")), store};
+  cmd.push(pipe, push);
+  cmd.dispatch(bk::div_up(push.n, kGroup), 1, 1);
+}
+
+// kWhen: 0 never (the control), 1 every run, the priming run included, 2 launch 2 alone, 3 launch 2 and the value
+// back in launch 3 (the bytes of x at the end are those uploaded: not detected, since the check compares the state
+// after the last launch), 4 the priming run alone (bk_cuda's prepare; --selftest skip-op leaves it out here).
+template <int kWhen>
+Status input_store(OpCtx& c) {
+  const int run = launch();
+  uint32_t store = 0;
+  if (kWhen == 1 || ((kWhen == 2 || kWhen == 3) && run == 2) || (kWhen == 4 && run == 0)) store = 1;
+  if (kWhen == 3 && run == 3) store = 2;
+  submit_one(c, [&](Cmd& cmd) { record_abs_store(c, cmd, store); });
+  return Status::Ok;
+}
+
+// op01_adam (p, g, m, v in; p, m, v in place): 1 added to the first element of g, an input that is not in place, in
+// every run (the check of the inputs names g, the second input); or of p, m and v, written on purpose, which the
+// check leaves to the comparison of the outputs. Each launch leaves the outputs as the restore made them otherwise.
+Status add_one_to(OpCtx& c, std::initializer_list<const char*> names, bool input) {
+  const auto& pipe = c.pipeline("check_add_one", {.bindings = 1});
+  submit_one(c, [&](Cmd& cmd) {
+    for (const char* name : names) {
+      cmd.bind(pipe, c.descriptor_set(name, pipe, {input ? c.in(name) : c.out(name)}));
+      cmd.dispatch(1, 1, 1);
+    }
+  });
+  return Status::Ok;
+}
+Status add_one_to_g(OpCtx& c) { return add_one_to(c, {"g"}, true); }
+Status add_one_in_place(OpCtx& c) { return add_one_to(c, {"p", "m", "v"}, false); }
+
 // The control's output, and kCount elements written kAfter elements after the end of out.
 template <int32_t kAfter, uint32_t kCount>
 Status copy_and_write_after_end(OpCtx& c) {
@@ -448,6 +495,14 @@ BK_REGISTER_VK(op00_saxpy, nondet_nan_in_launch_2, wrong_in_launch_2<true>,
                {.precision = "fp32", .deterministic = false});
 BK_REGISTER_VK(op00_saxpy, no_bound_check, no_bound_check, {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_relu_fwd, copy_x, copy_x, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_relu_fwd, input_store_none, input_store<0>, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_relu_fwd, input_store_every_launch, input_store<1>, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_relu_fwd, input_store_in_launch_2, input_store<2>, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_relu_fwd, input_store_and_back, input_store<3>, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_relu_fwd, input_store_in_prepare, input_store<4>, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_adam, input_store_into_g, add_one_to_g, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op01_adam, add_one_in_place_every_launch, add_one_in_place,
+               {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_relu_fwd, write_after_end_1, (copy_and_write_after_end<0, 1>),
                {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_relu_fwd, write_after_end_block, (copy_and_write_after_end<0, 256>),

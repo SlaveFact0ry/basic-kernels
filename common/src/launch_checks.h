@@ -1,6 +1,7 @@
 // The checks after every launch of a kernel run (driver.h), private to common/src/: the guards of every buffer
 // (bk/guard.h), then every output, against the first launch's (a kernel registered deterministic) or into its
-// envelope (registered nondeterministic). The driver calls them outside the device timer and the host wall clock.
+// envelope (registered nondeterministic); and once, after the last launch, the inputs against the values uploaded.
+// The driver calls them outside the device timer and the host wall clock.
 #pragma once
 
 #include <cstdint>
@@ -33,6 +34,12 @@ class LaunchChecks {
 
   // A run without launches (--selftest skip-op), after its last reset: every guard, and the outputs as they are.
   void after_reset(Iterations& device);
+
+  // After the last launch (after_launch) or after_reset, once: every input that is not in place downloaded and
+  // compared byte for byte with inputs (the values uploaded, in the order of case_.inputs()). Throws Error
+  // "<op> <variant>: <when>: input '<name>' differs from its uploaded values, ..." naming the first changed element
+  // of the first input that changed.
+  void check_inputs(Iterations& device, const std::vector<HostTensor>& inputs, const std::string& when) const;
 
   // The outputs to write, moved out: call once, after the last launch or after_reset.
   RunOutputs take();

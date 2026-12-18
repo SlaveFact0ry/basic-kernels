@@ -37,6 +37,16 @@ std::string value_text(uint32_t bits) {
   return text.data();
 }
 
+// An element of an input of dtype as its bits and its value: "0x3f800000 (1)" for float32, "0x00000005 (5)" for
+// int32.
+std::string element_text(Dtype dtype, uint32_t bits) {
+  if (dtype == Dtype::F32) return value_text(bits);
+  std::array<char, 40> text{};
+  std::snprintf(text.data(), text.size(), "0x%08x (%d)", static_cast<unsigned>(bits),
+                static_cast<int>(static_cast<int32_t>(bits)));
+  return text.data();
+}
+
 // The index in shape, C order, of the element at flat position `flat`, e.g. "[0, 3, 1]".
 std::string index_text(const Shape& shape, int64_t flat) {
   Shape index(shape.size());
@@ -94,6 +104,30 @@ RunOutputs LaunchChecks::take() {
     }
   }
   return outputs;
+}
+
+void LaunchChecks::check_inputs(Iterations& device, const std::vector<HostTensor>& inputs,
+                                const std::string& when) const {
+  std::vector<std::byte> now;
+  for (size_t index = 0; index < inputs.size(); ++index) {
+    const InputEntry& entry = case_.inputs()[index];
+    if (case_.in_place(entry.name)) continue;  // written on purpose: the comparison of its output judges it
+    const HostTensor& uploaded = inputs[index];
+    device.download_input(index, now);
+    if (now.size() != uploaded.data.size()) {
+      throw Error(what_ + ": input " + quote(entry.name) + " was downloaded as " + std::to_string(now.size()) +
+                  " bytes, not " + std::to_string(uploaded.data.size()));
+    }
+    if (now.empty() || std::memcmp(now.data(), uploaded.data.data(), now.size()) == 0) continue;
+    size_t element = 0;
+    while (bits_at(uploaded.data, element) == bits_at(now, element)) ++element;
+    throw Error(what_ + ": " + when + ": input " + quote(entry.name) +
+                " differs from its uploaded values, but only an in-place tensor (one in the manifest's inputs and "
+                "expected) may be written: first at element " +
+                index_text(uploaded.shape, static_cast<int64_t>(element)) + " (flat index " + std::to_string(element) +
+                "), " + element_text(uploaded.dtype, bits_at(now, element)) + " now, " +
+                element_text(uploaded.dtype, bits_at(uploaded.data, element)) + " uploaded");
+  }
 }
 
 void LaunchChecks::check_guards(Iterations& device, const std::string& when) const {

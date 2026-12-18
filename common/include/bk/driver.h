@@ -1,7 +1,7 @@
 // The driver shared by the runners: a runner's main() names its backend, gives its device side, and hands over its
 // command line. The driver implements the command line, the registry checks, the case I/O, the iteration rules
 // (counts, --selftest skip-op, the times and their medians), the checks after every launch (guards, determinism,
-// envelopes) and the outputs; the backend does the device work only.
+// envelopes) and after the last one (the inputs) and the outputs; the backend does the device work only.
 #pragma once
 
 #include <cstddef>
@@ -38,8 +38,9 @@ struct Runner {
 // run from 0 in the order they are created, and hands the op the payload's address. The driver calls prepare once,
 // then for every iteration, warm-up and timed, reset and (unless --selftest skip-op leaves the op body out) body,
 // device_ms, guards and download of every output (the checks after each launch, outside the timer); a skip-op run
-// calls guards and download once, after its last reset. After the last of them the driver calls close, then
-// specialization, before it writes any output.
+// calls guards and download once, after its last reset. Then, once, download_input of every input that is not in
+// place (the check of the inputs). After the last of them the driver calls close, then specialization, before it
+// writes any output.
 class Iterations {
  public:
   virtual ~Iterations() = default;
@@ -70,6 +71,11 @@ class Iterations {
   // Output `index` (of case_.expected()) as the device holds it now, float32: bytes is resized to the output's size
   // and overwritten, so that its memory is reused from one launch to the next.
   virtual void download(size_t index, std::vector<std::byte>& bytes) = 0;
+
+  // Input `index` (of case_.inputs()) as the device holds it now, its own element type: bytes is resized to the
+  // input's size and overwritten. Called once per input that is not in place, after the last launch (after the last
+  // reset under --selftest skip-op), for the check of the inputs.
+  virtual void download_input(size_t index, std::vector<std::byte>& bytes) = 0;
 
   // Closes the device once the last launch is checked, before the outputs are written, so that what only closing
   // shows can still end the run with exit 1 (bk_vk: a validation message of the device's destruction). The calls
@@ -113,8 +119,8 @@ class Backend {
 // kernel whose prepare or launch says so), with "BK_NOT_IMPLEMENTED op=<op> variant=<v>" as the last line of
 // stderr; 1 any other outcome (a registration problem found at start-up, a usage error, an unregistered (op,
 // variant), a case that fails its checks, a device or file error, a check after a launch that fails: a changed
-// guard, or a deterministic kernel's output that differs between launches), with "<runner>: error: <reason>" as
-// the last line of stderr.
+// guard, or a deterministic kernel's output that differs between launches; an input changed at the end of the run),
+// with "<runner>: error: <reason>" as the last line of stderr.
 //
 // The checks after every launch of a kernel run, warm-up launches included, outside the device timer and the host
 // wall clock (launch_checks.h): every guard (bk/guard.h), then every output downloaded. The output of a kernel
@@ -124,6 +130,15 @@ class Backend {
 // writes them as <name>.min.npy and <name>.max.npy (float32, the output's shape) next to <name>.npy, the last
 // launch's output, before timing.json. A run without launches (passthrough, zeros, and every kind under --selftest
 // skip-op) writes no envelope; a skip-op run checks its guards once, after its last reset.
+//
+// The check of the inputs, once per run on the iteration path (a kernel in every mode, and every kind under
+// --selftest skip-op), after the checks of the last launch (of the last reset under skip-op), outside the timers:
+// every input that is not in place (CONTEXT §6: an in-place tensor is written on purpose, and the comparison of its
+// output judges it) is downloaded and compared byte for byte with the values uploaded; a difference ends the run with
+// exit 1, naming the input and its first changed element. Inputs are not restored between launches, so a store in
+// any launch, prepare included, is still there at the end, unless a later store put the same bytes back, which is
+// not detected. An input of no elements has nothing to compare. passthrough and zeros without skip-op run no op code
+// on the device and are not checked.
 int run_runner(int argc, char** argv, const Runner& runner, Backend& backend);
 
 }  // namespace bk

@@ -83,8 +83,9 @@ class Context final : public OpCtx {
 // The iteration path of bk_cuda (bk::Iterations): restore and poison with asynchronous copies and fills on the
 // default stream, then a stream synchronisation, all outside the timer; the op body between two events recorded
 // on the same stream, then cudaGetLastError for the launch and cudaEventSynchronize for its completion; the guards
-// and the outputs downloaded with cudaMemcpy, after that synchronisation and outside the timer. Every error of
-// prepare and of the op body (the host function's own, its OpCtx's, its launch's) starts with "<op> <variant>: ".
+// and the outputs (and once, at the end, the inputs) downloaded with cudaMemcpy, after that synchronisation and
+// outside the timer. Every error of prepare and of the op body (the host function's own, its OpCtx's, its launch's)
+// starts with "<op> <variant>: ".
 class CudaIterations final : public Iterations {
  public:
   CudaIterations(const Case& case_, const Variant& variant, const std::vector<HostTensor>& inputs)
@@ -159,6 +160,10 @@ class CudaIterations final : public Iterations {
 
   void download(size_t index, std::vector<std::byte>& bytes) override {
     buffers_.output(case_.expected().at(index).name).download(bytes);
+  }
+
+  void download_input(size_t index, std::vector<std::byte>& bytes) override {
+    buffers_.input(case_.inputs().at(index).name).download(bytes);
   }
 
  private:

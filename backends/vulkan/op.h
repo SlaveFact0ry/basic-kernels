@@ -66,8 +66,10 @@ class OpCtx {
  public:
   // An input by its manifest name. An in-place tensor (a name in the manifest's inputs and expected, CONTEXT §6) is
   // an input and an output: in() and out() give the same buffer. A shader can store into any buffer it binds, an
-  // input's included, and nothing detects a store into an input's elements: an input that is not in place is not
-  // restored between launches, so every later launch reads the changed values.
+  // input's included. The runner finds such a store at the end of the run: after the last launch it compares every
+  // input that is not in place byte for byte with the values it uploaded, and a difference ends the run with exit 1
+  // (common/include/bk/driver.h). Inputs are not restored between launches, so every later launch reads the changed
+  // values, and a store whose bytes a later store puts back is not detected.
   virtual const Tensor& in(std::string_view name) const = 0;
 
   // An output by its manifest name, float32. At the start of every iteration an in-place output holds its input's
