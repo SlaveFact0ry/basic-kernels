@@ -174,6 +174,14 @@ def test_every_key_is_judged_through_its_table():
         ((("fake", "fp32", "det"), ("vk", "fp32", "det")), True), ((("tt", "bf16", "det"),), False)]
 
 
+def test_the_tenstorrent_tables_are_judged_by_themselves():
+    """The Tenstorrent keys' tables, TT_FP32 (FP32's values in a table of its own) and TT_BF16, are entries of their
+    own: every corruption of every case output is judged under each, with the parameter id naming its key alone."""
+    assert ("tt/fp32/det", ("tt", "fp32", "det")) in ENTRIES and ("tt/bf16/det", ("tt", "bf16", "det")) in ENTRIES
+    for entry in ("tt/fp32/det", "tt/bf16/det"):
+        assert sum(param.id.endswith(f"/{entry}") for param in PARAMS) == len(PARAMS) // len(ENTRIES), entry
+
+
 def test_parameter_count_follows_the_formula():
     """(case outputs x 5 - not applicable combinations) x (distinct PROVISIONAL tables + 1), the outputs counted
     from the spec's cases at the dump's batch sizes, so that a case missing from the directory lowers the count of

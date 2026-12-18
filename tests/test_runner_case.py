@@ -75,13 +75,17 @@ BF16 = f"{OP} passthrough_bf16 passthrough_bf16 bf16 det"
 GOOD = "write_outputs()\nwrite_timing()"
 WARMUP, ITERS = 10, 4
 
-# The start of every throwaway runner; the test's body follows. It handles `run` only.
+# The start of every throwaway runner; the test's body follows. It handles `run` only. A body that rounds to bfloat16
+# imports the harness's one rounding, `from ref.bf16_case import round_to_bf16` (the repository is on sys.path; the
+# import is left to such a body, so that the other runs do not pay for it at every start).
 RUNNER = '''\
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")  # no BLAS thread pool per start
 import numpy as np
+
+sys.path.append(@REPOSITORY@)  # ref/bf16_case.py, for a body that rounds to bfloat16
 
 op, options = sys.argv[2], dict(zip(sys.argv[3::2], sys.argv[4::2]))
 variant, case, out = options["--variant"], Path(options["--case"]), Path(options["--out"])
@@ -128,14 +132,9 @@ def ulp_up(array):
     return array
 
 
-def to_bf16(array):
-    """array rounded to bfloat16 (to nearest, ties to even) and back to float32."""
-    bits = array.astype(np.float32).view(np.uint32).astype(np.uint64)
-    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-    return bits.astype(np.uint32).view(np.float32)
-
-
-'''
+'''.replace("@REPOSITORY@", repr(str(Path(__file__).resolve().parents[1])))
+ROUNDED_TO_BF16 = ("from ref.bf16_case import round_to_bf16\n"
+                   "write_outputs(lambda name, array: round_to_bf16(array))\nwrite_timing()")  # passthrough_bf16's body
 
 
 def write_case(directory, dx_scale, case=CASE, shape=(4, 3)):
@@ -173,12 +172,18 @@ def write_spec_case(cases_root, case, dx_scale):
     return write_case(cases_root, dx_scale, case, tuple(shape))
 
 
+# The `describe` entry of bk_tt's passthrough and zeros, besides their kind: every float32 tensor Float32.
+TT_SKELETON_DESCRIPTION = {"math_fidelity": "none", "format": "Float32", "view": "last_two"}
+
+
 @pytest.fixture
 def throwaway(tmp_path, harness):
     """make(body, line, backend, dx_scale, manifest, drop, **changes) -> (harness, runner case): a throwaway runner
     that runs body, listed as line for backend, on the tiny case (its manifest updated with manifest, without the
     keys in drop), judged by a copy
-    of the session's harness with its own output directory and record, --warmup 10, --iters 4 and changes."""
+    of the session's harness with its own output directory and record, --warmup 10, --iters 4 and changes. A tt
+    runner's parameter carries the `describe` entry bk_tt gives its skeleton kinds (TT_SKELETON_DESCRIPTION, format
+    Float32: no derived case), as discovery would give it (tests/conftest.py, step 1)."""
     count = itertools.count()
 
     def make(body, line=PASSTHROUGH, backend="fake", dx_scale=0.3, manifest=None, drop=(), **changes):
@@ -194,7 +199,8 @@ def throwaway(tmp_path, harness):
         script.write_text(RUNNER + textwrap.dedent(body) + "\n")
         settings = {"warmup": WARMUP, "iters": ITERS, "timeout": 60.0, **changes}
         judge = harness.isolated(directory / "out", **settings)
-        return judge, judge.runner_case(backend, (sys.executable, str(script)), line, case_dir)
+        description = {"kind": line.split(" ")[2], **TT_SKELETON_DESCRIPTION} if backend == "tt" else None
+        return judge, judge.runner_case(backend, (sys.executable, str(script)), line, case_dir, description)
 
     return make
 
@@ -239,7 +245,7 @@ def test_a_run_that_keeps_the_contract_passes(throwaway, line, body, backend):
 
 
 def test_passthrough_bf16_passes_and_its_error_is_recorded_for_the_summary(throwaway):
-    judge, rc = throwaway("write_outputs(lambda name, array: to_bf16(array))\nwrite_timing()", BF16)
+    judge, rc = throwaway(ROUNDED_TO_BF16, BF16)
     assert outcome(judge.check, rc) == ("passed", "")
     assert [(id, name) for id, name, _ in judge.record.bf16] == [(rc.id, "loss"), (rc.id, "dx")]
     dx = judge.record.bf16[1][2]

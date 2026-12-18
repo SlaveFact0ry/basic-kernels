@@ -113,7 +113,7 @@ jobs:
             uv run python -c 'from ref.dump import numpy_dispatch; print("native:", numpy_dispatch())'
           env -u NPY_DISABLE_CPU_FEATURES uv run python -m ref.fp32_bounds
 
-      # The two pinned outputs must be what their first line's command prints now; regenerated into out/
+      # The three pinned outputs must be what their first line's command prints now; regenerated into out/
       # (ignored by git), so the checkout stays unchanged. Their float32 figures depend on the CPU code their header
       # names, which the job-level pins select.
       - name: Pinned file tests/fp32_candidates_minima.md is current
@@ -129,6 +129,13 @@ jobs:
           uv run python -m tests.fp32_candidates --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 \
             > out/ci/fp32_candidates_tolerances.md
           diff -u tests/fp32_candidates_tolerances.md out/ci/fp32_candidates_tolerances.md
+
+      - name: Pinned file tests/tt_bf16_candidates_tolerances.md is current
+        run: |
+          mkdir -p out/ci
+          uv run python -m tests.fp32_candidates --tt-bf16 --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4 \
+            > out/ci/tt_bf16_candidates_tolerances.md
+          diff -u tests/tt_bf16_candidates_tolerances.md out/ci/tt_bf16_candidates_tolerances.md
 
       - name: ref/dlfs against the book repository at its pinned commit (network)
         run: uv run python scripts/check_upstream.py

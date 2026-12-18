@@ -59,8 +59,8 @@ import numpy as np
 import pytest
 
 from tests import case_files
-from tests.test_runner_case import (BF16, GOOD, KERNEL, OP, PASSTHROUGH, REPOSITORY, RUNNER, SPEC_CASES, STUB, ZEROS,
-                                    pytest_session, write_spec_case)
+from tests.test_runner_case import (BF16, GOOD, KERNEL, OP, PASSTHROUGH, REPOSITORY, ROUNDED_TO_BF16, RUNNER,
+                                    SPEC_CASES, STUB, ZEROS, pytest_session, write_spec_case)
 
 SESSION = ("-v", "tests/test_runner_case.py", "-k", "test_runner_case[")
 OK, FAILED, INTERRUPTED = pytest.ExitCode.OK, pytest.ExitCode.TESTS_FAILED, pytest.ExitCode.INTERRUPTED
@@ -304,7 +304,7 @@ ROWS = {
                                       "reason 'tolerance'",) for case in SPEC_CASES}),
     # passthrough_bf16 (outputs rounded to bfloat16): passes, its error in the summary.
     "passthrough-bf16-report": Row(
-        (BF16,), "write_outputs(lambda name, array: to_bf16(array))\nwrite_timing()",
+        (BF16,), ROUNDED_TO_BF16,
         each("passthrough_bf16", "passed"), OK,
         says=("passthrough_bf16 error (against the fp32 expected output; reported, not judged)",),
         matches=(rf"^{re.escape(at('passthrough_bf16'))} +loss +\S+ +\S+ +[01]/1$",

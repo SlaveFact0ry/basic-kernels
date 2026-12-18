@@ -110,7 +110,7 @@ VARIANT_NAME = re.compile(r"[A-Za-z0-9_]+")  # a name a runner's `list` can prin
 #    per channel, while affine1 and affine2 sum B rows, so their correct results stay far below the limit
 #    (`uv run python -m tests.fp32_candidates --op op03_bias_grad` prints the must-pass distances per case, to
 #    the fp64 file at seed 0).
-# Tenstorrent: a TT key gets a table of its own (none exists yet).
+# Tenstorrent: the TT keys have tables of their own, TT_FP32 and TT_BF16 (after FP32).
 #
 # Revision rule (the owner's), for a table entry. A change that widens a limit (an entry with an rtol or an atol
 # above the rule's value for the pinned measurements, tests/fp32_candidates_tolerances.md, column "rule") must
@@ -210,6 +210,132 @@ FP32: dict[tuple[str, str], Tol] = {
     ("int_bias_add", "out"): EQUAL,
 }
 
+# TT_FP32 is the table of bk_tt's float32 kernels (precision fp32): FP32's values, copied into a dict of its own (the
+# owner's decision: the Tenstorrent backend has tables of its own, so no TT key names the FP32 object; tables() keeps
+# it apart, and the negative and candidate tests run under it by itself). Its basis is FP32's: the same rule and the
+# same measurements (the block's command above), and FP32's known weaknesses above apply to it as they are. It fits a
+# TT kernel that keeps Float32 throughout, and only that: one that computes on the SFPU from operands unpacked to the
+# destination registers in float32 (UnpackToDestFp32) and accumulates in float32 (fp32_dest_acc_en). At the pinned
+# tt-metal commit the FPU reads its operands at about 19 bits (TF32, 10 bits of significand:
+# tt_metal/api/tt-metalium/experimental/metal2_host_api/compute_hardware_config.hpp), and a compute kernel's default
+# configuration is HiFi4 with fp32_dest_acc_en false, accumulation in 16-bit destination registers
+# (tt_metal/api/tt-metalium/kernel_types.hpp, ComputeConfig). Coarser arithmetic than this table's (the default 16-bit
+# accumulation, LoFi, Float32 operands through the FPU) is registered under another precision string (e.g. tf32) or
+# with a variant override (with its reason), and its values are decided when the first such kernel exists; until then
+# such a key has no table, and its lookup fails the test that asks. An entry that a TT kernel shows to need another
+# value is changed under the revision rule above, with a basis of its own; then TT_FP32 needs a derivation of its own
+# that tests/test_tolerances.py covers (it covers TT_FP32 through FP32's while the two are equal).
+# Reproduce: FP32's (the block's command above); tests/test_tolerances.py asserts TT_FP32 == FP32.
+TT_FP32: dict[tuple[str, str], Tol] = dict(FP32)
+
+# TT_BF16 is the table of bk_tt's kernels with bfloat16 tensors (Float16_b; precision bf16).
+# uncalibrated: numpy model omits math fidelity and SFPU approximations
+# Every value is FP32's rule (tests/fp32_candidates.py, "Tolerances": the must-pass computations alone; s, r0, a0;
+# rtol = ceil2(3 r0), atol = ceil2(3 a0); EQUAL where every result equals the fp32 file) applied to the Tenstorrent
+# bfloat16 model (tests/fp32_candidates.py, --tt-bf16): every float32 input rounded to bfloat16 by ref/bf16_case.py's
+# round_to_bf16 (the labels as they are), the computations of tests/fp32_candidates.py in float32 on those inputs,
+# each output rounded to bfloat16 once, against the reference recomputed from the rounded inputs (ref/bf16_case.py,
+# reference_outputs: the files of the derived case that a bk_tt kernel with bfloat16 inputs is judged against). Per
+# (op, output), against the file FP32's rule judges the op by (fp64 for BatchNorm, fp32 otherwise), over every case at
+# B = 100 and 128 and seeds 0 to 4. The factor 3 is FP32's; on this model the largest held-out shortfall of values
+# fitted to four seeds is 1.22, fitted to seed 0 alone 1.35 (table "Margin"), so 3 leaves 3 / 1.35 = 2.2 times
+# headroom. The environment is FP32's (the file below names it after its command line). Reproduce with TT_BF16's
+# command (about 3 minutes; its output is tests/tt_bf16_candidates_tolerances.md, whose first line names it):
+#   `uv run python -m tests.fp32_candidates --tt-bf16 --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4`
+# Each entry's comment quotes s, where it was measured (case, seed, computation), and a0, and names its row:
+# "Reproduce: TT_BF16's command, table "Per output", row `<op> <output>`" (columns s, s from, r0, a0, rule).
+#
+# Known weaknesses, besides FP32's, which apply here as well. The owner accepted these values as provisional.
+# 1. The model is numpy's, not the device's: it leaves out the math fidelity (LoFi to HiFi4: how many passes the
+#    FPU's multiplier makes), the SFPU's approximations (exp, log, reciprocal, square root), accumulation in 16-bit
+#    destination registers (the default, fp32_dest_acc_en false) and the FPU's TF32 operands. A correct kernel that
+#    uses any of them can fail these values; a kernel with the default bfloat16 accumulation of a long sum (a GEMM
+#    with K = B * 576, the bias gradient over B * 576 rows) can fail them by far.
+# 2. Wrong computations exist that stay within these limits: a change below one bfloat16 rounding of the output
+#    passes. Adam's p is the named example: its update (about 3e-4) is smaller than the bfloat16 spacing of a p near
+#    1 (2**-7), so near there "no update" cannot be told from the update. The candidate tests list every must-fail
+#    computation these values do not catch, each with its ratio (tests/test_tolerances.py, UNCAUGHT: strict xfail).
+# The revision rule and the override rule above apply to the TT keys as they are.
+TT_BF16: dict[tuple[str, str], Tol] = {
+    # s 2.9e-03 (n1x, seed 4, a*x + y), a0 7.8e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `op00_saxpy y`.
+    ("op00_saxpy", "y"): Tol(ref="fp32", bound=isclose(rtol=0.0088, atol=0.024)),
+    # s 0: every must-pass result equals the fp32 file. Exact: a select (x or 0) of bfloat16 inputs, which the output's
+    # rounding keeps.
+    # Reproduce: TT_BF16's command, table "Per output", row `op01_relu_fwd out`.
+    ("op01_relu_fwd", "out"): EQUAL,
+    # s 0: every must-pass result equals the fp32 file. Exact: a select (dout or 0) of bfloat16 inputs, which the
+    # output's rounding keeps.
+    # Reproduce: TT_BF16's command, table "Per output", row `op01_relu_bwd dx`.
+    ("op01_relu_bwd", "dx"): EQUAL,
+    # s 1.1e-03 (W2, seed 4, CONTEXT §4 with the manifest's scalars), a0 1.1e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `op01_adam p`.
+    ("op01_adam", "p"): Tol(ref="fp32", bound=isclose(rtol=0.0035, atol=0.0035)),
+    # s 3.1e-03 (W2, seed 2, CONTEXT §4 with the manifest's scalars), a0 2.2e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `op01_adam m`.
+    ("op01_adam", "m"): Tol(ref="fp32", bound=isclose(rtol=0.0094, atol=0.0066)),
+    # s 2.1e-03 (W2, seed 3, CONTEXT §4 with the manifest's scalars), a0 1.7e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `op01_adam v`.
+    ("op01_adam", "v"): Tol(ref="fp32", bound=isclose(rtol=0.0065, atol=0.0052)),
+    # s 1.3e-03 (model_b100, seed 3, row max, sequential sums), a0 3.6e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `op02_softmax_ce loss`.
+    ("op02_softmax_ce", "loss"): Tol(ref="fp32", bound=isclose(rtol=0.0039, atol=0.011)),
+    # s 2.5e-03 (model_b100, seed 1, row max, sequential sums), a0 7.9e-06.
+    # Reproduce: TT_BF16's command, table "Per output", row `op02_softmax_ce dx`.
+    ("op02_softmax_ce", "dx"): Tol(ref="fp32", bound=isclose(rtol=0.0075, atol=2.4e-05)),
+    # s 2.9e-03 (benign_b128, seed 4, two-pass, sequential sums), a0 4.0e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bn_fwd out`.
+    ("op03_bn_fwd", "out"): Tol(ref="fp64", bound=isclose(rtol=0.0086, atol=0.012)),
+    # s 0.0e+00 (benign_b100, seed 0, two-pass, sequential sums), a0 0.0e+00. Every must-pass mean equals the fp64 file:
+    # the grid makes the sums exact, and each mean is a small integer times a power of 2, which bfloat16 holds, so r0 =
+    # u and atol 0.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bn_fwd mean`.
+    ("op03_bn_fwd", "mean"): Tol(ref="fp64", bound=isclose(rtol=1.8e-07, atol=0.0)),
+    # s 2.7e-03 (benign_b128, seed 4, two-pass, sequential sums), a0 1.8e-02.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bn_fwd var`.
+    ("op03_bn_fwd", "var"): Tol(ref="fp64", bound=isclose(rtol=0.0081, atol=0.054)),
+    # s 3.5e-03 (benign_b128, seed 0, given statistics, sequential sums), a0 7.3e-01.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bn_bwd dx`.
+    ("op03_bn_bwd", "dx"): Tol(ref="fp64", bound=isclose(rtol=0.011, atol=2.2)),
+    # s 2.3e-03 (benign_b100, seed 2, given statistics, sequential sums), a0 7.1e-01.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bn_bwd dgamma`.
+    ("op03_bn_bwd", "dgamma"): Tol(ref="fp64", bound=isclose(rtol=0.0069, atol=2.2)),
+    # s 2.4e-03 (benign_b128, seed 0, given statistics, sequential sums), a0 6.6e-01.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bn_bwd dbeta`.
+    ("op03_bn_bwd", "dbeta"): Tol(ref="fp64", bound=isclose(rtol=0.0073, atol=2.0)),
+    # s 2.8e-03 (affine1_b100, seed 1, sequential sum over the rows), a0 4.9e-01.
+    # Reproduce: TT_BF16's command, table "Per output", row `op03_bias_grad db`.
+    ("op03_bias_grad", "db"): Tol(ref="fp32", bound=isclose(rtol=0.0083, atol=1.5)),
+    # s 3.0e-03 (affine1_b100, seed 3, BLAS), a0 4.4e-01.
+    # Reproduce: TT_BF16's command, table "Per output", row `op04_gemm_tn c`.
+    ("op04_gemm_tn", "c"): Tol(ref="fp32", bound=isclose(rtol=0.0089, atol=1.4)),
+    # s 3.0e-03 (affine1_b100, seed 2, BLAS), a0 2.9e-02.
+    # Reproduce: TT_BF16's command, table "Per output", row `op04_gemm_nt c`.
+    ("op04_gemm_nt", "c"): Tol(ref="fp32", bound=isclose(rtol=0.0089, atol=0.089)),
+    # s 0: every must-pass result equals the fp32 file. Exact: a gather, every element a copy of a bfloat16 input
+    # element.
+    # Reproduce: TT_BF16's command, table "Per output", row `op05_im2col col`.
+    ("op05_im2col", "col"): EQUAL,
+    # s 3.0e-03 (conv1_b100, seed 4, scatter-add, offsets in order), a0 1.3e-02.
+    # Reproduce: TT_BF16's command, table "Per output", row `op05_col2im dx`.
+    ("op05_col2im", "dx"): Tol(ref="fp32", bound=isclose(rtol=0.0092, atol=0.04)),
+    # s 3.0e-03 (conv1_b128, seed 3, BLAS), a0 1.2e-01.
+    # Reproduce: TT_BF16's command, table "Per output", row `int_gemm_nn c`.
+    ("int_gemm_nn", "c"): Tol(ref="fp32", bound=isclose(rtol=0.009, atol=0.35)),
+    # s 0: every must-pass result equals the fp32 file. Exact: each window's maximum, a copy of one bfloat16 input
+    # element.
+    # Reproduce: TT_BF16's command, table "Per output", row `int_maxpool_fwd out`.
+    ("int_maxpool_fwd", "out"): EQUAL,
+    # s 0: every must-pass result equals the fp32 file. Exact: each window's dout (bfloat16) copied to one position, 0
+    # elsewhere. In value: "to the first maximum" writes 0 * dout = -0.0 where the file has +0.0, so EXACT (bitwise)
+    # would reject this correct computation.
+    # Reproduce: TT_BF16's command, table "Per output", row `int_maxpool_bwd dx`.
+    ("int_maxpool_bwd", "dx"): EQUAL,
+    # s 3.0e-03 (conv1_b100, seed 1, x + b per row), a0 3.7e-03.
+    # Reproduce: TT_BF16's command, table "Per output", row `int_bias_add out`.
+    ("int_bias_add", "out"): Tol(ref="fp32", bound=isclose(rtol=0.0089, atol=0.012)),
+}
+
 PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # The fake runner (tests/fake_runner.py) has no kernel kind. Its key exists because the zeros check and the
     # negative tests look up the runner's own key; it names FP32, the float32 table the fp32 backend keys will
@@ -242,6 +368,14 @@ PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # judged by this table, through the minimum and maximum over its launches that the runner writes
     # (tests/conftest.py).
     ("vk", "fp32", "nondet"): FP32,
+    # bk_tt's deterministic float32 kernels (and the zeros check of its skeleton kinds, registered fp32): TT_FP32, a
+    # table of its own with FP32's values (its comment above).
+    ("tt", "fp32", "det"): TT_FP32,
+    # bk_tt's deterministic kernels with bfloat16 tensors (registered precision bf16): TT_BF16 (its comment above),
+    # judged against the derived case's recomputed reference (ref/bf16_case.py). bk_tt has no nondet key: the owner
+    # has not decided one, so a TT kernel registered .deterministic = false has no table and its test fails until
+    # it is decided.
+    ("tt", "bf16", "det"): TT_BF16,
 }
 
 # Per-variant overrides: {runner key: {(op, variant, output): Override(tol, reason)}}, a limit in place of the

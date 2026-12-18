@@ -2,6 +2,7 @@
 expected outputs: the basis of the must-fail tags and of tests/tolerances.py's values.
 
     python -m tests.fp32_candidates [--batch 100 --batch 128] [--seed 0 ...] [--op OP ...] [--minima | --tolerances]
+                                    [--tt-bf16] [--key KEY]
 
 This is test support, not a reference: nothing here defines an expected output. The expected outputs
 are ref/'s (the fp64 run of ref/case_spec.py's references on the stored inputs, as ref/dump.py writes
@@ -102,6 +103,17 @@ not-detectable and correct-other ones, and why one isclose for every output cann
 isclose"). tests/fp32_candidates_tolerances.md is that output exactly: the command above, about 3 minutes,
 redirected to the file (its first line names the command); tests/test_tolerances.py checks the values against
 it and says what it cannot detect.
+
+The Tenstorrent bfloat16 model (--tt-bf16, with --tolerances): the same computations and the same rule, as a
+bk_tt kernel computes that holds every float32 tensor in bfloat16 (Float16_b) and computes in float32: every
+float32 input rounded to bfloat16 by ref/bf16_case.py's round_to_bf16 (bf16_inputs; the labels as they are), both
+expected outputs recomputed from those inputs by ref/bf16_case.py's reference_outputs (as the harness's derived
+case holds them), every computation in float32 on the rounded inputs, and each of its outputs rounded to bfloat16
+once (bf16_outputs). The tags are FP32's; a must-fail computation that the bfloat16 values do not catch is listed
+(tests/test_tolerances.py, UNCAUGHT), not tagged anew. `python -m tests.fp32_candidates --tt-bf16 --tolerances
+--seed 0 --seed 1 --seed 2 --seed 3 --seed 4` (3 to 4 minutes) derives tests/tolerances.py's TT_BF16 at its key
+(TT_BF16_KEY), and its output is tests/tt_bf16_candidates_tolerances.md exactly. The model leaves out the math
+fidelity, the SFPU's approximations, 16-bit accumulation and TF32 operands (tests/tolerances.py, TT_BF16).
 """
 
 import argparse
@@ -116,6 +128,7 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 from ref import fp32_bounds
+from ref.bf16_case import reference_outputs, round_inputs, round_to_bf16
 from ref.case_spec import OPS
 from ref.dump import BATCH_SUFFIX, DISPATCHED, _as_float64, draw_inputs, run_reference
 from ref.dump import environment as dump_environment
@@ -136,6 +149,7 @@ TOLERANCE_MARGIN = 3
 U32 = 2.0**-24
 FP64_JUDGED = ("op03_bn_fwd", "op03_bn_bwd")  # BatchNorm, benign and stress cases (the repository owner's)
 TOLERANCE_KEY = ("fake", "fp32", "det")       # the PROVISIONAL key --tolerances reports on by default
+TT_BF16_KEY = ("tt", "bf16", "det")           # the PROVISIONAL key --tt-bf16 --tolerances reports on by default
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -246,13 +260,6 @@ def _saxpy(inp, params, a=None, sign=1, swap=False, fused=False, unwritten=False
     return {"y": y + F32(sign) * (a * x)}
 
 
-def _bf16(value):
-    """value rounded to bfloat16 (to nearest even), as a float32."""
-    bits = np.array([value], dtype=F32).view(np.uint32)
-    bits = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) << 16
-    return bits.astype(np.uint32).view(F32)[0]
-
-
 SAXPY = (
     _pass("a*x + y", _saxpy, "two roundings: the product, then the sum"),
     _pass("fused multiply-add", partial(_saxpy, fused=True),
@@ -260,7 +267,7 @@ SAXPY = (
     _wrong("sign flipped", partial(_saxpy, sign=-1), "y - a*x"),
     _wrong("x and y swapped", partial(_saxpy, swap=True), "a*y + x"),
     _wrong("a read as an integer", partial(_saxpy, a=F32(2)), "a = 2 instead of 2.5"),
-    _wrong("a rounded to bfloat16", lambda inp, p: _saxpy(inp, p, a=_bf16(p["a"])), "a in bfloat16",
+    _wrong("a rounded to bfloat16", lambda inp, p: _saxpy(inp, p, a=round_to_bf16(F32(p["a"]))), "a in bfloat16",
            fails=(), undetectable="a = 2.5 is exact in bfloat16 (and float16), so rounding it changes nothing"),
     _wrong("y not written", partial(_saxpy, unwritten=True), "the in-place output keeps the input y"),
 )
@@ -1177,8 +1184,28 @@ class Judged:
         return max(self.outputs, key=lambda name: self.outputs[name].ratio)
 
 
-def judge(op, case, seed, inputs, refs, table):
-    """[Judged] for every candidate of op on case, from its inputs and {output: Refs}; table: {(op, output): Tol}."""
+def bf16_inputs(inputs):
+    """The inputs of the Tenstorrent bfloat16 model (module docstring): every float32 input rounded to bfloat16
+    by ref/bf16_case.py's round_to_bf16, the labels (int32) as they are; read-only."""
+    return round_inputs(inputs, [name for name, array in inputs.items() if array.dtype == F32])
+
+
+def bf16_outputs(outputs):
+    """The outputs of the Tenstorrent bfloat16 model: each finite element rounded to bfloat16 once (round_to_bf16);
+    a NaN or an infinity stays as it is (compare() fails a result that has one, whatever its value)."""
+    rounded = {}
+    for name, array in outputs.items():
+        finite = np.isfinite(array)
+        array = array.copy()
+        array[finite] = round_to_bf16(array[finite])
+        rounded[name] = array
+    return rounded
+
+
+def judge(op, case, seed, inputs, refs, table, bf16=False):
+    """[Judged] for every candidate of op on case, from its inputs and {output: Refs}; table: {(op, output): Tol}.
+    bf16: the Tenstorrent bfloat16 model, each output rounded to bfloat16 once (bf16_outputs; inputs and refs are
+    the model's: bf16_inputs, and the reference recomputed from them)."""
     ref = judged_against(op)
     label = label_of(case.name)
     judged = []
@@ -1189,6 +1216,8 @@ def judge(op, case, seed, inputs, refs, table):
             expectation = "must fail" if candidate.must_fail(label) else "not detectable"
         with np.errstate(all="ignore"):
             outputs = run(op, candidate, case, inputs)
+        if bf16:
+            outputs = bf16_outputs(outputs)
         one = Judged(op, case.name, seed, candidate, expectation)
         for name, result in outputs.items():
             e = getattr(refs[name], ref).astype(np.float64)
@@ -1207,18 +1236,25 @@ def judge(op, case, seed, inputs, refs, table):
     return judged
 
 
-def judge_case(op, case, seed, table):
+def judge_case(op, case, seed, table, bf16=False):
     """judge() on the case's inputs as ref/dump.py draws them at seed and both runs of the reference (the dumped
-    files at this seed), BLAS on one thread."""
+    files at this seed), BLAS on one thread. bf16: the Tenstorrent bfloat16 model instead (module docstring): the
+    drawn inputs rounded (bf16_inputs) and both runs of the reference recomputed from them by ref/bf16_case.py's
+    reference_outputs, the function of the harness's derived cases."""
     with threadpool_limits(limits=1, user_api="blas"):
         inputs = draw_inputs(seed, op, case)
+        if bf16:
+            inputs = bf16_inputs(inputs)
+            refs = {name: Refs(fp32, fp64) for name, (fp64, fp32) in reference_outputs(op, case, inputs).items()}
+            return judge(op, case, seed, inputs, refs, table, bf16=True)
         fp64 = run_reference(op, case, _as_float64(inputs), np.dtype("<f8"), "fp64")
         fp32 = run_reference(op, case, inputs, np.dtype("<f4"), "fp32")
         return judge(op, case, seed, inputs, {name: Refs(fp32[name], fp64[name]) for name in case.expected}, table)
 
 
-def judge_all(ops, batches, seeds, table):
-    """[Judged] for every case of ops at the batch sizes and seeds (cases without _b<B> once per seed)."""
+def judge_all(ops, batches, seeds, table, bf16=False):
+    """[Judged] for every case of ops at the batch sizes and seeds (cases without _b<B> once per seed); bf16: the
+    Tenstorrent bfloat16 model (judge_case)."""
     results = []
     for seed in seeds:
         for op in ops:
@@ -1227,7 +1263,7 @@ def judge_all(ops, batches, seeds, table):
                 for case in OPS[op].cases(batch):
                     if case.name not in seen:
                         seen.add(case.name)
-                        results.extend(judge_case(op, case, seed, table))
+                        results.extend(judge_case(op, case, seed, table, bf16))
     return results
 
 
@@ -1469,6 +1505,14 @@ TOLERANCE_LEGEND = (
 )
 
 
+TT_BF16_MODEL = (
+    "Model: the Tenstorrent bfloat16 model (--tt-bf16). Every float32 input rounded to bfloat16 (ref/bf16_case.py, "
+    "round_to_bf16; the labels as they are), both expected outputs recomputed from those inputs (ref/bf16_case.py, "
+    "reference_outputs), every computation in float32 on them, and each of its outputs rounded to bfloat16 once. "
+    "Every d, s and ratio below is against the recomputed expected outputs."
+)
+
+
 def report_tolerances(judged, key, table):
     """Markdown: the rule's values and the ratios at the key's table (TOLERANCE_LEGEND), and the margin's basis."""
     sections = [
@@ -1511,17 +1555,23 @@ def main(argv=None):
                       help="print the tolerance rule's values from the must-pass computations over the batch sizes "
                            "and seeds, and every computation's ratio at the key's table in tests/tolerances.py")
     parser.add_argument("--key", help="with --tolerances: the PROVISIONAL key backend/precision/determinism "
-                                      f"(default: {'/'.join(TOLERANCE_KEY)})")
+                                      f"(default: {'/'.join(TOLERANCE_KEY)}; with --tt-bf16 {'/'.join(TT_BF16_KEY)})")
+    parser.add_argument("--tt-bf16", action="store_true",
+                        help="with --tolerances: the Tenstorrent bfloat16 model (bfloat16 inputs, the reference "
+                             "recomputed from them, float32 arithmetic, every output rounded to bfloat16 once)")
     args = parser.parse_args(argv)
     batches, seeds = args.batch or [100, 128], args.seed or [0]
     ops = args.op or list(CANDIDATES)
     if args.key is not None and not args.tolerances:
         parser.error("--key goes with --tolerances")
+    if args.tt_bf16 and not args.tolerances:
+        parser.error("--tt-bf16 goes with --tolerances")
     if args.tolerances:
-        key = tuple(args.key.split("/")) if args.key else TOLERANCE_KEY
+        key = tuple(args.key.split("/")) if args.key else TT_BF16_KEY if args.tt_bf16 else TOLERANCE_KEY
         if key not in tolerances.PROVISIONAL:
-            parser.error(f"--key {args.key}: not a key of tests/tolerances.py's PROVISIONAL")
-        command = " ".join(["uv run python -m tests.fp32_candidates --tolerances"]
+            parser.error(f"--key {'/'.join(key)}: not a key of tests/tolerances.py's PROVISIONAL")
+        command = " ".join(["uv run python -m tests.fp32_candidates"] + (["--tt-bf16"] if args.tt_bf16 else [])
+                           + ["--tolerances"]
                            + [f"--batch {batch}" for batch in args.batch or []]
                            + [f"--seed {seed}" for seed in args.seed or []]
                            + [f"--op {op}" for op in args.op or []]
@@ -1529,8 +1579,10 @@ def main(argv=None):
         print(f"`{command}`\n")  # the first line names the command, as with --minima
         print("\n".join(environment_lines(environment_fields())) + "\n")  # what the figures depend on
         print(f"Batch sizes {batches}, seeds {seeds}.\n")
+        if args.tt_bf16:
+            print(f"{TT_BF16_MODEL}\n")
         table = tolerances.PROVISIONAL[key]
-        print(report_tolerances(judge_all(ops, batches, seeds, table), key, table))
+        print(report_tolerances(judge_all(ops, batches, seeds, table, bf16=args.tt_bf16), key, table))
         return 0
     if args.minima:
         command = " ".join(["uv run python -m tests.fp32_candidates --minima"]

@@ -48,11 +48,12 @@ The session:
    runner is started, scripts/device_check.py checks the hardware backends (cuda, vk, tt) whose runner is there,
    once, read only (CONTEXT §1.7); a backend whose runner is missing starts nothing and is not checked, and fake
    is never checked. If a device is busy or the check cannot run, the session stops (exit 2, interrupted) with
-   the check's output, and no runner is started. Then each runner's `list` is called. The results (Discovery) are
-   kept on the config; the session fixture runner_lists hands the same results to tests/test_registry.py. The
-   device check runs just before the first runner starts, not when the session starts, so that a session that
-   starts no runner reads no device. A missing runner of a hardware backend fails with the way to build it and
-   the CPU-only command, `uv run pytest --backends=fake` (README, "CPU-only checks").
+   the check's output, and no runner is started. Then each runner's `list` is called, and for bk_tt
+   (DESCRIBED_BACKENDS) after it the argument-less `describe` (describe_problem), never for the other runners. The
+   results (Discovery) are kept on the config; the session fixture runner_lists hands the same results to
+   tests/test_registry.py. The device check runs just before the first runner starts, not when the session
+   starts, so that a session that starts no runner reads no device. A missing runner of a hardware backend fails
+   with the way to build it and the CPU-only command, `uv run pytest --backends=fake` (README, "CPU-only checks").
 2. Parameters of test_runner_case (fixture runner_case), id backend/op/variant/case: one per listed (op,
    variant) and case of the op, the case directories checked against the case spec first: the cases of
    ref/case_spec.py at tests/case_files.DUMP_BATCHES, by tests/case_files.dump_problems(), for every op a requested
@@ -67,8 +68,12 @@ The session:
    - cases/<entry> for a problem of no op (an entry at the top that is not an op): fails always.
    Besides: backend/no-runner for a missing runner (missing as above), backend/list-error for a runner whose
    `list` failed, printed no line, printed more than LIST_OUTPUT_LIMIT bytes or a line that is not "op variant
-   kind precision determinism" (fails always). No parameter at all (no backend requested) is a collection error
-   (empty_parameter_set_mark = fail_at_collect, pyproject.toml). The tests of tests/test_registry.py,
+   kind precision determinism" (fails always), and tt/describe-error for a bk_tt whose `describe` failed, printed
+   more than LIST_OUTPUT_LIMIT bytes, a line that is not "<op> <variant> <key>: <value>" or a key twice, or does not
+   describe exactly the listed (op, variant) pairs with the listed kinds (fails always; nothing falls back to the
+   original cases). Each bk_tt parameter carries its variant's `describe` entry (RunnerCase.description). No
+   parameter at all (no backend requested) is a collection error (empty_parameter_set_mark = fail_at_collect,
+   pyproject.toml). The tests of tests/test_registry.py,
    test_runner_cli.py, test_runner_bad_cases.py and test_runner_iterations.py take one parameter per requested
    backend (fixture registry_backend); for a backend whose runner file is missing, the first of them in each
    module stands for the missing runner (missing as above) and the others are deselected, their number shown in
@@ -76,10 +81,19 @@ The session:
    failure per module and not one per test.
 3. Each parameter runs its runner once (Harness.check):
    `<runner> run <op> --variant <v> --case <case dir> --out <out dir> --warmup <w> --iters <i>`, and the
-   outcome follows the table below. The out dir is <out-dir>/<backend>/<op>/<variant>/<case>/. The harness
-   guarantees the runner an empty directory there; a runner's own clean-up at start is not relied on. Before
-   the run, whatever is at that path is removed: a file or a symbolic link (the link, not what it points to), or
-   a directory with everything in it (files, sub-directories, links, read-only entries; a directory without
+   outcome follows the table below. The case dir is the case's own, except for a bk_tt variant whose `describe`
+   entry gives an input (an in-place one included) the format Float16_b: that variant runs on a derived case
+   (ref/bf16_case.py, made once per session under <out-dir>/bf16_cases/<op>/<case>/<key>/ by the Harness's
+   DerivedCases): the same manifest, its Float16_b inputs rounded to bfloat16 by ref/bf16_case.py's round_to_bf16,
+   the harness's one rounding to bfloat16 (the runner gets values bfloat16 represents exactly and rounds nothing),
+   the other inputs and the params as they are, and its expected outputs recomputed from those inputs by the
+   reference (kind passthrough_bf16: the fp32 files of its Float16_b outputs rounded instead, nothing recomputed). A
+   stub runs on the case's own directory. A `describe` entry that gives no case to run on (no format, a format
+   that does not fit a tensor's dtype, a tensor the case does not have) fails the parameter. The out dir is
+   <out-dir>/<backend>/<op>/<variant>/<case>/ (named after the case's own directory). The harness guarantees
+   the runner an empty directory there; a runner's own clean-up at start is not relied on. Before the run,
+   whatever is at that path is removed: a file or a symbolic link (the link, not what it points to), or a
+   directory with everything in it (files, sub-directories, links, read-only entries; a directory without
    write or search permission is made writable first), left by a run of the same case that passed, failed or
    timed out, in this session or an earlier one. Then the harness creates the directory and checks, immediately
    before the runner starts, that it is an empty directory of its own; if it cannot, the parameter fails. So a
@@ -111,8 +125,10 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
   - zeros: every output is float32 of the manifest shape and all zero, and compare() fails it as "tolerance"
     under the runner's own key (lookup with the list's precision and determinism, per output; BatchNorm's
     entries judge against the fp64 file) and as "bitwise" under EXACT; a missing key fails;
-  - passthrough_bf16: every output float32 of the manifest shape and finite; its error against the fp32 file is
-    reported in the summary section "passthrough_bf16 error", not judged;
+  - passthrough_bf16: every output float32 of the manifest shape and finite; its error against the case's own fp32
+    file is reported in the summary section "passthrough_bf16 error", not judged; on a derived case (bk_tt) every
+    output must also equal the derived case's fp32 file (the original rounded to bfloat16) bit for bit (EXACT): the
+    device's round trip of values bfloat16 represents exactly loses nothing;
   - kernel: compare() passes for every output under lookup(backend, precision, determinism, op, output,
     variant=<variant>): the variant's override in tests/tolerances.py's OVERRIDES where it has one for that
     output, else the table's entry (a failure under an override names it and the entry it replaces); a missing
@@ -123,7 +139,9 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
     around the expected one, so every launch is within it exactly when the minimum and the maximum are: the
     envelope judges every launch, warm-up launches included, where <name>.npy alone judges the last. (A
     kernel listed det is held to the same by the runner itself, which fails a launch whose output differs from the
-    first launch's in any bit.) The skeleton kinds never use an override.
+    first launch's in any bit.) The skeleton kinds never use an override. A kernel that ran on a derived case is
+    judged against the derived case's expected outputs, the reference recomputed from its rounded inputs (a failure
+    says so); how far that reference moved from the case's own goes to the summary section "bfloat16 inputs".
 
 The case manifest is read before the run and must have exactly CONTEXT §6's eight keys (a missing or any other
 key fails the parameter), name the op and the case directory, and have expected-output entries of exactly the
@@ -134,7 +152,8 @@ parameters that stand for them, skipped or failed, the number of tests deselecte
 requested backend whose runner is missing and of which the selection (-k, -m, --deselect) left no test, as a
 statement and not a failure, and the CPU-only command, once, when a hardware runner is missing; under
 --collect-only, which runs nothing, the number of collected tests that would stand for them);
-"passthrough_bf16 error"; "dump check notes" (step 0);
+"passthrough_bf16 error"; "bfloat16 inputs" (per kernel output judged against a derived case: the largest
+|recomputed fp64 - original fp64|, information); "dump check notes" (step 0);
 "tolerance overrides", in every session in which tests/tolerances.py has one (tolerances.overrides()), whether or
 not a test of its variant ran: per override its key, op, variant and output, its bound and the table's entry it
 replaces, its reason; whether a runner of this session lists the variant as a kernel under that key ("used"; "not
@@ -154,6 +173,14 @@ of this harness, which the outcomes above judge and which the runners and other 
   (stub: a placeholder that exits 2; passthrough, passthrough_bf16, zeros: the skeleton variants of the same
   name; kernel: a kernel); determinism det or nondet (nondet: the order of additions can change between runs,
   e.g. atomics; CONTEXT §8). tests/test_registry.py checks the list against ref/case_spec.py's OPS.
+- `describe` (bk_tt only; DESCRIBED_BACKENDS), without arguments: exit 0 and one line per key of every listed (op,
+  variant), "<op> <variant> <key>: <value>" (ref/bf16_case.py, parse_described: op and variant of letters, digits
+  and _, the key of letters, digits, _ and ., one space between op, variant and key, ": " before a non-empty value;
+  no key twice for a pair), with at least the key kind (the list's kind) and, for every kind but stub, format (the
+  format of the float32 tensors: Float32 or Float16_b) and format.<tensor> for a tensor of its own format (a float32
+  tensor Float32 or Float16_b, an int32 tensor Int32); other keys (math_fidelity, view, padding.<tensor>) are not
+  read here. The pairs described are exactly the pairs listed. bk_tt rounds nothing: given a Float16_b input that
+  bfloat16 does not represent exactly, it exits 1 (the harness gives it only exact values, through a derived case).
 - A run that is not implemented exits 2 with SENTINEL, `BK_NOT_IMPLEMENTED op=<op> variant=<v>`, as the last
   line of stderr, and writes no timing.json.
 - timing.json (timing_problems): exactly CONTEXT §7's keys, and "spec" for bk_vk only (spec_problems): the
@@ -234,6 +261,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from ref.bf16_case import Bf16CaseError, DerivedCases, parse_described
 from ref.case_spec import BACKENDS as HARDWARE_BACKENDS
 from ref.dump_check import check_tree
 from tests import case_files, tolerances
@@ -288,7 +316,11 @@ MEDIAN_TOLERANCE_MS = 1e-6
 
 KILL_GRACE_S = 5.0  # after SIGTERM to a timed-out runner's group, the time before SIGKILL
 OUTPUT_TAIL_BYTES = 64 * 1024  # kept of a run's stdout and of its stderr: the failure message and the sentinel
-LIST_OUTPUT_LIMIT = 1024 * 1024  # a `list` that prints more on stdout is a list-error
+LIST_OUTPUT_LIMIT = 1024 * 1024  # a `list` (or `describe`) that prints more on stdout is a list-error (describe-error)
+# The backends whose runner describes its variants' device formats (`describe`, step 1) and whose variants with
+# bfloat16 inputs run on derived cases (ref/bf16_case.py; Harness.check): bk_tt alone.
+DESCRIBED_BACKENDS = ("tt",)
+DERIVED_CASES_DIRECTORY = "bf16_cases"  # <out-dir>/bf16_cases/<op>/<case>/<key>/: the session's derived cases
 READ_CHUNK = 64 * 1024
 DEVICE_CHECK_TIMEOUT_S = 300  # device_check.py runs up to three nvidia-smi queries of at most 30 s each
 STDERR_TAIL_LINES = 20
@@ -630,7 +662,9 @@ def parse_list(text):
 @dataclass(frozen=True)
 class Discovery:
     """A backend's runner and its `list`: rows, or the problem that left none (missing: the runner file is not
-    there)."""
+    there; stage: which command the problem came from, "list" or "describe"). For a backend of DESCRIBED_BACKENDS
+    also its argument-less `describe`: described, {(op, variant): ((key, value), ...)} for every listed (op,
+    variant) (describe_problem)."""
 
     backend: str
     runner: Path
@@ -639,6 +673,8 @@ class Discovery:
     rows: tuple[ListRow, ...] = ()
     problem: str | None = None
     missing: bool = False
+    described: dict | None = None
+    stage: str = "list"
 
 
 def runner_path(backend, options):
@@ -704,7 +740,49 @@ def _discover(backend, path, options):
         return Discovery(backend, path, command, list_run, problem=f"`list` of {path}: {error}")
     if not rows:
         return Discovery(backend, path, command, list_run, problem=f"`list` of {path} printed no (op, variant)")
-    return Discovery(backend, path, command, list_run, rows)
+    if backend not in DESCRIBED_BACKENDS:
+        return Discovery(backend, path, command, list_run, rows)
+    try:
+        describe_run = run_process([*command, "describe"], options.timeout, stdout_limit=LIST_OUTPUT_LIMIT)
+    except OSError as error:
+        return Discovery(backend, path, command, list_run, problem=f"`describe` of {path} cannot be started: {error}",
+                         stage="describe")
+    problem, described = describe_problem(rows, describe_run, path)
+    if problem is not None:
+        return Discovery(backend, path, command, list_run, problem=problem, stage="describe")
+    return Discovery(backend, path, command, list_run, rows, described=described)
+
+
+def describe_problem(rows, done, path):
+    """(None, {(op, variant): ((key, value), ...)}) from a runner's argument-less `describe` (the run done), or
+    (the problem, None): the run failed (the problem then also holds the command, its exit and its stderr's tail, as
+    a failed `list`'s) or printed more than LIST_OUTPUT_LIMIT bytes, a line is not "<op> <variant> <key>: <value>"
+    or repeats a key (ref/bf16_case.py, parse_described), the (op, variant) pairs differ from the list's, or a
+    pair's kind is missing or not the list's."""
+    what = f"`describe` of {path}"
+    if done.returncode != 0:
+        return (f"{what} failed (bk_tt describes every listed variant; the harness reads the formats of its tensors "
+                f"from it): {done.describe()}"), None
+    if done.stdout_bytes > LIST_OUTPUT_LIMIT:
+        return f"{what} printed {done.stdout_bytes} bytes, more than {LIST_OUTPUT_LIMIT}", None
+    try:
+        described = parse_described(done.stdout)
+    except ValueError as error:
+        return f"{what}: {error}", None
+    listed = {(row.op, row.variant): row.kind for row in rows}
+    missing = [" ".join(pair) for pair in listed if pair not in described]
+    extra = [" ".join(pair) for pair in described if pair not in listed]
+    if missing or extra:
+        return (f"{what} does not describe what `list` lists: "
+                + "; ".join(part for part in (missing and f"not described: {', '.join(missing[:5])}"
+                                              + (f" and {len(missing) - 5} more" if len(missing) > 5 else ""),
+                                              extra and f"not listed: {', '.join(extra[:5])}"
+                                              + (f" and {len(extra) - 5} more" if len(extra) > 5 else ""))
+                            if part)), None
+    for pair, kind in listed.items():
+        if described[pair].get("kind") != kind:
+            return (f"{what}: {' '.join(pair)} has kind {described[pair].get('kind')!r}, `list` says {kind!r}"), None
+    return None, {pair: tuple(entry.items()) for pair, entry in described.items()}
 
 
 def discover(config):
@@ -814,7 +892,9 @@ def runner_lists(request):
 @dataclass(frozen=True)
 class RunnerCase:
     """One parameter of test_runner_case: a listed (op, variant) of a backend on one case directory, or, with
-    problem set, what stands in its place (missing: a missing runner, an op without cases or a missing case)."""
+    problem set, what stands in its place (missing: a missing runner, an op without cases or a missing case).
+    description: for a backend of DESCRIBED_BACKENDS, the variant's `describe` entry, ((key, value), ...) (its kind
+    and formats: Harness.check derives the case it runs on from them); None for the other backends."""
 
     id: str
     backend: str
@@ -823,6 +903,7 @@ class RunnerCase:
     case_dir: Path | None = None
     problem: str | None = None
     missing: bool = False
+    description: tuple | None = None
 
 
 def _case_problems(root):
@@ -852,8 +933,9 @@ def _case_problems(root):
 SKIP_HINT = "--allow-missing-backend makes this a skip, CONTEXT §1.5"
 
 
-def _op_params(backend, command, row, root, spec_names, by_entry):
-    """The parameters of one listed (op, variant) of backend (module docstring, step 2)."""
+def _op_params(backend, command, row, root, spec_names, by_entry, description=None):
+    """The parameters of one listed (op, variant) of backend (module docstring, step 2), each carrying the
+    variant's description (RunnerCase.description)."""
     prefix, op_dir = f"{backend}/{row.op}/{row.variant}", root / row.op
     entries = sorted(path.name for path in op_dir.iterdir()) if op_dir.is_dir() else []
     present = {name for name in entries if (op_dir / name).is_dir()}
@@ -881,7 +963,7 @@ def _op_params(backend, command, row, root, spec_names, by_entry):
         else:
             params.append(RunnerCase(f"{prefix}/{name}", backend, command, row, path,
                                      f"{path}: not a case directory of {row.op} in ref/case_spec.py"))
-    return params
+    return [dataclasses.replace(param, description=description) for param in params]
 
 
 def runner_cases(config):
@@ -899,11 +981,12 @@ def runner_cases(config):
               for index, problem in enumerate(others)]
     for backend, found in discovered.items():
         if found.problem is not None:
-            name = "no-runner" if found.missing else "list-error"
+            name = "no-runner" if found.missing else f"{found.stage}-error"
             params.append(RunnerCase(f"{backend}/{name}", backend, problem=found.problem, missing=found.missing))
             continue
         for row in found.rows:
-            params += _op_params(backend, found.command, row, root, spec.get(row.op), by_entry)
+            description = None if found.described is None else found.described[(row.op, row.variant)]
+            params += _op_params(backend, found.command, row, root, spec.get(row.op), by_entry, description)
     return params
 
 
@@ -1145,8 +1228,10 @@ def _result(result):
 @dataclass
 class Record:
     """What the summary sections (SUMMARY_SECTIONS) report: the parameters that stand for something missing (id,
-    reason, skipped), the error of every passthrough_bf16 output (id, output, CompareResult against the fp32
-    file), the dump check's notes, and what the candidate tests found the tolerance overrides to admit."""
+    reason, skipped), the error of every passthrough_bf16 output (id, output, CompareResult against the original
+    fp32 file), how far the recomputed fp64 reference of every kernel output judged against a derived case moved from
+    the original one (id, output, the derived case's directory, max |recomputed - original|), the dump check's notes,
+    and what the candidate tests found the tolerance overrides to admit."""
 
     missing: list = field(default_factory=list)
     deselected_for_missing: int = 0  # the tests one_stand_in_per_module left out for a missing runner
@@ -1154,6 +1239,7 @@ class Record:
     unselected_missing: list = field(default_factory=list)  # backends with a missing runner and no test selected
     collected_stand_ins: int = 0  # the collected tests that stand for a missing runner or missing cases
     bf16: list = field(default_factory=list)
+    bf16_inputs: list = field(default_factory=list)  # kernels judged against a derived case (_bf16_inputs_section)
     dump_notes: list = field(default_factory=list)
     admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
     candidates_ran: bool = False  # override_report was set up: the candidate tests ran in this session
@@ -1181,6 +1267,9 @@ def _remove_tree(directory):
 
 @dataclass(frozen=True)
 class Harness:
+    """Runs and judges one parameter (check). derived_cases: the session's derived cases (ref/bf16_case.py,
+    DerivedCases) under <out_dir>/DERIVED_CASES_DIRECTORY, which the fixture harness and isolated() give it."""
+
     out_dir: Path
     warmup: int
     iters: int
@@ -1188,17 +1277,20 @@ class Harness:
     allow_missing: bool
     record: Record
     kill_grace: float = KILL_GRACE_S
+    derived_cases: DerivedCases | None = None
 
     def isolated(self, out_dir, **changes):
-        """A copy with its own out_dir and an empty Record (for the harness's own tests)."""
-        return dataclasses.replace(self, out_dir=Path(out_dir), record=Record(), **changes)
+        """A copy with its own out_dir, an empty Record and its own derived cases (for the harness's own tests)."""
+        return dataclasses.replace(self, out_dir=Path(out_dir), record=Record(),
+                                   derived_cases=DerivedCases(Path(out_dir) / DERIVED_CASES_DIRECTORY), **changes)
 
-    def runner_case(self, backend, command, line, case_dir):
-        """A RunnerCase of backend's runner command, listed as line, on case_dir (for the harness's own tests)."""
+    def runner_case(self, backend, command, line, case_dir, description=None):
+        """A RunnerCase of backend's runner command, listed as line, on case_dir, with the variant's description
+        ({key: value}, as `describe` gives it; None for a backend that has none) (for the harness's own tests)."""
         (row,) = parse_list(line)
         case_dir = Path(case_dir)
         return RunnerCase(f"{backend}/{row.op}/{row.variant}/{case_dir.name}", backend, tuple(command), row,
-                          case_dir)
+                          case_dir, description=None if description is None else tuple(description.items()))
 
     def stand_in(self, id, problem, missing):
         """A missing runner or op without cases: fail, or skip with --allow-missing-backend (counted in the summary);
@@ -1214,9 +1306,11 @@ class Harness:
         if rc.problem is not None:
             self.stand_in(f"test_runner_case[{rc.id}]", rc.problem, rc.missing)
         case = self._case(rc)
+        derived = self._derived(rc, case)
         out = self.out_dir / rc.backend / rc.row.op / rc.row.variant / case.name
         self._empty(out, case.path)
-        command = [*rc.command, "run", rc.row.op, "--variant", rc.row.variant, "--case", case.path, "--out", out,
+        run_case = case.path if derived is None else derived.path
+        command = [*rc.command, "run", rc.row.op, "--variant", rc.row.variant, "--case", run_case, "--out", out,
                    "--warmup", self.warmup, "--iters", self.iters]
         self._check_empty(out)  # immediately before the runner starts
         try:
@@ -1224,7 +1318,22 @@ class Harness:
         except OSError as error:
             pytest.fail(f"cannot start `{shlex.join(map(str, command))}`: {error}", pytrace=False)
         self.record.last_run = done
-        self._judge(rc, case, out, done)
+        self._judge(rc, case, out, done, derived)
+
+    def _derived(self, rc, case):
+        """The derived case (ref/bf16_case.py, Derived) the variant runs on for a backend of DESCRIBED_BACKENDS, made
+        from its description (DerivedCases.case_for); None for another backend and where the variant runs on the
+        original case (a stub, no Float16_b input). A description that gives no derived case fails the parameter."""
+        if rc.backend not in DESCRIBED_BACKENDS:
+            return None
+        if rc.description is None:
+            pytest.fail(f"{rc.row.op} {rc.row.variant}: no `describe` entry for a {rc.backend} variant (step 1)",
+                        pytrace=False)
+        try:
+            return self.derived_cases.case_for(case.path, dict(rc.description))
+        except Bf16CaseError as error:
+            pytest.fail(f"{case.path}: no case for {rc.backend} {rc.row.op} {rc.row.variant} to run on, from its "
+                        f"`describe` entry {dict(rc.description)}: {error}", pytrace=False)
 
     def _case(self, rc):
         case = case_files.DumpedCase(rc.row.op, rc.case_dir.name, rc.case_dir)
@@ -1264,7 +1373,7 @@ class Harness:
         if left:
             pytest.fail(f"the output directory {out} is not empty before the run: {left}", pytrace=False)
 
-    def _judge(self, rc, case, out, done):
+    def _judge(self, rc, case, out, done, derived=None):
         kind, timing = rc.row.kind, out / TIMING_FILE
 
         def fail(what):
@@ -1295,7 +1404,7 @@ class Harness:
         if timing.is_file():
             problems += timing_problems(timing.read_text(encoding="utf-8", errors="replace"), rc, case.name,
                                         self.warmup, self.iters)
-        problems += self._output_problems(rc, case, out)
+        problems += self._output_problems(rc, case, out, derived)
         if problems:
             fail("\n".join(problems))
 
@@ -1326,10 +1435,13 @@ class Harness:
                          for name in older]
         return problems
 
-    def _output_problems(self, rc, case, out):
+    def _output_problems(self, rc, case, out, derived=None):
         """Each output's file judged by its kind; for a kernel listed nondet also its two envelope files, by the same
         Tol (the module docstring: the envelope of every launch is within an interval exactly when every launch is),
-        each problem naming its file."""
+        each problem naming its file. With a derived case (Harness._derived) the expected outputs are the derived
+        case's: the reference recomputed from the rounded inputs (mode kernel) or the rounded fp32 files (mode
+        passthrough_bf16); a kernel's outputs are recorded for the summary section of bfloat16 inputs."""
+        judged = case if derived is None else case_files.DumpedCase(case.op, case.name, derived.path)
         files = [(name, f"{name}.npy", name) for name in case.outputs]
         if self._envelope(rc):
             files += [(name, f"{name}.{key}.npy", f"{name}.{key}.npy ({what})") for name in case.outputs
@@ -1345,14 +1457,20 @@ class Harness:
                 problems.append(f"{file} cannot be read: {error}")
                 continue
             try:
-                refs = case_files.refs(case, name)
+                refs = case_files.refs(judged, name)
+                original = refs if derived is None else case_files.refs(case, name)
             except (OSError, ValueError) as error:
                 problems.append(f"{name}: the expected output cannot be read: {error}")
                 continue
-            problems += [f"{label}: {problem}" for problem in self._judge_output(rc, name, actual, refs)]
+            problems += [f"{label}: {problem}" for problem in self._judge_output(rc, name, actual, refs, original,
+                                                                                derived)]
+            if derived is not None and rc.row.kind == "kernel" and file == f"{name}.npy":
+                self.record.bf16_inputs.append((rc.id, name, derived.path, derived.fp64_shift.get(name)))
         return problems
 
-    def _judge_output(self, rc, name, actual, refs):
+    def _judge_output(self, rc, name, actual, refs, original=None, derived=None):
+        """The problems of one output file by its kind, against refs (the derived case's where there is one; original:
+        the original case's, for passthrough_bf16's reported error)."""
         kind, row = rc.row.kind, rc.row
         if kind == "passthrough":
             result = compare(actual, refs, EXACT)
@@ -1380,8 +1498,14 @@ class Harness:
         if kind == "passthrough_bf16":
             if not np.isfinite(actual).all():
                 return [f"{np.count_nonzero(~np.isfinite(actual))} elements are NaN or Inf"]
-            self.record.bf16.append((rc.id, name, compare(actual, refs, EXACT)))
-            return []
+            self.record.bf16.append((rc.id, name, compare(actual, refs if original is None else original, EXACT)))
+            if derived is None:
+                return []
+            result = compare(actual, refs, EXACT)
+            if result.ok:
+                return []
+            return [f"not the derived case's fp32 file (rounded to bfloat16, {derived.path}) bit for bit: "
+                    f"{_result(result)}"]
         # kernel: the variant's override where it has one (tests/tolerances.py, OVERRIDES), else the table's entry
         try:
             tol = lookup(rc.backend, row.precision, row.determinism, row.op, name, variant=row.variant)
@@ -1392,7 +1516,9 @@ class Harness:
         if result.ok:
             return []
         override = f" (the override of variant {row.variant}, in place of {default})" if tol != default else ""
-        return [f"compare() under {tol}{override}: {_result(result)}"]
+        against = "" if derived is None else (f" against the reference recomputed from the inputs rounded to bfloat16 "
+                                              f"({derived.path})")
+        return [f"compare() under {tol}{override}{against}: {_result(result)}"]
 
 
 @pytest.fixture(scope="session")
@@ -1405,7 +1531,7 @@ def conftest_module():
 def harness(request):
     options = request.config.stash[OPTIONS]
     return Harness(options.out_dir, options.warmup, options.iters, options.timeout, options.allow_missing,
-                   request.config.stash[RECORD])
+                   request.config.stash[RECORD], derived_cases=DerivedCases(options.out_dir / DERIVED_CASES_DIRECTORY))
 
 
 @dataclass(frozen=True)
@@ -1511,6 +1637,17 @@ def _bf16_section(reporter, config, record):
                             f"{f'{result.n_over}/{result.n_total}':>16}")
 
 
+def _bf16_inputs_section(reporter, config, record):
+    if not record.bf16_inputs:
+        return
+    reporter.section("bfloat16 inputs: how far rounding them moved the fp64 reference (information, not judged)")
+    reporter.write_line("Each kernel output below ran on a derived case (ref/bf16_case.py: its Float16_b inputs "
+                        "rounded to bfloat16) and was judged against the reference recomputed from those inputs.")
+    reporter.write_line(f"{'test':<60} {'output':<8} {'max |recomputed fp64 - original fp64|':>40}")
+    for id, name, _, shift in record.bf16_inputs:
+        reporter.write_line(f"{id:<60} {name:<8} {shift:>40.3g}")
+
+
 def _dump_notes_section(reporter, config, record):
     if not record.dump_notes:
         return
@@ -1537,7 +1674,7 @@ def _override_use(config, entry):
         return "not known: no runner was listed in this session (no runner test was collected)"
     found = discovered[entry.backend]
     if found.problem is not None:
-        state = "missing" if found.missing else "not listed (its list failed)"
+        state = "missing" if found.missing else f"not listed (its {found.stage} failed)"
         return f"not used by any listed variant: the {entry.backend} runner is {state}"
     rows = [row for row in found.rows if (row.op, row.variant) == (entry.op, entry.variant)]
     if any(row.kind == "kernel" and (entry.backend, row.precision, row.determinism) == entry.key for row in rows):
@@ -1594,7 +1731,8 @@ def _overrides_section(reporter, config, record):
 
 
 # The summary's sections, in this order: each prints nothing when it has nothing to report.
-SUMMARY_SECTIONS = (_missing_section, _bf16_section, _dump_notes_section, _overrides_section)
+SUMMARY_SECTIONS = (_missing_section, _bf16_section, _bf16_inputs_section, _dump_notes_section,
+                    _overrides_section)
 
 
 def pytest_terminal_summary(terminalreporter, config):

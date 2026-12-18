@@ -2,20 +2,22 @@
 table covering every output of OPS, the candidate test on the dumped cases, the values being the rule's for the
 pinned must-pass measurements or widened under the revision rule, and the overrides being valid and tested.
 
-The candidate test (test_candidates_under_the_table): at the values of every distinct table of the fp32 keys
+The candidate test (test_candidates_under_the_table): at the values of every distinct table with a derivation
 (once per table object, under its first key, the ids naming every key that shares it: tests/tolerances.py,
-tables()), on every case in cases/ (seed 0), every must-pass computation of tests/fp32_candidates.py (a correct
-float32 computation) passes compare() on every output, and every computation tagged must fail in the case's label
-(a plausible wrong one) fails it on some output. The tags were set by distances to the fp64 file; these tests
-judge each op against its prescribed file (the entry's Tol.ref: fp64 for BatchNorm, fp32 otherwise). A must-fail
-computation that the values do not catch is not fixed by changing a value: it is pinned in UNCAUGHT with its
-ratio and reason, and its test is a strict xfail (an XFAIL line in the summary; if it starts to be caught, XPASS
-fails the run, so the list stays exact). Computations "not detectable" or "correct, other" are not parametrised;
-`python -m tests.fp32_candidates --tolerances` reports their ratios.
+tables(); the fp32 tables and TT_BF16, below), on every case in cases/ (seed 0), every must-pass computation of
+tests/fp32_candidates.py (a correct float32 computation) passes compare() on every output, and every computation
+tagged must fail in the case's label (a plausible wrong one) fails it on some output. The tags were set by
+distances to the fp64 file; these tests judge each op against its prescribed file (the entry's Tol.ref: fp64 for
+BatchNorm, fp32 otherwise). A must-fail computation that the values do not catch is not fixed by changing a value:
+it is pinned in UNCAUGHT with its ratio and reason, and its test is a strict xfail in each case where seed 0 does
+not catch it (an XFAIL line in the summary; if it starts to be caught, XPASS fails the run, so the list stays
+exact). Computations "not detectable" or "correct, other" are not parametrised; `python -m tests.fp32_candidates
+--tolerances` reports their ratios.
 
 Overrides (tests/tolerances.py, OVERRIDES, and its rule there): an override is the owner's instrument for a
 correct but less accurate algorithm, so it may admit computations that are wrong under the table, and what it
-admits is made visible, not failed. Under every override of an fp32 key (the op's outputs judged by
+admits is made visible, not failed. Under every override of a key of a modelled precision (fp32, and bf16 in the
+Tenstorrent bfloat16 model) (the op's outputs judged by
 lookup(..., variant=v): the override where there is one, the table's entry elsewhere), the candidate test
 requires every must-pass computation to pass; test_what_an_override_admits reports every other computation
 (must fail; for information, not detectable or correct, other) whose output the table's entry rejects and the
@@ -55,6 +57,17 @@ formats, and runs anywhere.
 
 Cost: the computations run once per case (cached), BLAS on one thread; the candidate and seed-0 tests share
 them.
+
+The Tenstorrent tables (tests/tolerances.py). TT_FP32 holds FP32's values in a dict of its own; FP32's derivation
+covers it while the two are equal (derivation()): the candidate and wrong-answer tests run under it as a table of
+its own, and the revision test checks it against VALUES_FILE with FP32's entry comments. TT_BF16 has a derivation of
+its own (TT_BF16_DERIVATION): the same rule applied to the Tenstorrent bfloat16 model (tests/fp32_candidates.py,
+--tt-bf16), pinned in TT_BF16_FILE, the output of its command (first line). Every test above that reads a pinned
+file runs once per derivation (FP32's, TT_BF16's), and the candidate test runs under TT_BF16 with that model on the
+dumped cases (seed 0): every float32 input rounded to bfloat16 and the reference recomputed from those inputs, as
+ref/bf16_case.py makes the derived case a bk_tt kernel with bfloat16 inputs is judged against (recompute), and every
+output of a computation rounded to bfloat16 once. TT_BF16_FILE was written in VALUES_FILE's environment, which a
+test asserts, so the environment note and the precondition above name VALUES_FILE for both.
 """
 
 import ast
@@ -65,12 +78,14 @@ import json
 import math
 import re
 import tokenize
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pytest
 from threadpoolctl import threadpool_limits
 
+from ref.bf16_case import recompute
 from ref.case_spec import OPS
 from ref.dump import ENVIRONMENT_FILE, spec_case
 from tests import case_files
@@ -82,19 +97,190 @@ from tests.tolerances import (EQUAL, EXACT, PROVISIONAL, Override, OverrideInFor
                               table_id, tables)
 
 VALUES_FILE = Path(__file__).with_name("fp32_candidates_tolerances.md")
+TT_BF16_FILE = Path(__file__).with_name("tt_bf16_candidates_tolerances.md")
 REPOSITORY = Path(__file__).resolve().parents[1]  # notes/ references are relative to it
 COMMAND = "uv run python -m tests.fp32_candidates --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4"
-FP32_KEYS = [key for key in PROVISIONAL if key[1] == "fp32"]
-# The distinct tables of the fp32 keys (tolerances.tables()), each as the keys that name it: the candidate test runs
-# once per table, under its first key, its ids naming every key of the table.
-FP32_TABLES = [keys for keys, _ in tables() if keys[0][1] == "fp32"]
+TT_BF16_COMMAND = ("uv run python -m tests.fp32_candidates --tt-bf16 --tolerances --seed 0 --seed 1 --seed 2 --seed 3 "
+                   "--seed 4")
+TT_BF16_NOTE = "uncalibrated: numpy model omits math fidelity and SFPU approximations"  # the owner's words, verbatim
+MODELS = ("fp32", "bf16")  # the precisions whose computations tests/fp32_candidates.py models (bf16: --tt-bf16)
 KEY = ("fake", "fp32", "det")  # the key of the unit tests' fabricated overrides
 CASES = case_files.dumped_cases()
 
-# Must-fail computations the values do not catch: {(key, op, case label, computation): (ratio, reason)}, key the
-# first key of its table (FP32_TABLES). Empty:
-# at seeds 0 to 4 every must-fail computation fails (VALUES_FILE, "Must-fail computations not caught").
-UNCAUGHT = {}
+
+@dataclass(frozen=True)
+class Derivation:
+    """Where a table's values come from: the literal of tests/tolerances.py whose entry comments quote the
+    measurements, the pinned measurements (path) and the command its first line names, the PROVISIONAL key it was
+    written against (its column "tests/tolerances.py"), the name its entries' "Reproduce:" lines give the command,
+    and the model of its computations (bf16: the Tenstorrent bfloat16 model, tests/fp32_candidates.py --tt-bf16)."""
+
+    literal: str
+    path: Path
+    command: str
+    key: tuple
+    command_name: str
+    bf16: bool
+
+
+FP32_DERIVATION = Derivation("FP32", VALUES_FILE, COMMAND, fc.TOLERANCE_KEY, "the block's command", False)
+TT_BF16_DERIVATION = Derivation("TT_BF16", TT_BF16_FILE, TT_BF16_COMMAND, fc.TT_BF16_KEY, "TT_BF16's command", True)
+DERIVATIONS = (FP32_DERIVATION, TT_BF16_DERIVATION)
+
+
+def derivation(key, table):
+    """The Derivation whose rule, pinned measurements and candidate computations cover key's table, or None: an
+    fp32 key naming FP32, or naming TT_FP32 while it equals FP32 (FP32's); a bf16 key naming TT_BF16 (its own)."""
+    if key[1] == "fp32" and (table is tolerances.FP32 or (table is tolerances.TT_FP32 and table == tolerances.FP32)):
+        return FP32_DERIVATION
+    if key[1] == "bf16" and table is tolerances.TT_BF16:
+        return TT_BF16_DERIVATION
+    return None
+
+
+def _bf16_model(key):
+    """Whether key's computations are the Tenstorrent bfloat16 model's (precision bf16)."""
+    return key[1] == "bf16"
+
+
+# The distinct tables with a derivation (tolerances.tables()), each as the keys that name it: the candidate test runs
+# once per table, under its first key, its ids naming every key of the table.
+CANDIDATE_TABLES = [keys for keys, table in tables() if derivation(keys[0], table) is not None]
+
+# Must-fail computations the values do not catch: {(key, op, case label, computation): (ratio, reason, seed-0
+# cases)}, key the first key of its table (CANDIDATE_TABLES); ratio the largest |a - e| / bound over the outputs and
+# the instances not caught at seeds 0 to 4 (the pinned file of the table's derivation, "Must-fail computations not
+# caught": test_uncaught_is_the_pinned_measurement); seed-0 cases the label's dumped cases where it is not caught
+# at seed 0, each a strict xfail of the candidate test (an XFAIL line in the summary; an XPASS fails the run), while
+# its other cases must fail as tagged (a computation caught at seed 0 but not at another seed has none). FP32 and
+# TT_FP32: none, every must-fail computation fails (VALUES_FILE). TT_BF16 (TT_BF16_FILE): the entries below, one
+# bfloat16 rounding of an output being as large as what each wrong computation changes. Each reason states the
+# mechanism, how many instances (cases and seeds) are not caught, and the largest ratio of each output the
+# computation changes; where that is below the entry's ratio, the entry's ratio is an output it leaves as the
+# correct computation computes it, whose ratio is its own bfloat16 rounding.
+TT = ("tt", "bf16", "det")
+_ADAM_EPS_INSIDE = ("only p changes: sqrt(v + eps) differs from sqrt(v) + eps only where v is 0 or below 1e-14 (two "
+                    "elements in five), where the correct update is about lr_t = 3.2e-4 and this one far smaller, a "
+                    "change below p's atol 0.0035")
+_ADAM_EPS_1E8 = ("only p changes: where v is 0 (one element in five) the update lr_t m / eps (m about 1e-7, so about "
+                 "3e-4) grows tenfold, a change of a few 1e-3, which p's bound atol 0.0035 + 0.0035 |p| admits unless "
+                 "that element's m is large; caught in the larger tensors and at some seeds")
+_ADAM_NO_BIAS_CORRECTION = ("only p changes: lr = 1e-3 in place of lr_t = 3.2e-4 changes the update by 6.8e-4 times "
+                            "m / (sqrt(v) + eps), mostly below 3, within p's bound atol 0.0035 + 0.0035 |p|")
+_ADAM_TEXTBOOK = ("only p changes: the textbook form is lr_t m / (sqrt(v) + eps sqrt(1 - beta2)), so the update "
+                  "grows about 30 times only where v is 0 (one element in five, two of b3's ten), by up to about "
+                  "1e-2 where that element's m is large; caught at four seeds of five")
+_ADAM_OLD_M = ("only p changes: the old m differs from the updated one by c1 (g - m) = 0.1 (g - m), so the update "
+               "changes by 0.1 lr_t |g - m| / (sqrt(v) + eps), below 3e-4")
+_ADAM_OLD_V = ("only p changes: the denominator moves by c2 |g g - v| / (2 v) relative (c2 = 1e-3), so the update "
+               "(about lr_t = 3.2e-4) moves by about 1e-5")
+_BN_UNBIASED = ("dividing by n - 1 instead of n (n = B * 576) changes var by 1.7e-5 (B = 100) or 1.4e-5 (B = 128) "
+                "relative and out by half that, far below one bfloat16 rounding (2**-8 relative)")
+_BN_EPS_1E5 = ("the stress cases' smallest variance is 0.06, where epsilon 1e-5 for 1e-6 changes std by 7e-5 "
+               "relative, far below one bfloat16 rounding of out; var is the output before epsilon")
+_BN_EPS_0 = ("the stress cases' smallest variance is 0.06, where leaving out epsilon 1e-6 changes std by 8e-6 "
+             "relative, far below one bfloat16 rounding of out; var is the output before epsilon")
+_BN_ONE_PASS = ("mean(x**2) - mean**2 with pairwise float32 sums is off by about 4e-5 relative in the stress cases "
+                "(tests/fp32_candidates.py), far below one bfloat16 rounding of var and out")
+_BN_MEAN_TERM = ("only dx changes: it loses gamma / std mean(dout), and with dout independent of x mean(dout) over a "
+                 "channel's B * 576 values is about 1 / sqrt(B * 576) = 4e-3, about one bfloat16 rounding of dx's "
+                 "typical size; caught in most benign instances, never in stress")
+_BN_VARIANCE_TERM = ("only dx changes: it loses gamma / std xn mean(dout xn), and with dout independent of x "
+                     "mean(dout xn) is about 1 / sqrt(B * 576) = 4e-3, about one bfloat16 rounding of dx's typical "
+                     "size")
+_BN_CONSTANTS = ("only dx changes: dx = gamma / std dout loses the mean and the variance terms, each about 4e-3 of "
+                 "dx's typical size (1 / sqrt(B * 576)), together still within dx's bound atol 2.2 + 0.011 |dx|")
+
+
+def _uncaught(ratio, mechanism, missed, changed, seed_0):
+    """An UNCAUGHT entry: the ratio, the reason (the mechanism, the instances not caught at seeds 0 to 4, and the
+    largest ratio of each output the computation changes), and the seed-0 cases where it is not caught."""
+    return ratio, f"{mechanism}; not caught in {missed} instances (seeds 0 to 4); ratios of what it changes: " \
+                  f"{changed}", tuple(seed_0)
+
+
+UNCAUGHT = {
+    (TT, "op01_adam", "W1", "eps inside the square root"):
+        _uncaught(0.319, _ADAM_EPS_INSIDE, "5 of 5", "p 0.21", ("W1",)),
+    (TT, "op01_adam", "W1", "no bias correction"):
+        _uncaught(0.636, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.64", ("W1",)),
+    (TT, "op01_adam", "W1", "p updated with the old m"):
+        _uncaught(0.319, _ADAM_OLD_M, "5 of 5", "p 0.22", ("W1",)),
+    (TT, "op01_adam", "b1", "eps 1e-8"):
+        _uncaught(0.695, _ADAM_EPS_1E8, "3 of 5", "p 0.69", ()),
+    (TT, "op01_adam", "b1", "eps inside the square root"):
+        _uncaught(0.316, _ADAM_EPS_INSIDE, "5 of 5", "p 0.14", ("b1",)),
+    (TT, "op01_adam", "b1", "no bias correction"):
+        _uncaught(0.677, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.68", ("b1",)),
+    (TT, "op01_adam", "b1", "p updated with the old m"):
+        _uncaught(0.316, _ADAM_OLD_M, "5 of 5", "p 0.14", ("b1",)),
+    (TT, "op01_adam", "gamma1", "eps 1e-8"):
+        _uncaught(0.751, _ADAM_EPS_1E8, "3 of 5", "p 0.75", ("gamma1",)),
+    (TT, "op01_adam", "gamma1", "eps inside the square root"):
+        _uncaught(0.287, _ADAM_EPS_INSIDE, "5 of 5", "p 0.27", ("gamma1",)),
+    (TT, "op01_adam", "gamma1", "no bias correction"):
+        _uncaught(0.508, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.51", ("gamma1",)),
+    (TT, "op01_adam", "gamma1", "p updated with the old m"):
+        _uncaught(0.287, _ADAM_OLD_M, "5 of 5", "p 0.27", ("gamma1",)),
+    (TT, "op01_adam", "beta1", "eps 1e-8"):
+        _uncaught(0.636, _ADAM_EPS_1E8, "3 of 5", "p 0.64", ("beta1",)),
+    (TT, "op01_adam", "beta1", "eps inside the square root"):
+        _uncaught(0.287, _ADAM_EPS_INSIDE, "5 of 5", "p 0.14", ("beta1",)),
+    (TT, "op01_adam", "beta1", "no bias correction"):
+        _uncaught(0.558, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.56", ("beta1",)),
+    (TT, "op01_adam", "beta1", "p updated with the old m"):
+        _uncaught(0.287, _ADAM_OLD_M, "5 of 5", "p 0.14", ("beta1",)),
+    (TT, "op01_adam", "W2", "eps inside the square root"):
+        _uncaught(0.332, _ADAM_EPS_INSIDE, "5 of 5", "p 0.33", ("W2",)),
+    (TT, "op01_adam", "W2", "no bias correction"):
+        _uncaught(0.926, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.93", ("W2",)),
+    (TT, "op01_adam", "W2", "p updated with the old m"):
+        _uncaught(0.332, _ADAM_OLD_M, "5 of 5", "p 0.33", ("W2",)),
+    (TT, "op01_adam", "W2", "p updated with the old v"):
+        _uncaught(0.332, _ADAM_OLD_V, "5 of 5", "p 0.33", ("W2",)),
+    (TT, "op01_adam", "b2", "eps 1e-8"):
+        _uncaught(0.969, _ADAM_EPS_1E8, "2 of 5", "p 0.97", ()),
+    (TT, "op01_adam", "b2", "eps inside the square root"):
+        _uncaught(0.284, _ADAM_EPS_INSIDE, "5 of 5", "p 0.16", ("b2",)),
+    (TT, "op01_adam", "b2", "no bias correction"):
+        _uncaught(0.84, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.84", ("b2",)),
+    (TT, "op01_adam", "b2", "p updated with the old m"):
+        _uncaught(0.284, _ADAM_OLD_M, "5 of 5", "p 0.16", ("b2",)),
+    (TT, "op01_adam", "W3", "eps inside the square root"):
+        _uncaught(0.321, _ADAM_EPS_INSIDE, "5 of 5", "p 0.19", ("W3",)),
+    (TT, "op01_adam", "W3", "no bias correction"):
+        _uncaught(0.61, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.61", ("W3",)),
+    (TT, "op01_adam", "W3", "p updated with the old m"):
+        _uncaught(0.321, _ADAM_OLD_M, "5 of 5", "p 0.22", ("W3",)),
+    (TT, "op01_adam", "b3", "eps 1e-8"):
+        _uncaught(0.781, _ADAM_EPS_1E8, "4 of 5", "p 0.78", ("b3",)),
+    (TT, "op01_adam", "b3", "eps inside the square root"):
+        _uncaught(0.23, _ADAM_EPS_INSIDE, "5 of 5", "p 0.19", ("b3",)),
+    (TT, "op01_adam", "b3", "no bias correction"):
+        _uncaught(0.478, _ADAM_NO_BIAS_CORRECTION, "5 of 5", "p 0.48", ("b3",)),
+    (TT, "op01_adam", "b3", "textbook bias correction"):
+        _uncaught(0.927, _ADAM_TEXTBOOK, "1 of 5", "p 0.93", ()),
+    (TT, "op01_adam", "b3", "p updated with the old m"):
+        _uncaught(0.23, _ADAM_OLD_M, "5 of 5", "p 0.14", ("b3",)),
+    (TT, "op03_bn_fwd", "benign", "unbiased variance"):
+        _uncaught(0.332, _BN_UNBIASED, "10 of 10", "out 0.33, var 0.33", ("benign_b100", "benign_b128")),
+    (TT, "op03_bn_fwd", "stress", "unbiased variance"):
+        _uncaught(0.333, _BN_UNBIASED, "10 of 10", "out 0.33, var 0.17", ("stress_b100", "stress_b128")),
+    (TT, "op03_bn_fwd", "stress", "epsilon 1e-5"):
+        _uncaught(0.333, _BN_EPS_1E5, "10 of 10", "out 0.33", ("stress_b100", "stress_b128")),
+    (TT, "op03_bn_fwd", "stress", "epsilon 0"):
+        _uncaught(0.333, _BN_EPS_0, "10 of 10", "out 0.33", ("stress_b100", "stress_b128")),
+    (TT, "op03_bn_fwd", "stress", "one-pass variance, pairwise sums"):
+        _uncaught(0.333, _BN_ONE_PASS, "10 of 10", "out 0.33, var 0.17", ("stress_b100", "stress_b128")),
+    (TT, "op03_bn_bwd", "benign", "mean term dropped"):
+        _uncaught(0.777, _BN_MEAN_TERM, "3 of 10", "dx 0.78", ()),
+    (TT, "op03_bn_bwd", "stress", "mean term dropped"):
+        _uncaught(0.329, _BN_MEAN_TERM, "10 of 10", "dx 0.048", ("stress_b100", "stress_b128")),
+    (TT, "op03_bn_bwd", "stress", "variance term dropped"):
+        _uncaught(0.329, _BN_VARIANCE_TERM, "10 of 10", "dx 0.076", ("stress_b100", "stress_b128")),
+    (TT, "op03_bn_bwd", "stress", "statistics treated as constants"):
+        _uncaught(0.329, _BN_CONSTANTS, "10 of 10", "dx 0.094", ("stress_b100", "stress_b128")),
+}
 
 
 def _op_outputs():
@@ -122,7 +308,10 @@ def test_isclose_form():
 def test_lookup_has_no_default():
     """A key or an (op, output) that is not in PROVISIONAL is a KeyError naming it; the tables are plain dicts."""
     assert list(PROVISIONAL) == [("fake", "fp32", "det"), ("cuda", "fp32", "det"), ("cuda", "fp32", "nondet"),
-                                 ("vk", "fp32", "det"), ("vk", "fp32", "nondet")]
+                                 ("vk", "fp32", "det"), ("vk", "fp32", "nondet"), ("tt", "fp32", "det"),
+                                 ("tt", "bf16", "det")]
+    with pytest.raises(KeyError, match="nondet"):
+        lookup("tt", "fp32", "nondet", "op00_saxpy", "y")  # no TT nondet key: the owner has not decided one
     for key, table in PROVISIONAL.items():
         assert type(table) is dict, key
     with pytest.raises(KeyError, match="fp64"):
@@ -158,11 +347,27 @@ def test_the_module_holds_comparison_values_only():
     """No reference-side limit here (those are ref/provisional.py's): the module's dicts are the PROVISIONAL
     tables and the overrides, and every Tol in them is a kernel-vs-expected-output entry."""
     dicts = {name for name, value in vars(tolerances).items() if isinstance(value, dict) and not name.startswith("_")}
-    assert dicts == {"FP32", "PROVISIONAL", "OVERRIDES"}
-    assert all(table is tolerances.FP32 for table in PROVISIONAL.values())
+    assert dicts == {"FP32", "TT_FP32", "TT_BF16", "PROVISIONAL", "OVERRIDES"}
+    assert all(any(table is known for known in (tolerances.FP32, tolerances.TT_FP32, tolerances.TT_BF16))
+               for table in PROVISIONAL.values())
     assert all(isinstance(override.tol, Tol) for table in tolerances.OVERRIDES.values() for override in table.values())
     for name in ("GRADCHECK", "CROSSCHECK", "FP32_BOUND"):
         assert not hasattr(tolerances, name)
+
+
+def test_the_tenstorrent_keys_have_tables_of_their_own():
+    """("tt", "fp32", "det") names TT_FP32, FP32's values in another object; ("tt", "bf16", "det") names TT_BF16;
+    no TT key names FP32 (the owner: the Tenstorrent backend has tables of its own); TT_BF16's comment holds the
+    owner's sentence verbatim, on a line of its own; OVERRIDES has no entry."""
+    tt_fp32, tt_bf16 = PROVISIONAL[("tt", "fp32", "det")], PROVISIONAL[("tt", "bf16", "det")]
+    assert tt_fp32 is tolerances.TT_FP32 and tt_fp32 is not tolerances.FP32 and tt_fp32 == tolerances.FP32
+    assert tt_bf16 is tolerances.TT_BF16 and tt_bf16 is not tolerances.FP32 and tt_bf16 is not tt_fp32
+    assert [key for key in PROVISIONAL if key[0] == "tt"] == [("tt", "fp32", "det"), ("tt", "bf16", "det")]
+    assert not any(table is tolerances.FP32 for key, table in PROVISIONAL.items() if key[0] == "tt")
+    source = Path(tolerances.__file__).read_text(encoding="utf-8")
+    block = source[source.index("# TT_BF16 is the table"):source.index("TT_BF16: dict[")]
+    assert f"# {TT_BF16_NOTE}\n" in block
+    assert tolerances.OVERRIDES == {}
 
 
 # --- per-variant overrides -----------------------------------------------------------------------------------
@@ -291,45 +496,60 @@ def _spec(case):
     return dataclasses.replace(spec, params=case.manifest["params"])
 
 
+@functools.lru_cache(maxsize=2)
+def _model_case(case, bf16):
+    """(inputs, {output: Refs}) of the case for the computations of a model: the case's files (bf16 False), or the
+    Tenstorrent bfloat16 model's (bf16 True): every float32 input rounded to bfloat16 and both expected outputs
+    recomputed from those inputs, by ref/bf16_case.py's recompute, as a derived case's files are made."""
+    if not bf16:
+        return case_files.inputs(case), {name: case_files.refs(case, name) for name in case.outputs}
+    rounded = [name for name, entry in case.manifest["inputs"].items() if entry["dtype"] == "float32"]
+    inputs, outputs = recompute(case.path, rounded)
+    return inputs, {name: Refs(fp32, fp64) for name, (fp64, fp32) in outputs.items()}
+
+
+def _run(case, candidate, inputs, bf16):
+    """candidate's outputs on inputs, BLAS on one thread; in the bfloat16 model each rounded to bfloat16 once."""
+    with threadpool_limits(limits=1, user_api="blas"), np.errstate(all="ignore"):
+        outputs = fc.run(case.op, candidate, _spec(case), inputs)
+    return fc.bf16_outputs(outputs) if bf16 else outputs
+
+
 @functools.cache
-def _results(case):
-    """{computation: {output: ({key: CompareResult}, (s, points) for a must-pass computation)}} on the case's
-    files (seed 0), each computation run once, BLAS on one thread; s and points against the file the rule
-    judges the op by."""
-    spec = _spec(case)
-    inputs = case_files.inputs(case)
-    refs = {name: case_files.refs(case, name) for name in case.outputs}
+def _results(case, bf16=False):
+    """{computation: {output: ({key: CompareResult}, (s, points) for a must-pass computation)}} on the case (seed
+    0) in the model (_model_case), each computation run once, under the first key of every candidate table of that
+    model; s and points against the file the rule judges the op by."""
+    inputs, refs = _model_case(case, bf16)
     ref = fc.judged_against(case.op)
+    keys = [keys[0] for keys in CANDIDATE_TABLES if _bf16_model(keys[0]) == bf16]
     results = {}
-    with threadpool_limits(limits=1, user_api="blas"):
-        for candidate in _computations(case.op, fc.label_of(case.name)):
-            with np.errstate(all="ignore"):
-                outputs = fc.run(case.op, candidate, spec, inputs)
-            per_output = {}
-            for name, actual in outputs.items():
-                verdicts = {keys[0]: compare(actual, refs[name], lookup(*keys[0], case.op, name))
-                            for keys in FP32_TABLES}
-                measured = None
-                if candidate.role == "must pass":
-                    e = getattr(refs[name], ref).astype(np.float64)
-                    measured = (fc.elementwise(actual, e), fc.dominant_points(actual, e))
-                per_output[name] = (verdicts, measured)
-            results[candidate.name] = per_output
+    for candidate in _computations(case.op, fc.label_of(case.name)):
+        per_output = {}
+        for name, actual in _run(case, candidate, inputs, bf16).items():
+            verdicts = {key: compare(actual, refs[name], lookup(*key, case.op, name)) for key in keys}
+            measured = None
+            if candidate.role == "must pass":
+                e = getattr(refs[name], ref).astype(np.float64)
+                measured = (fc.elementwise(actual, e), fc.dominant_points(actual, e))
+            per_output[name] = (verdicts, measured)
+        results[candidate.name] = per_output
     return results
 
 
-def _outputs(case, computation):
-    """The computation's outputs on the case's files (seed 0), computed afresh, BLAS on one thread."""
+def _outputs(case, computation, bf16=False):
+    """The computation's outputs on the case (seed 0) in the model (_model_case), computed afresh."""
     candidate = next(c for c in fc.CANDIDATES[case.op] if c.name == computation)
-    with threadpool_limits(limits=1, user_api="blas"), np.errstate(all="ignore"):
-        return fc.run(case.op, candidate, _spec(case), case_files.inputs(case))
+    return _run(case, candidate, _model_case(case, bf16)[0], bf16)
 
 
 def _verdicts(case, computation, key, variant):
-    """{output: CompareResult} of the computation on the case's files under lookup(*key, op, output,
+    """{output: CompareResult} of the computation on the case in key's model under lookup(*key, op, output,
     variant=variant), computed afresh: _results holds the table entries' verdicts only."""
-    return {name: compare(actual, case_files.refs(case, name), lookup(*key, case.op, name, variant=variant))
-            for name, actual in _outputs(case, computation).items()}
+    bf16 = _bf16_model(key)
+    _, refs = _model_case(case, bf16)
+    return {name: compare(actual, refs[name], lookup(*key, case.op, name, variant=variant))
+            for name, actual in _outputs(case, computation, bf16).items()}
 
 
 def _entry_id(key, variant):
@@ -341,24 +561,25 @@ def _entry_id(key, variant):
 
 
 def _override_entries():
-    """(key, op, variant) of every override under an fp32 key, once each (the candidates are float32)."""
+    """(key, op, variant) of every override under a key of a modelled precision (MODELS: the candidates are float32
+    computations, or the Tenstorrent bfloat16 model's), once each."""
     return list(dict.fromkeys((item.key, item.op, item.variant) for item in tolerances.overrides()
-                              if item.key in FP32_KEYS))
+                              if item.key in PROVISIONAL and item.key[1] in MODELS))
 
 
 def _candidate_params():
-    """Under every distinct table of the fp32 keys (variant None), under its first key, one parameter per
-    computation the candidate test checks in a case: must pass, and tagged must fail there. Under every (key, op,
-    variant) with an override, one per must-pass computation on every case of the op (what the override admits:
-    test_what_an_override_admits)."""
+    """Under every distinct table with a derivation (variant None), under its first key, one parameter per
+    computation the candidate test checks in a case: must pass, and tagged must fail there; a must-fail computation
+    of UNCAUGHT a strict xfail. Under every (key, op, variant) with an override, one per must-pass computation on
+    every case of the op (what the override admits: test_what_an_override_admits)."""
     params = []
-    for key in (keys[0] for keys in FP32_TABLES):
+    for key in (keys[0] for keys in CANDIDATE_TABLES):
         for case in CASES:
             label = fc.label_of(case.name)
             for candidate in _computations(case.op, label):
                 marks = []
-                if (key, case.op, label, candidate.name) in UNCAUGHT:
-                    ratio, reason = UNCAUGHT[(key, case.op, label, candidate.name)]
+                ratio, reason, seed_0 = UNCAUGHT.get((key, case.op, label, candidate.name), (None, None, ()))
+                if case.name in seed_0:
                     marks = [pytest.mark.xfail(strict=True, reason=f"ratio {ratio}: {reason}")]
                 params.append(pytest.param(key, None, case, candidate.name, marks=marks,
                                            id=f"{_entry_id(key, None)}/{case.op}/{case.name}/{candidate.name}"))
@@ -373,15 +594,16 @@ def _candidate_params():
 @pytest.mark.parametrize("key, variant, case, computation", _candidate_params())
 @fc.environment_note(VALUES_FILE, cases_record=lambda: _cases_record())
 def test_candidates_under_the_table(key, variant, case, computation):
-    """Under the key's table (variant None): a must-pass computation passes on every output; a must-fail one fails
-    on some output, as "tolerance" (as "nonfinite_actual" where its output has a NaN or an Inf). Under a
-    variant's overrides (lookup(..., variant=variant)): a must-pass computation passes on every output; the
-    wrong computations an override admits are reported, not failed (test_what_an_override_admits)."""
+    """Under the key's table (variant None), in the key's model (the case's files; for a bf16 key the Tenstorrent
+    bfloat16 model): a must-pass computation passes on every output; a must-fail one fails on some output, as
+    "tolerance" (as "nonfinite_actual" where its output has a NaN or an Inf). Under a variant's overrides
+    (lookup(..., variant=variant)): a must-pass computation passes on every output; the wrong computations an
+    override admits are reported, not failed (test_what_an_override_admits)."""
     if case is None:
         pytest.fail(case_files.missing_message())
     role = next(c.role for c in fc.CANDIDATES[case.op] if c.name == computation)
     if variant is None:
-        verdicts = {name: verdict[key] for name, (verdict, _) in _results(case)[computation].items()}
+        verdicts = {name: verdict[key] for name, (verdict, _) in _results(case, _bf16_model(key))[computation].items()}
     else:
         assert role == "must pass", (variant, computation, role)
         verdicts = _verdicts(case, computation, key, variant)
@@ -395,21 +617,23 @@ def test_candidates_under_the_table(key, variant, case, computation):
 
 
 def _admitted(key, op, variant, case):
-    """[(output, computation, ratio)]: on the case, every computation of op other than the must-pass ones (must
-    fail, not detectable, correct other) whose output the table's entry rejects and the variant's override for
-    that output accepts, with compare()'s worst ratio |a - e| / bound at the override (<= 1)."""
+    """[(output, computation, ratio)]: on the case, in key's model, every computation of op other than the
+    must-pass ones (must fail, not detectable, correct other) whose output the table's entry rejects and the
+    variant's override for that output accepts, with compare()'s worst ratio |a - e| / bound at the override
+    (<= 1)."""
     overridden = {item.output: item for item in tolerances.overrides() if (item.key, item.op, item.variant) == (
         key, op, variant)}
     assert all(item.default is not None for item in overridden.values()), override_problems()
+    bf16 = _bf16_model(key)
+    _, refs = _model_case(case, bf16)
     admitted = []
     for candidate in fc.CANDIDATES[op]:
         if candidate.role == "must pass":
             continue
-        outputs = _outputs(case, candidate.name)
+        outputs = _outputs(case, candidate.name, bf16)
         for output, item in overridden.items():
-            refs = case_files.refs(case, output)
-            ratio, accepted = fc.ratio_at(outputs[output], refs, item.override)
-            if accepted and not compare(outputs[output], refs, item.default).ok:
+            ratio, accepted = fc.ratio_at(outputs[output], refs[output], item.override)
+            if accepted and not compare(outputs[output], refs[output], item.default).ok:
                 admitted.append((output, candidate.name, ratio))
     return admitted
 
@@ -436,8 +660,8 @@ def test_what_an_override_admits(key, op, variant, case, override_report):
     override_report.admits(key, op, variant, output, computation, case, ratio), once per (computation, case,
     output). An override is the owner's instrument for a correct but less accurate algorithm, and what it admits
     is the owner's responsibility (tests/tolerances.py, "Revision rule"), so an admission is reported, not failed.
-    no-overrides: there is no override of an fp32 key (with overrides but no cases, it fails). The fixture is set
-    up either way, so the summary can tell that this test ran."""
+    no-overrides: there is no override of a key of a modelled precision (with overrides but no cases, it fails).
+    The fixture is set up either way, so the summary can tell that this test ran."""
     if key is None:
         assert not _override_entries(), case_files.missing_message()
         return
@@ -566,6 +790,26 @@ def test_the_candidate_and_wrong_answer_tests_run_under_an_override(monkeypatch)
     assert failed == {"transpose", "roll", "zeros"}  # element (10 times its bound) and nan fail it still
 
 
+def test_an_override_under_the_tt_bf16_key_is_tested_in_the_bfloat16_model(monkeypatch):
+    """The override rule applies to the TT keys as it is: an override under ("tt", "bf16", "det") (fabricated here)
+    gets the candidate test's must-pass parameters and the admission test on every case of its op, judged in the
+    Tenstorrent bfloat16 model, and the wrong-answer tests under its limit. One so wide that every wrong saxpy passes
+    (isclose(1, 1000)): every must-pass computation passes, every must-fail one is reported as admitted, and the
+    wrong-answer tests fail its transpose, roll and zeros corruptions."""
+    assert CASES, case_files.missing_message()
+    saxpy = [case for case in CASES if case.op == "op00_saxpy"]
+    monkeypatch.setattr(tolerances, "OVERRIDES", {TT: {("op00_saxpy", "fabricated", "y"): Override(
+        Tol(ref="fp32", bound=isclose(1.0, 1e3)), "a fabricated override")}})
+    candidates = [param.values for param in _candidate_params() if param.values[1] == "fabricated"]
+    assert {values[0] for values in candidates} == {TT} and {values[2] for values in candidates} == set(saxpy)
+    report, failed = _run_under_the_override("fabricated")
+    assert {(computation, case) for *_, computation, case, _ in report.calls} == {
+        (c.name, case.name) for case in saxpy for c in _computations("op00_saxpy", fc.label_of(case.name))
+        if c.role == "wrong"}
+    assert {key for key, *_ in report.calls} == {TT}
+    assert failed == {"transpose", "roll", "zeros"}
+
+
 # --- the values: the rule's, from the pinned measurements ----------------------------------------------------
 
 
@@ -573,6 +817,7 @@ def test_rule_constants_are_pinned():
     """M, the floor u, the ops judged against fp64 and the default key, as the module docstring states them."""
     assert fc.TOLERANCE_MARGIN == 3 and fc.U32 == 2.0**-24
     assert fc.FP64_JUDGED == ("op03_bn_fwd", "op03_bn_bwd") and fc.TOLERANCE_KEY == ("fake", "fp32", "det")
+    assert fc.TT_BF16_KEY == ("tt", "bf16", "det")
 
 
 def test_rule_arithmetic():
@@ -602,9 +847,10 @@ def _number(text):
     return None if text == "-" else float(text)
 
 
-def _pinned():
-    """(first line, {(op, output): row}, {(op, case label, computation)} not caught) from VALUES_FILE."""
-    lines = VALUES_FILE.read_text(encoding="utf-8").splitlines()
+def _pinned(path=VALUES_FILE):
+    """(first line, {(op, output): row}, {(op, case label, computation): (instances not caught, the largest ratio
+    among them)}) from a pinned file written by --tolerances (VALUES_FILE, TT_BF16_FILE)."""
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
     header = next(i for i, line in enumerate(lines) if line.startswith("| op | output | ref |"))
     rows = {}
     for line in lines[header + 2:]:
@@ -615,13 +861,13 @@ def _pinned():
         rows[(op, output)] = {"ref": ref, "s": float(s), "source": source, "r0": _number(r0), "a0": _number(a0),
                               "rule": rule, "current": current}
     section = lines.index("## Must-fail computations not caught")
-    uncaught = set()
+    uncaught = {}
     for line in lines[section + 1:]:
         if line.startswith("## "):
             break
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
         if line.startswith("| ") and cells[0] in OPS:
-            uncaught.add(tuple(cells[:3]))
+            uncaught[tuple(cells[:3])] = (cells[3], float(cells[4].split(" ")[0]))
     return lines[0], rows, uncaught
 
 
@@ -631,13 +877,15 @@ def _rules(rows):
             for (op, output), row in rows.items()}
 
 
-def test_values_are_the_rule_for_the_pinned_measurements():
-    """VALUES_FILE is the output of COMMAND (its first line); it has a row for every (op, output); in each,
-    r0 = max(s, u), the rule's value from (ref, s, a0) is the one printed, and the entry printed as current is the
-    table's (the file was written against these values). How a table entry may differ from the rule's value:
+@pytest.mark.parametrize("found", DERIVATIONS, ids=lambda found: found.literal)
+def test_values_are_the_rule_for_the_pinned_measurements(found):
+    """Each derivation's pinned file (VALUES_FILE, TT_BF16_FILE) is the output of its command (its first line); it
+    has a row for every (op, output); in each, r0 = max(s, u), the rule's value from (ref, s, a0) is the one printed,
+    and the entry printed as current is the table's under the key the file reports on (the file was written against
+    these values). How a table entry may differ from the rule's value:
     test_every_entry_is_the_rule_or_names_the_cause_of_its_widening."""
-    first, rows, _ = _pinned()
-    assert first == f"`{COMMAND}`"
+    first, rows, _ = _pinned(found.path)
+    assert first == f"`{found.command}`"
     assert set(rows) == _op_outputs()
     rules = _rules(rows)
     for (op, output), row in rows.items():
@@ -647,7 +895,7 @@ def test_values_are_the_rule_for_the_pinned_measurements():
         else:
             assert row["r0"] == max(row["s"], fc.U32), (op, output, row)
         assert row["rule"] == fc.describe(rules[(op, output)]), (op, output, row)
-        assert row["current"] == fc.describe(lookup(*fc.TOLERANCE_KEY, op, output)), (op, output, row)
+        assert row["current"] == fc.describe(lookup(*found.key, op, output)), (op, output, row)
 
 
 # The revision rule's reference to the notes/ entry that states why an entry is wider than the rule's value: a line
@@ -701,49 +949,63 @@ def revision_problems(table, rules, comments, root):
 
 
 def _uncovered(provisional):
-    """The keys of provisional whose table the revision test and the candidate test do not cover. They cover a
-    float32 key naming FP32: its values are the rule's (tests/fp32_candidates.py, "Tolerances") from VALUES_FILE's
-    measurements of float32 computations, which the candidate test runs."""
-    return [key for key, table in provisional.items() if not (key[1] == "fp32" and table is tolerances.FP32)]
+    """The keys of provisional whose table the revision test and the candidate test do not cover (derivation() is
+    None). They cover a float32 key naming FP32, or TT_FP32 while it equals FP32: its values are the rule's
+    (tests/fp32_candidates.py, "Tolerances") from VALUES_FILE's measurements of float32 computations, which the
+    candidate test runs; and a bf16 key naming TT_BF16: its values are the rule's from TT_BF16_FILE's measurements
+    of the Tenstorrent bfloat16 model, which the candidate test runs under it."""
+    return [key for key, table in provisional.items() if derivation(key, table) is None]
 
 
 def test_every_key_has_a_derivation_the_tests_cover():
     """Every key of PROVISIONAL is one whose values the revision test checks against a derivation and the
-    candidate test checks against computations: today the fp32 keys, each naming FP32. A key outside that set (a
-    Tenstorrent key with a table of its own, a key of another precision) would pass only the structural tests, so
-    it fails here until its stage adds what covers it. The candidate test runs once per distinct table
-    (FP32_TABLES), so every fp32 key must be among the keys of one of them."""
-    assert sorted(key for keys in FP32_TABLES for key in keys) == sorted(FP32_KEYS), "an fp32 key without its table"
+    candidate test checks against computations: the fp32 keys naming FP32 or TT_FP32 (equal to FP32), and the bf16
+    key naming TT_BF16. A key outside that set (another precision, a table of its own without a derivation, TT_FP32
+    once it differs from FP32) would pass only the structural tests, so it fails here until its stage adds what
+    covers it. The candidate test runs once per distinct table with a derivation (CANDIDATE_TABLES), so every key
+    must be among the keys of one of them."""
     uncovered = _uncovered(PROVISIONAL)
     assert not uncovered, (
         f"PROVISIONAL keys {uncovered} have no derivation that tests/test_tolerances.py covers (it covers the fp32 "
-        "keys naming FP32): the stage that adds such a key must add its derivation (the rule that gives its "
-        "values), the pinned measurements the rule is applied to, and a candidate test of its correct and wrong "
-        "computations, and extend _uncovered to it")
+        "keys naming FP32 or TT_FP32 equal to it, and the bf16 key naming TT_BF16): the stage that adds such a key "
+        "must add its derivation (the rule that gives its values), the pinned measurements the rule is applied to, "
+        "and a candidate test of its correct and wrong computations, and extend derivation() to it")
+    assert sorted(key for keys in CANDIDATE_TABLES for key in keys) == sorted(PROVISIONAL), "a key without its table"
 
 
-def test_uncovered_names_every_key_outside_the_covered_set():
-    """_uncovered on fabricated tables: an fp32 key naming FP32 is covered; a key of another precision, also one
-    naming FP32, and an fp32 key with a table of its own (even FP32's values copied) are not."""
-    fp32 = tolerances.FP32
+def test_uncovered_names_every_key_outside_the_covered_set(monkeypatch):
+    """_uncovered on fabricated tables: an fp32 key naming FP32 or TT_FP32, and a bf16 key naming TT_BF16, are
+    covered; a key of another precision, a bf16 key naming FP32 or TT_FP32, an fp32 key naming TT_BF16, and an fp32
+    key with a table of its own (even FP32's values copied) are not; nor is TT_FP32 once an entry differs from
+    FP32's."""
+    fp32, tt_fp32, tt_bf16 = tolerances.FP32, tolerances.TT_FP32, tolerances.TT_BF16
     assert _uncovered({KEY: fp32, ("cuda", "fp32", "nondet"): fp32}) == []
+    assert _uncovered({("tt", "fp32", "det"): tt_fp32, ("tt", "bf16", "det"): tt_bf16, KEY: fp32}) == []
     assert _uncovered({KEY: fp32, ("tt", "bf16", "det"): fp32, ("tt", "fp32", "det"): dict(fp32)}) == [
         ("tt", "bf16", "det"), ("tt", "fp32", "det")]
+    assert _uncovered({("tt", "bf16", "det"): tt_fp32, ("tt", "fp32", "det"): tt_bf16, ("tt", "fp16", "det"): tt_bf16,
+                       ("tt", "tf32", "det"): fp32}) == [("tt", "bf16", "det"), ("tt", "fp32", "det"),
+                                                         ("tt", "fp16", "det"), ("tt", "tf32", "det")]
+    monkeypatch.setitem(tt_fp32, ("op00_saxpy", "y"), EQUAL)
+    assert _uncovered({("tt", "fp32", "det"): tt_fp32}) == [("tt", "fp32", "det")]
 
 
-def test_every_entry_is_the_rule_or_names_the_cause_of_its_widening():
-    """The revision rule's part (a) at every fp32 key's table, against the rule's values for VALUES_FILE's
-    measurements: an entry wider than the rule's value (an rtol or an atol above it) names an existing notes/
-    entry; an entry equal to it names none, and one tighter than it is allowed without one (the candidate test
-    decides whether it still accepts every must-pass computation). Part (b), every wrong-answer test and the
-    candidate test passing after the change, is what tests/test_harness_negative.py and the candidate tests here
-    check."""
-    _, rows, _ = _pinned()
-    comments, _ = _entry_comments()
-    for key in FP32_KEYS:
-        assert PROVISIONAL[key] is tolerances.FP32, key  # the comments are FP32's
-        problems = revision_problems(PROVISIONAL[key], _rules(rows), comments, REPOSITORY)
-        assert not problems, "\n".join(problems)
+@pytest.mark.parametrize("keys", [keys for keys, _ in tables()], ids=table_id)
+def test_every_entry_is_the_rule_or_names_the_cause_of_its_widening(keys):
+    """The revision rule's part (a) at every distinct table, against the rule's values for its derivation's pinned
+    measurements (VALUES_FILE for FP32 and TT_FP32, TT_BF16_FILE for TT_BF16) and with its derivation's entry
+    comments (TT_FP32, a copy of FP32 while equal to it, has FP32's): an entry wider than the rule's value (an rtol
+    or an atol above it) names an existing notes/ entry; an entry equal to it names none, and one tighter than it is
+    allowed without one (the candidate test decides whether it still accepts every must-pass computation). Part (b),
+    every wrong-answer test and the candidate test passing after the change, is what tests/test_harness_negative.py
+    and the candidate tests here check."""
+    table = PROVISIONAL[keys[0]]
+    found = derivation(keys[0], table)
+    assert found is not None, keys
+    _, rows, _ = _pinned(found.path)
+    comments, _ = _entry_comments(found.literal)
+    problems = revision_problems(table, _rules(rows), comments, REPOSITORY)
+    assert not problems, "\n".join(problems)
 
 
 def test_revision_rule_requires_an_existing_notes_entry_for_a_wider_entry(tmp_path):
@@ -790,10 +1052,21 @@ def test_revision_rule_requires_an_existing_notes_entry_for_a_wider_entry(tmp_pa
     assert "judged against fp64, the rule's value against fp32" in problem
 
 
-def test_uncaught_is_the_pinned_measurement():
-    """UNCAUGHT names exactly the must-fail computations that VALUES_FILE reports as not caught."""
-    _, _, uncaught = _pinned()
-    assert uncaught == {(op, label, name) for key, op, label, name in UNCAUGHT if key == fc.TOLERANCE_KEY}
+@pytest.mark.parametrize("keys", CANDIDATE_TABLES, ids=table_id)
+def test_uncaught_is_the_pinned_measurement(keys):
+    """Under every candidate table's first key, UNCAUGHT names exactly the must-fail computations that the pinned
+    file of the table's derivation reports as not caught (TT_FP32 has FP32's values, so FP32's file speaks for it),
+    each with the file's largest ratio among the instances not caught and its count in the reason, and seed-0 cases
+    of its label only; no entry of UNCAUGHT is under another key. That the seed-0 cases are exactly those not caught
+    at seed 0 is the candidate test's: a listed case caught there is an XPASS, an unlisted one not caught a failure."""
+    _, _, uncaught = _pinned(derivation(keys[0], PROVISIONAL[keys[0]]).path)
+    entries = {(op, label, name): value for (key, op, label, name), value in UNCAUGHT.items() if key == keys[0]}
+    assert set(entries) == set(uncaught)
+    for (op, label, name), (ratio, reason, seed_0) in entries.items():
+        count, pinned_ratio = uncaught[(op, label, name)]
+        assert ratio == pinned_ratio and f"; not caught in {count} instances (seeds 0 to 4); " in reason, (op, name)
+        assert set(seed_0) <= {case.name for case in CASES if case.op == op and fc.label_of(case.name) == label}
+    assert {key for key, *_ in UNCAUGHT} <= {keys[0] for keys in CANDIDATE_TABLES}
 
 
 def _cases_record():
@@ -812,7 +1085,7 @@ def test_the_seed_0_test_requires_the_cases_environment(tmp_path, monkeypatch):
     (tmp_path / ENVIRONMENT_FILE).write_text(json.dumps(record), encoding="utf-8")
     monkeypatch.setenv(case_files.CASES_DIR_VARIABLE, str(tmp_path))
     with pytest.raises(pytest.skip.Exception) as skipped:
-        test_pinned_measurements_agree_with_seed_0()
+        test_pinned_measurements_agree_with_seed_0(FP32_DERIVATION)
     lines = skipped.value.msg.splitlines()
     assert lines[0] == f"{fc.shown(VALUES_FILE)} was measured in another environment:"
     pinned = fc.pinned_environment(VALUES_FILE)["numpy"]
@@ -820,17 +1093,18 @@ def test_the_seed_0_test_requires_the_cases_environment(tmp_path, monkeypatch):
     assert lines[-1] == fc.WHAT_TO_DO
 
 
-def test_pinned_measurements_agree_with_seed_0():
-    """The file's s and a0 are over seeds 0 to 4, so the seed-0 measurements (here, from the dumped files) may
-    not exceed them: s at seed 0 <= s, and F at seed 0 of the file's r0 <= a0 (relative slack 1e-9: both run
-    the same float32 computations on bit-identical inputs and expected outputs: hence the precondition, which
-    skips this test in another environment)."""
+@pytest.mark.parametrize("found", DERIVATIONS, ids=lambda found: found.literal)
+def test_pinned_measurements_agree_with_seed_0(found):
+    """Each derivation's pinned s and a0 are over seeds 0 to 4, so the seed-0 measurements (here, from the dumped
+    files, in the derivation's model) may not exceed them: s at seed 0 <= s, and F at seed 0 of the file's r0 <= a0
+    (relative slack 1e-9: both run the same float32 computations on bit-identical inputs and expected outputs:
+    hence the precondition, which skips this test in another environment)."""
     assert CASES, case_files.missing_message()
-    fc.require_pinned_environment(VALUES_FILE, _cases_record())  # exact pinned figures: see the module docstring
-    _, rows, _ = _pinned()
+    fc.require_pinned_environment(found.path, _cases_record())  # exact pinned figures: see the module docstring
+    _, rows, _ = _pinned(found.path)
     measured = {}
     for case in CASES:
-        for computation, per_output in _results(case).items():
+        for computation, per_output in _results(case, found.bf16).items():
             for name, (_, values) in per_output.items():
                 if values is not None:
                     measured.setdefault((case.op, name), []).append(values)
@@ -844,13 +1118,14 @@ def test_pinned_measurements_agree_with_seed_0():
             assert a0 <= row["a0"] * (1 + 1e-9), (op, output, a0, row)
 
 
-def _entry_comments():
-    """{(op, output): the comment lines between the previous entry of FP32 (or its opening line) and the key}."""
+def _entry_comments(literal="FP32"):
+    """{(op, output): the comment lines between the previous entry of the dict literal named literal in
+    tests/tolerances.py (FP32, TT_BF16), or its opening line, and the key}, and the module's source."""
     source = Path(tolerances.__file__).read_text(encoding="utf-8")
     comments = {token.start[0]: token.string.lstrip("#").strip()
                 for token in tokenize.generate_tokens(io.StringIO(source).readline) if token.type == tokenize.COMMENT}
     node = next(node for node in ast.parse(source).body
-                if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "FP32")
+                if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == literal)
     blocks, previous = {}, node.lineno
     for key, value in zip(node.value.keys, node.value.values):
         blocks[ast.literal_eval(key)] = " ".join(comments[n] for n in range(previous + 1, key.lineno) if n in comments)
@@ -861,19 +1136,25 @@ def _entry_comments():
 ENTRY_BASIS = re.compile(r"s (\S+) \(([^,]+), seed (\d+), (.+?)\), a0 (\S+)\.")
 
 
-def test_every_entry_quotes_its_measurements():
-    """Each FP32 entry's comment names the row of the block's command that reproduces its basis ("Reproduce: the
-    block's command, table "Per output", row `<op> <output>`", a row of VALUES_FILE) and quotes that row: s (2
-    digits), the case, seed and computation it was measured on, and a0 (2 digits); an EQUAL entry says s = 0 and
-    why the output is exact ("Exact: ..."). The PROVISIONAL block names COMMAND as the block's command."""
-    _, rows, _ = _pinned()
-    blocks, source = _entry_comments()
+@pytest.mark.parametrize("found", DERIVATIONS, ids=lambda found: found.literal)
+def test_every_entry_quotes_its_measurements(found):
+    """Each entry of FP32 and of TT_BF16 names in its comment the row of its derivation's command that reproduces
+    its basis ("Reproduce: the block's command, table "Per output", row `<op> <output>`" for FP32, "Reproduce:
+    TT_BF16's command, ..." for TT_BF16: a row of the pinned file) and quotes that row: s (2 digits), the case, seed
+    and computation it was measured on, and a0 (2 digits); an EQUAL entry says s = 0 and why the output is exact
+    ("Exact: ..."). The PROVISIONAL block names COMMAND as the block's command, TT_BF16's comment TT_BF16_COMMAND;
+    both lie inside the PROVISIONAL block."""
+    _, rows, _ = _pinned(found.path)
+    blocks, source = _entry_comments(found.literal)
     assert set(blocks) == set(rows)
     header = source[source.index("--- PROVISIONAL (CONTEXT §1.2)"):source.index("FP32: dict[")]
     assert f"# Reproduce: `{COMMAND}`" in header and '"Reproduce: the block\'s command, table' in header
-    assert "--- end PROVISIONAL" in source
+    tt_header = source[source.index("# TT_BF16 is the table"):source.index("TT_BF16: dict[")]
+    assert f"`{TT_BF16_COMMAND}`" in tt_header and '"Reproduce: TT_BF16\'s command, table' in tt_header
+    assert source.index("--- PROVISIONAL (CONTEXT §1.2)") < source.index("TT_BF16: dict[") < source.index(
+        "--- end PROVISIONAL")
     for (op, output), text in blocks.items():
-        assert f'Reproduce: the block\'s command, table "Per output", row `{op} {output}`.' in text, (op, output, text)
+        assert f'Reproduce: {found.command_name}, table "Per output", row `{op} {output}`.' in text, (op, output, text)
         row = rows[(op, output)]
         case, seed, computation = (part.strip() for part in re.fullmatch(r"(.+), seed (\d+), (.+)",
                                                                            row["source"]).groups())
@@ -902,15 +1183,50 @@ def test_tolerances_output_starts_with_its_own_command(capsys):
         assert f" | {fc.describe(lookup('fake', 'fp32', 'det', 'op02_softmax_ce', output))} | " in row
 
 
+def test_tt_bf16_tolerances_output_starts_with_its_own_command(capsys):
+    """--tt-bf16 --tolerances prints its command line (with --tt-bf16) first, the environment, the batch sizes and
+    seeds, the model's statement (fc.TT_BF16_MODEL), and the per-output table at TT_BF16's key, whose current
+    entries are TT_BF16's; --tt-bf16 without --tolerances is a usage error."""
+    assert fc.main(["--tt-bf16", "--tolerances", "--op", "op02_softmax_ce", "--batch", "2", "--seed", "0"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    command = "uv run python -m tests.fp32_candidates --tt-bf16 --tolerances --batch 2 --seed 0 --op op02_softmax_ce"
+    environment = fc.environment_lines(fc.environment_fields())
+    assert lines[:2 + len(environment) + 5] == [f"`{command}`", "", *environment, "", "Batch sizes [2], seeds [0].",
+                                                "", fc.TT_BF16_MODEL, ""]
+    assert "## Per output (key tt/bf16/det)" in lines
+    for output in ("loss", "dx"):
+        row = next(line for line in lines if line.startswith(f"| op02_softmax_ce | {output} | fp32 |"))
+        assert f" | {fc.describe(tolerances.TT_BF16[('op02_softmax_ce', output)])} | " in row
+    with pytest.raises(SystemExit):
+        fc.main(["--tt-bf16", "--op", "op02_softmax_ce"])
+    capsys.readouterr()
+
+
+def test_the_bf16_model_rounds_inputs_and_outputs_once():
+    """The model's inputs: every float32 input rounded to bfloat16 (ref/bf16_case.py), the labels unchanged; its
+    outputs: each finite element rounded once, a NaN and an infinity kept as they are."""
+    from ref.bf16_case import is_bf16, round_to_bf16
+    x = np.array([[1.00390625, -3.3, 0.1]], dtype=np.float32)
+    t = np.array([2], dtype=np.int32)
+    inputs = fc.bf16_inputs({"x": x, "t": t})
+    assert inputs["t"] is t and is_bf16(inputs["x"]) and np.array_equal(inputs["x"], round_to_bf16(x))
+    outputs = fc.bf16_outputs({"y": np.array([np.nan, np.inf, -np.inf, 1.00390625, 0.1], dtype=np.float32)})
+    y = outputs["y"]
+    assert np.isnan(y[0]) and y[1] == np.inf and y[2] == -np.inf and is_bf16(y[1:]) and y[3] == np.float32(1.0)
+
+
 def test_pinned_files_name_one_environment():
     """VALUES_FILE's header names, after its command line, the environment it was measured in, with exactly the
-    fields fc.environment_fields reads, and it is the environment of MINIMA_FILE: both files are regenerated
-    together (any machine runs this; the values may be another machine's)."""
-    lines = VALUES_FILE.read_text(encoding="utf-8").splitlines()
+    fields fc.environment_fields reads, and it is the environment of MINIMA_FILE and of TT_BF16_FILE (which names
+    it the same way): the files are regenerated together (any machine runs this; the values may be another
+    machine's)."""
     pinned = fc.pinned_environment(VALUES_FILE)
     assert list(pinned) == list(fc.environment_fields())
-    assert lines[1:4 + len(pinned)] == ["", *fc.environment_lines(pinned), ""]
+    for path in (VALUES_FILE, TT_BF16_FILE):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines[1:4 + len(pinned)] == ["", *fc.environment_lines(pinned), ""], path
     assert pinned == fc.pinned_environment(VALUES_FILE.with_name("fp32_candidates_minima.md"))
+    assert pinned == fc.pinned_environment(TT_BF16_FILE)
 
 
 def test_only_the_candidate_test_carries_the_environment_note():
