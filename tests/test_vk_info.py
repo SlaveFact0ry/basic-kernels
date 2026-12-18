@@ -46,9 +46,10 @@ MEMORY_TYPE = r"\d+:heap\d+:(none|[a-z0-9_]+(\|[a-z0-9_]+)*)"
 # Every key `bk_vk info` prints, with the form of its value: CONTEXT §7's items (the device name, the driver and API
 # versions, the subgroup sizes and operations, the float32 atomic adds, the timestamp period and valid bits, the
 # workgroup and shared memory limits, the memory types with their heaps and property flags), then the runner's own:
-# the compute queue it uses, whether robustBufferAccess and VK_KHR_shader_clock's device clock are enabled, the Vulkan
-# loader's version (the instance version: which loader the dynamic linker found) and the validation switch; then, with
-# validation, LAYER_KEYS, and last POWER_KEYS, the card's current pstate and maximum memory and SM clocks.
+# the compute queue it uses and how many queues its family has, whether robustBufferAccess and VK_KHR_shader_clock's
+# device clock are enabled, the Vulkan loader's version (the instance version: which loader the dynamic linker found)
+# and the validation switch; then, with validation, LAYER_KEYS, and last POWER_KEYS, the card's current pstate and
+# maximum memory and SM clocks.
 KEYS = {
     "device_name": r"\S.*",
     "vendor_id": r"0x[0-9a-f]+",
@@ -67,6 +68,7 @@ KEYS = {
     "memory_types": f"{MEMORY_TYPE}( {MEMORY_TYPE})*",
     "compute_queue_family": NUMBER,
     "compute_queue_flags": NAMES,
+    "compute_queue_count": NUMBER,  # the busy work between launches needs two (backends/vulkan/busy.h)
     "robust_buffer_access": BOOLEAN,
     "shader_device_clock": BOOLEAN,
     "instance_version": VERSION,

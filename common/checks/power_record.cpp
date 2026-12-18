@@ -1,9 +1,10 @@
 // The check of the record of the card's state (bk/power_state.h, power_record and comparable), run by ctest as
 // bk_power_record: samples of the reference state (P2, 9501 of 9751 MHz), one sample at a lower state in the middle
 // of a run (before and after at P2: the run is not comparable), the threshold itself, cards with other maxima, samples
-// that do not count (too soon after the reader opened) and the sample after a short run, a run whose samples stopped,
-// and a state that could not be read. Exit 0 when every case holds; exit 1 naming each that does
+// that do not count (too soon after the reader opened: the run is not comparable), the core clocks, a run whose
+// samples stopped, and a state that could not be read. Exit 0 when every case holds; exit 1 naming each that does
 // not. Opens no device.
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -45,19 +46,27 @@ int main() {
   expect(bk::power_record({{2, 6800, 1}}, 1, 7000, 1, "").comparable, "6800 of 7000 MHz: comparable");
   expect(!bk::power_record({{2, 9600, 1}}, 1, 12000, 1, "").comparable, "9600 of 12000 MHz: not comparable");
 
-  // A sample within kNvmlRefresh of the reader's opening (counts false) can be NVML's reading from before the run.
+  // A sample within kNvmlRefresh of the reader's opening (counts false) can be NVML's reading from before the run: the
+  // state at the timed launches was not observed, and the run is not comparable whatever the other samples say.
   PowerSample idle{8, 405, 210};
   idle.counts = false;
+  PowerSample stale_p2 = kP2;
+  stale_p2.counts = false;
   const auto cold = bk::power_record({idle, kP2, kP2}, 3, 9751, 2100, "");
-  expect(cold.comparable && cold.counted == 2 && cold.mem_clock_mhz_min == 9501u,
-         "an idle reading that does not count, then P2: comparable, over the two that count");
-  expect(cold.before->pstate == 8, "an idle reading that does not count: still shown as before");
-  const auto settled = bk::power_record({idle, idle, kP2}, 2, 9751, 2100, "");
-  expect(settled.comparable && settled.samples == 3 && settled.counted == 1 && settled.after->pstate == 8,
-         "a short run: the sample after it counts; after is the last timed one");
+  expect(!cold.comparable && cold.counted == 2 && cold.reason.rfind("the state at the timed launches was not", 0) == 0,
+         "a timed sample that does not count: not comparable, with the reason");
+  expect(cold.before->pstate == 8 && !cold.before->counts && cold.mem_clock_mhz_min == 9501u,
+         "a timed sample that does not count: shown as read, outside min and max");
+  expect(!bk::power_record({stale_p2, kP2}, 2, 9751, 2100, "").comparable,
+         "a reference-state sample that does not count: still not comparable");
   expect(!bk::power_record({idle, idle}, 2, 9751, 2100, "").comparable, "no sample counts: not comparable");
-  PowerSample late_p3 = kP3;
-  expect(!bk::power_record({idle, late_p3}, 2, 9751, 2100, "").comparable, "a P3 sample that counts: not comparable");
+  const auto cores = bk::power_record({kP2, kP0}, 2, 9751, 2100, "");
+  expect(cores.core_clock_mhz_min == 1695u && cores.core_clock_mhz_max == 1860u, "the core clocks: min and max");
+  // sample_counts: kNvmlRefresh after the opening, not before.
+  const auto opened = std::chrono::steady_clock::time_point{};
+  expect(!bk::sample_counts(opened, opened + bk::kNvmlRefresh - std::chrono::milliseconds(1)),
+         "a sample 1 ms before kNvmlRefresh: does not count");
+  expect(bk::sample_counts(opened, opened + bk::kNvmlRefresh), "a sample at kNvmlRefresh: counts");
 
   const auto stopped = bk::power_record({kP2, kP2}, 3, 9751, 2100, "");
   expect(!stopped.comparable && stopped.reason == "2 of 3 samples read", "two of three samples: not comparable");

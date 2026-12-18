@@ -301,6 +301,15 @@ Status add_one_to(OpCtx& c, std::initializer_list<const char*> names, bool input
   return Status::Ok;
 }
 Status add_one_to_g(OpCtx& c) { return add_one_to(c, {"g"}, true); }
+
+// op02_softmax_ce: 7 stored into t[0], its int32 labels, an input that is not in place, in every run; the outputs
+// keep the poison (the run ends at the check of the inputs, before any comparison).
+Status store_into_t(OpCtx& c) {
+  bk::vk::BufferRange first = c.in("t").range();
+  first.bytes = 4;
+  submit_one(c, [&](Cmd& cmd) { cmd.fill(first, 7u); });
+  return Status::Ok;
+}
 Status add_one_in_place(OpCtx& c) { return add_one_to(c, {"p", "m", "v"}, false); }
 
 // The control's output, and kCount elements written kAfter elements after the end of out.
@@ -501,6 +510,7 @@ BK_REGISTER_VK(op01_relu_fwd, input_store_in_launch_2, input_store<2>, {.precisi
 BK_REGISTER_VK(op01_relu_fwd, input_store_and_back, input_store<3>, {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_relu_fwd, input_store_in_prepare, input_store<4>, {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_adam, input_store_into_g, add_one_to_g, {.precision = "fp32", .deterministic = true});
+BK_REGISTER_VK(op02_softmax_ce, input_store_into_t, store_into_t, {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_adam, add_one_in_place_every_launch, add_one_in_place,
                {.precision = "fp32", .deterministic = true});
 BK_REGISTER_VK(op01_relu_fwd, write_after_end_1, (copy_and_write_after_end<0, 1>),

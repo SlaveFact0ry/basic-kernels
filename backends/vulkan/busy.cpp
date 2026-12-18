@@ -2,15 +2,11 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdint>
-#include <vector>
 
 namespace bk::vk {
 namespace {
 
 constexpr ::vk::DeviceSize kBytes = ::vk::DeviceSize{64} << 20;  // each of the two buffers
-constexpr uint32_t kWords = static_cast<uint32_t>(kBytes / 4);
-constexpr uint32_t kGroup = 256;  // glsl/busy_copy.comp's workgroup size
 // The stretch lengths, in copies of kBytes (about 0.15 ms each at the highest state, 0.3 ms at P3).
 constexpr int kLeadInCopies = 8;
 constexpr int kMinCopies = 1, kMaxCopies = 1024;
@@ -33,26 +29,27 @@ Busy::~Busy() {
 
 void Busy::start(bool lead_in) {
   if (!submitter_ || running_) return;
-  if (!pipeline_) {  // made at the first stretch: a run that times nothing has none of it
+  if (!from_) {  // made at the first stretch: a run that times nothing has none of it
     from_.emplace(Buffer::device_local(context_, kBytes));
     to_.emplace(Buffer::device_local(context_, kBytes));
-    PipelineInfo info;
-    info.bindings = 2;
-    info.push_bytes = 4;
-    pipeline_ = std::make_unique<Pipeline>(context_, "busy_copy", info, overrides_);
-    set_ =
-        std::make_unique<DescriptorSet>(context_, *pipeline_, std::vector<BufferRange>{from_->whole(), to_->whole()});
   }
   Cmd& cmd = submitter_->begin();
-  cmd.bind(*pipeline_, *set_);
-  cmd.push(*pipeline_, kWords);
   const int copies = lead_in ? kLeadInCopies : copies_;
   for (int k = 0; k < copies; ++k) {
-    cmd.barrier();  // each copy after the one before (and after the previous stretch): the same buffers
-    cmd.dispatch(kWords / kGroup, 1, 1);
+    // Each copy after the one before (and after the previous stretch): the same two buffers, one way and back.
+    cmd.barrier(::vk::PipelineStageFlagBits::eTransfer,
+                ::vk::AccessFlagBits::eTransferRead | ::vk::AccessFlagBits::eTransferWrite,
+                ::vk::PipelineStageFlagBits::eTransfer,
+                ::vk::AccessFlagBits::eTransferRead | ::vk::AccessFlagBits::eTransferWrite);
+    if (k % 2 == 0) {
+      cmd.copy(from_->whole(), to_->whole());
+    } else {
+      cmd.copy(to_->whole(), from_->whole());
+    }
   }
   running_ = submitter_->submit(cmd);
   running_lead_in_ = lead_in;
+  ++submitted_;
 }
 
 void Busy::finish() {

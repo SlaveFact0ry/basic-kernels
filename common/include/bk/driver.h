@@ -82,13 +82,17 @@ class Iterations {
   // backend cannot tell (the run then records why).
   virtual std::optional<DeviceUuid> device_uuid() = 0;
 
-  // Work on the card between the launches of a timed run, outside both timers, so that the card stays in the state
-  // it measures in (bk_vk: backends/vulkan/busy.h). start_busy submits a stretch of it, not waited for (lead_in: a
-  // short one of the lead-in, below), and returns whether the backend has such work; finish_busy returns once the
-  // stretch has finished on the device. The driver calls start_busy after each launch but the last and finish_busy
-  // before each reset, so that no stretch runs at a reset or in the timed interval. By default there is none.
+  // Work of the runner's own on the card, on buffers of its own and outside both timers, so that the card is in the
+  // state it measures in (bk_vk: backends/vulkan/busy.h): the lead-in before the first timed launch (below, lead_in
+  // true) and work between the launches of a timed run. start_busy submits a stretch of it, not waited for, and returns
+  // whether the backend has such work; finish_busy returns once the stretch has finished on the device. The driver
+  // calls finish_busy after each stretch of the lead-in, start_busy after each launch but the last, and finish_busy
+  // before each reset, so that no stretch runs at a reset or in the timed interval; bk_vk's body also refuses to run
+  // while one does. By default there is none (bk_cuda: driver.cpp, lead_in).
   virtual bool start_busy(bool /*lead_in*/) { return false; }
   virtual void finish_busy() {}
+  // The stretches of that work submitted so far, for timing.json (power_state's busy_stretches).
+  virtual int busy_stretches() const { return 0; }
 
   // Closes the device once the last launch is checked, before the outputs are written, so that what only closing
   // shows can still end the run with exit 1 (bk_vk: a validation message of the device's destruction). The calls
@@ -146,21 +150,24 @@ class Backend {
 //
 // The card's performance state, for a timed run (not under --selftest skip-op, which times nothing): read through NVML
 // (bk/power_state.h) before the first timed launch and after each timed launch, outside the device timer and the host
-// wall clock (about 1 us each), and written to timing.json as "power_state" with "comparable": whether every sample
-// had a memory clock of at least kMinMemClockRatio of the card's maximum. A state that cannot be read never fails
-// the run: "power_state" then gives the reason and "comparable" is false. It qualifies the times, not the outputs.
-// NVML refreshes what it reports about every 0.5 s (measured, driver 580.196.11), so a sample can show the state of
-// up to that long before, the idle state of the card before the run included: a sample counts only when taken
-// kNvmlRefresh or more after the reader opened, and when none of the timed ones does (a run shorter than that), the
-// driver waits after the last launch and its checks, outside the timers, for one that does. "before" and "after" are
-// shown as read; the lowest and highest memory clock and "comparable" are over the samples that count. A lower state
-// shorter than a refresh can go unseen.
+// wall clock (about 1 us each), and written to timing.json as "power_state" with "comparable": whether every one of
+// those samples counts and has a memory clock of at least kMinMemClockRatio of the card's maximum (the core clock is
+// recorded, not certified: bk/power_state.h). A state that cannot be read never fails the run: "power_state" then
+// gives the reason and "comparable" is false. It qualifies the times, not the outputs. NVML refreshes what it reports
+// about every 0.5 s (measured, driver 580.196.11), so a sample can show the state of up to that long before, the idle
+// state of the card before the run included: a sample counts only when taken kNvmlRefresh or more after the reader
+// opened, and a run with a sample that does not count is not comparable ("reason": its state at the timed launches
+// was not observed). A lower state shorter than a refresh can go unseen.
 //
-// The lead-in, for a backend with work between launches (Iterations::start_busy) and a state that can be read: before
-// the first timed launch, stretches of that work until NVML reports the reference memory clock or kLeadInTimeout
-// passes; a run that times out goes on, and is simply not comparable. A backend without such work (bk_cuda) gets no
-// lead-in and no wait: a wait before its first timed launch changed what it measures (driver.cpp, lead_in), so a
-// short bk_cuda run on an idle card can record the idle state that NVML still reports (above).
+// The lead-in, after the warm-up launches and just before the first timed one, for a state that can be read: stretches
+// of the backend's work (Iterations::start_busy) until a sample counts and has the reference memory clock, or
+// kLeadInTimeout passes, so that every sample of the timed launches counts (placed before the warm-up instead, it left
+// bk_vk's op00_saxpy n4x at P3 in 5 of 7 runs from an idle card; placed here, the state held in every run whose lead-in
+// reached it, 7 of 8, the eighth timing out: driver 580.196.11); a run that times out goes on, and is not comparable
+// unless its samples say otherwise. A backend without such work gets none ("unavailable"): bk_cuda, whose first timed
+// sample is then taken within kNvmlRefresh of the reader's opening unless its warm-up lasts longer, so that a bk_cuda
+// run is not comparable unless --warmup takes more than about a second. "power_state" records the lead-in's outcome and
+// length and the number of stretches the backend submitted.
 //
 // The check of the inputs, once per run on the iteration path (a kernel in every mode, and every kind under
 // --selftest skip-op), after the checks of the last launch (of the last reset under skip-op), outside the timers:

@@ -41,14 +41,6 @@ bk_add_shader_target(bk_vk_shaders
   OUTPUT_DIR "${BK_VK_SHADER_DIR}"
   NAMES_VAR _bk_vk_shaders)
 
-# The runner's own shaders, not an op's: every <name>.comp in glsl/ (busy_copy, the work between launches, busy.h),
-# compiled by the same rule to BK_VK_RUNNER_SHADER_DIR, which bk_vk registers next to BK_VK_SHADER_DIR.
-set(BK_VK_RUNNER_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/runner_shaders")
-bk_add_shader_target(bk_vk_runner_shaders
-  SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/glsl"
-  OUTPUT_DIR "${BK_VK_RUNNER_SHADER_DIR}"
-  NAMES_VAR _bk_vk_runner_shaders)
-
 # The wrapper (vk/, derived from the Cross-Platform-AI tutorial: THIRD_PARTY_NOTICES.md), on the system's Vulkan
 # headers and loader that cmake/BkShaders.cmake found. The loader is linked, and Vulkan-Hpp is given its
 # vkGetInstanceProcAddr rather than opening a libvulkan.so of its own (vk/vulkan.h).
@@ -62,9 +54,7 @@ target_compile_options(bk_vk_wrapper PRIVATE -Wall -Wextra)
 # build.
 add_library(bk_vk_runner OBJECT runner.cpp run_buffers.cpp busy.cpp)
 target_link_libraries(bk_vk_runner PUBLIC bk_vk_wrapper)
-target_compile_definitions(bk_vk_runner PUBLIC "BK_VK_SHADER_DIR=\"${BK_VK_SHADER_DIR}\""
-                                                 "BK_VK_RUNNER_SHADER_DIR=\"${BK_VK_RUNNER_SHADER_DIR}\"")
-add_dependencies(bk_vk_runner bk_vk_runner_shaders)
+target_compile_definitions(bk_vk_runner PUBLIC "BK_VK_SHADER_DIR=\"${BK_VK_SHADER_DIR}\"")
 target_compile_options(bk_vk_runner PRIVATE -Wall -Wextra)
 
 add_executable(bk_vk ${_bk_vk_op_files})
@@ -111,14 +101,12 @@ add_test(NAME bk_vk_bad_variant_name
   COMMAND "${CMAKE_COMMAND}" -D "BUILD_DIR=${CMAKE_BINARY_DIR}" -D TARGET=bk_vk_bad_variant_name
           -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/bad_variant_name.cmake")
 
-# For each shader, the per-op ones, the check runner's and the runner's own, the SPIR-V version word
+# For each shader, the per-op ones and the check runner's, the SPIR-V version word
 # (checks/spirv_version.cmake) and spirv-val (checks/spirv_val.cmake); for the saxpy shader, the interface its host
 # file relies on (checks/saxpy_interface.cmake).
-foreach(_module IN LISTS _bk_vk_shaders _bk_vk_check_shaders _bk_vk_runner_shaders)
+foreach(_module IN LISTS _bk_vk_shaders _bk_vk_check_shaders)
   if(_module IN_LIST _bk_vk_shaders)
     set(_module_path "${BK_VK_SHADER_DIR}/${_module}.spv")
-  elseif(_module IN_LIST _bk_vk_runner_shaders)
-    set(_module_path "${BK_VK_RUNNER_SHADER_DIR}/${_module}.spv")
   else()
     set(_module_path "${BK_VK_CHECK_SHADER_DIR}/${_module}.spv")
   endif()

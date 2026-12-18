@@ -45,25 +45,32 @@ std::string json_sample(const std::optional<PowerSample>& sample) {
   if (!sample) return "null";
   return "{\"pstate\": " + (sample->pstate ? std::to_string(*sample->pstate) : std::string("null")) +
          ", \"mem_clock_mhz\": " + std::to_string(sample->mem_clock_mhz) +
-         ", \"core_clock_mhz\": " + std::to_string(sample->core_clock_mhz) + "}";
+         ", \"core_clock_mhz\": " + std::to_string(sample->core_clock_mhz) +
+         ", \"counted\": " + (sample->counts ? "true" : "false") + "}";
 }
 
 // timing.json's "power_state" and "comparable" (bk/power_state.h), each member on a line of its own.
 std::string json_power(const PowerRecord& power) {
-  return ",\n  \"power_state\": {"
-         "\n    \"reason\": " +
-         (power.reason.empty() ? std::string("null") : json_string(power.reason)) +
-         ",\n    \"max_mem_clock_mhz\": " + json_count(power.max_mem_clock_mhz) +
-         ",\n    \"max_core_clock_mhz\": " + json_count(power.max_core_clock_mhz) +
-         ",\n    \"min_mem_clock_ratio\": " + json_number(power.min_mem_clock_ratio) +
-         ",\n    \"samples\": " + std::to_string(power.samples) +
-         ",\n    \"counted\": " + std::to_string(power.counted) + ",\n    \"before\": " + json_sample(power.before) +
-         ",\n    \"after\": " + json_sample(power.after) +
-         ",\n    \"mem_clock_mhz_min\": " + json_count(power.mem_clock_mhz_min) +
-         ",\n    \"mem_clock_mhz_max\": " + json_count(power.mem_clock_mhz_max) +
-         ",\n    \"lead_in_ms\": " + json_number(power.lead_in_ms) +
-         ",\n    \"settle_ms\": " + json_number(power.settle_ms) +
-         "\n  },\n  \"comparable\": " + (power.comparable ? "true" : "false");
+  std::string text = ",\n  \"power_state\": {";
+  const auto member = [&text](const char* key, const std::string& value) {
+    text += std::string(text.back() == '{' ? "" : ",") + "\n    \"" + key + "\": " + value;
+  };
+  member("reason", power.reason.empty() ? std::string("null") : json_string(power.reason));
+  member("max_mem_clock_mhz", json_count(power.max_mem_clock_mhz));
+  member("max_core_clock_mhz", json_count(power.max_core_clock_mhz));
+  member("min_mem_clock_ratio", json_number(power.min_mem_clock_ratio));
+  member("samples", std::to_string(power.samples));
+  member("counted", std::to_string(power.counted));
+  member("before", json_sample(power.before));
+  member("after", json_sample(power.after));
+  member("mem_clock_mhz_min", json_count(power.mem_clock_mhz_min));
+  member("mem_clock_mhz_max", json_count(power.mem_clock_mhz_max));
+  member("core_clock_mhz_min", json_count(power.core_clock_mhz_min));
+  member("core_clock_mhz_max", json_count(power.core_clock_mhz_max));
+  member("lead_in", json_string(power.lead_in));
+  member("lead_in_ms", json_number(power.lead_in_ms));
+  member("busy_stretches", std::to_string(power.busy_stretches));
+  return text + "\n  },\n  \"comparable\": " + (power.comparable ? "true" : "false");
 }
 
 }  // namespace

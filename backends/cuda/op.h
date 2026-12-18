@@ -113,6 +113,16 @@ class OpCtx {
 //   timed too;
 // - work on another stream: whether the events enclose it depends on how the stream was made; use c.stream();
 // - cudaGetLastError: the runner checks the launch after it returns, and a call in launch would clear the error.
+//
+// What timing.json records of the card. "power_state" holds NVML's readings before the first timed launch and after
+// each; "comparable" is true when every one of them was taken late enough to show the state since the run began (a
+// second after the runner began reading) and had at least 0.97 of the card's maximum memory clock. bk_cuda does
+// nothing on the card before its launches (a lead-in changed what it measures: common/src/driver.cpp, lead_in), so a
+// run whose warm-up ends within that second is not comparable ("reason": the state at the timed launches was not
+// observed), though a CUDA process sits at the reference state from its start; a --warmup of more than a second's
+// launches makes it so. The flag certifies the memory clock, not the core clock: a kernel bound by arithmetic rather
+// than by memory can still take a different time than its counterpart on another backend while both are comparable
+// (common/include/bk/power_state.h).
 struct Entry {
   Status (*prepare)(OpCtx&) = nullptr;
   Status (*launch)(OpCtx&) = nullptr;

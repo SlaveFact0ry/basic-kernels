@@ -36,14 +36,18 @@ tc = _load_script()
 
 TIMES = {"n1x": [0.0125, 0.0110, 0.0131, 0.0500], "n4x": [0.0480, 0.0420, 0.0476, 0.0440]}  # medians 0.0128, 0.0458
 WALL = {"n1x": 0.02013, "n4x": 0.05132}
-P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695}
-P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780}
+P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695, "counted": True}
+P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780, "counted": True}
+P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210, "counted": False}
 POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
          "samples": 101, "counted": 101, "before": P2, "after": P2, "mem_clock_mhz_min": 9501,
-         "mem_clock_mhz_max": 9501, "lead_in_ms": 0.0, "settle_ms": 0.0}
-P3_RUN = {**POWER, "before": P3, "after": P2, "mem_clock_mhz_min": 5001, "lead_in_ms": 6001.25}
-P2_LINE = ("comparable true; before P2 9501/1695 MHz, after P2 9501/1695 MHz; memory clock 9501 to 9501 MHz over the "
-           "101 of 101 samples that count, card maximum 9751 MHz, comparable from 0.97 of it; lead-in 0.0 s")
+         "mem_clock_mhz_max": 9501, "core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695, "lead_in": "reached",
+         "lead_in_ms": 1203.5, "busy_stretches": 412}
+P3_RUN = {**POWER, "before": P3, "after": P2, "mem_clock_mhz_min": 5001, "core_clock_mhz_min": 780,
+          "lead_in": "timed out", "lead_in_ms": 6001.25}
+P2_LINE = ("comparable true; before P2 9501/1695 MHz, after P2 9501/1695 MHz; over the 101 of 101 samples that count, "
+           "memory clock 9501 to 9501 MHz, SM clock 1695 to 1695 MHz; card maximum 9751/2100 MHz, comparable from "
+           "0.97 of the memory clock's; lead-in reached in 1.2 s, 412 stretches of busy work")
 
 
 def timing(case, times=None, **changes):
@@ -100,20 +104,24 @@ def test_the_report_prints_each_figure_to_its_digits():
 # n4x's state as recorded: (power_state, comparable), and the line that shows it
 STATES = {
     "lower-state": ((P3_RUN, False),
-                    "card state, n4x: comparable false; before P3 5001/780 MHz, after P2 9501/1695 MHz; memory clock "
-                    "5001 to 9501 MHz over the 101 of 101 samples that count, card maximum 9751 MHz, comparable from "
-                    "0.97 of it; lead-in 6.0 s"),
-    "short-run-settled": (({**POWER, "samples": 102, "counted": 1, "settle_ms": 412.5}, True),
-                          f"card state, n4x: {P2_LINE.replace('101 of 101', '1 of 102')}; a sample 0.4 s after the "
-                          "last launch"),
-    "state-not-read": (({**POWER, "reason": "NVML cannot be loaded"}, False),
-                       "card state, n4x: comparable false; state not read: NVML cannot be loaded"),
+                    "card state, n4x: comparable false; before P3 5001/780 MHz, after P2 9501/1695 MHz; over the 101 "
+                    "of 101 samples that count, memory clock 5001 to 9501 MHz, SM clock 780 to 1695 MHz; card maximum "
+                    "9751/2100 MHz, comparable from 0.97 of the memory clock's; lead-in timed out in 6.0 s, 412 "
+                    "stretches of busy work"),
+    "not-observed": (({**POWER, "reason": "the state at the timed launches was not observed: 1 of 101 samples ...",
+                       "counted": 100, "before": P8, "lead_in": "unavailable (none)", "lead_in_ms": 0.0,
+                       "busy_stretches": 0}, False),
+                     "card state, n4x: comparable false; before P8 405/210 MHz (not counted), after P2 9501/1695 "
+                     "MHz; over the 100 of 101 samples that count, memory clock 9501 to 9501 MHz, SM clock 1695 to "
+                     "1695 MHz; card maximum 9751/2100 MHz, comparable from 0.97 of the memory clock's; lead-in "
+                     "unavailable (none) in 0.0 s, 0 stretches of busy work; the state at the timed launches was not "
+                     "observed: 1 of 101 samples ..."),
     "flag-as-written": ((POWER, "yes"), f"card state, n4x: {P2_LINE.replace('comparable true', 'comparable \"yes\"')}"),
     "nothing-recorded": (None, 'card state, n4x: no "comparable" recorded (the run wrote no power_state)'),
 }
 
 
-@pytest.mark.parametrize("key", [key for key in STATES if key != "short-run-settled"])
+@pytest.mark.parametrize("key", STATES)
 def test_a_run_that_is_not_comparable_is_shown_and_its_figures_marked(key):
     """The state line shows "comparable" exactly as written (or that there is none); every figure of that run, and the
     size ratio, which it enters, carry the mark; n1x's do not. The figures themselves are unchanged."""
@@ -129,15 +137,6 @@ def test_a_run_that_is_not_comparable_is_shown_and_its_figures_marked(key):
                         "[not comparable]")
     assert lines[7].endswith("n4x 0.0420 / 0.0458 / 0.0480 ms [not comparable]") and "0.0500 ms;" in lines[7]
     assert lines[8].endswith("44.000 us x1 [not comparable]") and "12.500 us x1 |" in lines[8]
-
-
-def test_a_settled_sample_is_shown():
-    """A run too short for its timed samples to count, comparable from the sample after it: the state line says so,
-    and no figure is marked."""
-    state, line = STATES["short-run-settled"]
-    found = tc.figures({"n1x": timing("n1x"), "n4x": timing("n4x", power_state=state[0], comparable=state[1])})
-    lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
-    assert lines[4] == line and "not comparable" not in "\n".join(lines)
 
 
 @pytest.mark.parametrize("backend", ["cuda", "vk", "tt"])

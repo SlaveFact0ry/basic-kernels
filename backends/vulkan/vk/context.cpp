@@ -446,6 +446,7 @@ void Context::info(std::ostream& out) const {
       << "memory_types: " << memory_types << "\n"
       << "compute_queue_family: " << queue_family_ << "\n"
       << "compute_queue_flags: " << queue_flag_names(queue_flags_) << "\n"
+      << "compute_queue_count: " << queue_count_ << "\n"
       << "robust_buffer_access: " << boolean(robust_buffer_access_) << "\n"
       << "shader_device_clock: " << boolean(shader_device_clock_) << "\n"
       << "instance_version: " << version_text(instance_version_) << "\n"

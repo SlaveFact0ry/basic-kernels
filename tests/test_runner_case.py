@@ -361,17 +361,32 @@ def device_state(backend):
     return "; ".join([f"{backend}: {verdict.reason}", *verdict.notes])
 
 
+def group_line(child, group):
+    """Whether the child is in the process group the signals went to, from its /proc/<pid>/stat."""
+    try:
+        with open(f"/proc/{child}/stat") as file:
+            pgrp = int(file.read().rsplit(")", 1)[1].split()[2])
+    except (OSError, IndexError, ValueError) as error:
+        return f"the child's process group cannot be read ({type(error).__name__})"
+    if group is None:
+        return f"child's pgrp {pgrp}; the runner's group is unknown"
+    if pgrp != group:
+        return f"child's pgrp {pgrp} != runner's group {group}: the signals could not reach it"
+    return f"child in the runner's group {group}: the signals were sent to it"
+
+
 def held_output_report(child, done, polling_since, message, backend):
     """Why the child of test_a_runner_that_exits_while_a_child_holds_its_output_fails_as_such is still alive, bounded:
-    the child (process_report), the runner's pid and process group with the group's members now, each signal sent to
-    the group with its outcome, the times, the run's note and length, the load, the device, and the message the
-    harness gave."""
+    the child (process_report), whether it is in the runner's process group (group_line), the runner's pid and
+    process group with the group's members now, each signal sent to the group with its outcome, the times, the run's
+    note and length, the load, the device, and the message the harness gave."""
     now = time.monotonic()
     signals = "; ".join(f"{signal.Signals(number).name} {outcome} {now - at:.2f} s ago"
                         for number, outcome, at in done.signals) if done else "unknown"
     since = f"{now - done.signals[0][2]:.2f} s" if done and done.signals else "never"
     return "\n".join([
         f"child {child} still alive: {process_report(child)}",
+        group_line(child, done.pid if done else None),
         f"runner pid {done.pid if done else '?'}, its process group's id; members now: "
         f"{group_members(done.pid) if done else '?'}",
         f"killpg to that group: {signals or 'none'}",
@@ -420,18 +435,21 @@ def test_the_report_of_a_child_still_alive_reads_proc(conftest_module):
     try:
         time.sleep(0.2)
         report = held_output_report(sleeper.pid, done, time.monotonic() - 1, "the message", "fake").splitlines()
+        in_its_group = group_line(sleeper.pid, sleeper.pid)  # the sleeper leads a group of its own
     finally:
         sleeper.kill()
         sleeper.wait()
     assert re.match(rf"child {sleeper.pid} still alive: state S, ppid {os.getpid()}, pgrp {sleeper.pid}, session "
                     rf"{sleeper.pid}, comm 'python[0-9.]*', start [0-9]+ ticks after boot; wchan '.+'; State: S "
                     r"\(sleeping\); SigQ: .*SigCgt: [0-9a-f]+$", report[0]), report[0]
-    assert report[1] == f"runner pid {done.pid}, its process group's id; members now: none", report
+    assert report[1] == f"child's pgrp {sleeper.pid} != runner's group {done.pid}: the signals could not reach it"
+    assert in_its_group == f"child in the runner's group {sleeper.pid}: the signals were sent to it"
+    assert report[2] == f"runner pid {done.pid}, its process group's id; members now: none", report
     assert re.fullmatch(r"killpg to that group: SIGTERM delivered [0-9.]+ s ago; SIGKILL ProcessLookupError [0-9.]+ "
-                        r"s ago", report[2]), report
-    assert re.fullmatch(r"elapsed: 1\.[0-9]{2} s polling; since the group was first signalled: [0-9.]+ s", report[3])
-    assert report[4].startswith("the run: ") and report[5].startswith("load average (1, 5, 15 min): (")
-    assert report[6:] == ["device: backend fake: no device (its runner opens none)", "the harness's message:",
+                        r"s ago", report[3]), report
+    assert re.fullmatch(r"elapsed: 1\.[0-9]{2} s polling; since the group was first signalled: [0-9.]+ s", report[4])
+    assert report[5].startswith("the run: ") and report[6].startswith("load average (1, 5, 15 min): (")
+    assert report[7:] == ["device: backend fake: no device (its runner opens none)", "the harness's message:",
                           "the message"]
     gone = held_output_report(sleeper.pid, done, time.monotonic(), "", "fake").splitlines()[0]
     assert gone == (f"child {sleeper.pid} still alive: stat unreadable (FileNotFoundError); wchan unreadable "
@@ -599,7 +617,9 @@ TIMING_FAILURES = {
     "power-state-not-an-object": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': None})",
                                   '"power_state" is None, not an object'),
     "power-state-extra-key": (KERNEL, "cuda", "write_timing(**power(source='nvml'))", "not an object of exactly"),
-    "comparable-not-recomputed": (KERNEL, "cuda", "write_timing(**power(after=P3, mem_clock_mhz_min=5001))",
+    "power-state-settle-key": (KERNEL, "cuda", "write_timing(**power(settle_ms=0.0))", "not an object of exactly"),
+    "comparable-not-recomputed": (KERNEL, "cuda", "write_timing(**power(after=P3, mem_clock_mhz_min=5001, "
+                                                  "core_clock_mhz_min=780))",
                                   '"comparable" is True; recomputed from "power_state" it is False'),
     "comparable-from-before-and-after-only": (KERNEL, "cuda", "write_timing(**power(mem_clock_mhz_min=5001))",
                                               "the lowest memory clock 5001"),
@@ -610,36 +630,49 @@ TIMING_FAILURES = {
     "comparable-not-a-bool": (KERNEL, "cuda", "write_timing(**CUDA | {'comparable': 1})", '"comparable" is 1'),
     "comparable-with-a-reason": (KERNEL, "cuda", "write_timing(**power(reason='a sample failed'))",
                                  "recomputed from \"power_state\" it is False"),
+    # the rule: a timed sample that does not count leaves the state at the timed launches unobserved
+    "comparable-with-a-sample-not-counted": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': COLD, "
+                                                             "'comparable': True})",
+                                             "recomputed from \"power_state\" it is False"),
+    "not-counted-without-a-reason": (KERNEL, "cuda", "write_timing(**power(counted=4))",
+                                     'has no "reason" but "samples" 5 and "counted" 4'),
+    "before-not-counted-without-a-reason": (KERNEL, "cuda", "write_timing(**power(before={**P2, 'counted': False}))",
+                                            '"before" does not count but there is no "reason"'),
+    # a counted sample outside the lowest and highest clocks (the reviewer's file: before at 100 MHz)
+    "before-below-min": (KERNEL, "cuda", "write_timing(**power(before={**P2, 'mem_clock_mhz': 100}))",
+                         'the counted mem clocks of "before" and "after" [100, 9501] are not within'),
+    "after-core-above-max": (KERNEL, "cuda", "write_timing(**power(after={**P2, 'core_clock_mhz': 2000}))",
+                             'the counted core clocks of "before" and "after" [1695, 2000] are not within'),
     "ratio-not-the-harness-s": (KERNEL, "cuda", "write_timing(**power(min_mem_clock_ratio=0.5))",
                                 '"min_mem_clock_ratio" is 0.5, not 0.97'),
-    "samples-not-iters-plus-1": (KERNEL, "cuda", "write_timing(**power(samples=4))", '"samples" is 4: 5 (--iters + 1)'),
-    "sample-without-pstate": (KERNEL, "cuda", "write_timing(**power(before={'mem_clock_mhz': 9501, "
-                                              "'core_clock_mhz': 1695}))", '"before" is {'),
+    "samples-not-iters-plus-1": (KERNEL, "cuda", "write_timing(**power(samples=4, counted=4))",
+                                 'has no "reason" but "samples" 4 and "counted" 4'),
+    "counted-above-samples": (KERNEL, "cuda", "write_timing(**power(counted=6))", '"counted" 6'),
+    "sample-without-counted": (KERNEL, "cuda", "write_timing(**power(before={'pstate': 2, 'mem_clock_mhz': 9501, "
+                                               "'core_clock_mhz': 1695}))", '"before" is {'),
+    "sample-counted-not-a-bool": (KERNEL, "cuda", "write_timing(**power(before={**P2, 'counted': 1}))",
+                                  '"before" "counted" is 1'),
     "pstate-out-of-range": (KERNEL, "cuda", "write_timing(**power(after={**P2, 'pstate': 16}))",
                             '"after" "pstate" is 16, not null or 0 to 15'),
     "pstate-a-bool": (KERNEL, "cuda", "write_timing(**power(after={**P2, 'pstate': True}))", '"pstate" is True'),
     "clock-not-an-int": (KERNEL, "cuda", "write_timing(**power(before={**P2, 'mem_clock_mhz': 9501.0}))",
                          "has a clock that is not an int > 0"),
-    "lead-in-negative": (KERNEL, "cuda", "write_timing(**power(lead_in_ms=-1.5))",
-                         '"lead_in_ms" is -1.5, not a number >= 0'),
-    "lead-in-null": (KERNEL, "cuda", "write_timing(**power(lead_in_ms=None))", '"lead_in_ms" is None'),
     "max-clock-zero": (KERNEL, "cuda", "write_timing(**power(max_mem_clock_mhz=0))",
                        '"max_mem_clock_mhz" is 0, not null or an int > 0'),
     "min-above-max": (KERNEL, "cuda", "write_timing(**power(mem_clock_mhz_min=9751, mem_clock_mhz_max=9501))",
-                      'is above "mem_clock_mhz_max"'),
-    "null-without-a-reason": (KERNEL, "cuda", "write_timing(**power(max_mem_clock_mhz=None))",
-                              'has a null maximum clock but no "reason"'),
+                      "are not within"),
+    "core-min-null-with-counted-samples": (KERNEL, "cuda", "write_timing(**power(core_clock_mhz_min=None))",
+                                           '"core_clock_mhz_min" and "core_clock_mhz_max" are set exactly when'),
     "after-null-without-a-reason": (KERNEL, "cuda", "write_timing(**power(after=None))",
                                     '"after" is null but there is no "reason"'),
-    "counted-none-without-a-reason": (KERNEL, "cuda", "write_timing(**power(counted=0, mem_clock_mhz_min=None, "
-                                                      "mem_clock_mhz_max=None))", '"counted" is 0'),
-    "counted-above-samples": (KERNEL, "cuda", "write_timing(**power(counted=6))", '"counted" is 6'),
-    "min-without-a-counted-sample": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**UNREAD, "
-                                                     "'samples': 1, 'before': P2, 'mem_clock_mhz_min': 9501, "
-                                                     "'mem_clock_mhz_max': 9501}, 'comparable': False})",
-                                     "are set exactly when a sample counts"),
-    "settle-negative": (KERNEL, "cuda", "write_timing(**power(settle_ms=-1))", '"settle_ms" is -1'),
-    "samples-two-more": (KERNEL, "cuda", "write_timing(**power(samples=7))", '"samples" is 7'),
+    "after-with-samples-missing": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**COLD, 'samples': 3, "
+                                                   "'counted': 3, 'reason': '3 of 5 samples read'}, "
+                                                   "'comparable': False})", '"after" is set but only 3 of 5'),
+    "lead-in-unknown": (KERNEL, "cuda", "write_timing(**power(lead_in='skipped'))", '"lead_in" is \'skipped\''),
+    "lead-in-negative": (KERNEL, "cuda", "write_timing(**power(lead_in_ms=-1.5))",
+                         '"lead_in_ms" is -1.5, not a number >= 0'),
+    "busy-stretches-negative": (KERNEL, "cuda", "write_timing(**power(busy_stretches=-1))",
+                                '"busy_stretches" is -1, not an int >= 0'),
     "reason-empty": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**UNREAD, 'reason': ''}, "
                                      "'comparable': False})", '"reason" is \'\', not null or a text'),
     "vk-without-spec": (KERNEL, "vk", "write_timing(**VK)", "missing 'spec'"),
@@ -661,18 +694,26 @@ TIMING_FAILURES = {
                                    "a passthrough run creates no pipeline"),
 }
 DEVICE_TIMINGS = '''
-P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695}
-P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780}
-P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210}
+P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695, "counted": True}
+P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780, "counted": True}
+P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210, "counted": False}  # a stale idle reading
 POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
          "samples": 5, "counted": 5, "before": P2, "after": P2, "mem_clock_mhz_min": 9501, "mem_clock_mhz_max": 9501,
-         "lead_in_ms": 0.0, "settle_ms": 0.0}
+         "core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695, "lead_in": "reached", "lead_in_ms": 1203.5,
+         "busy_stretches": 412}
 CUDA = {"backend": "cuda", "timer": "cudaEvent", "iters_ms": [1.0, 2.0, 4.0, 3.0], "median_ms": 2.5,
         "host_wall_ms": 2.75, "power_state": POWER, "comparable": True}
 VK = {**CUDA, "backend": "vk", "timer": "vk_timestamp"}
 UNREAD = {**POWER, "reason": "NVML (libnvidia-ml.so.1, part of the NVIDIA driver) cannot be loaded",
           "max_mem_clock_mhz": None, "max_core_clock_mhz": None, "samples": 0, "counted": 0, "before": None,
-          "after": None, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None}
+          "after": None, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None, "core_clock_mhz_min": None,
+          "core_clock_mhz_max": None, "lead_in": "unavailable (NVML cannot be loaded)", "lead_in_ms": 0.0,
+          "busy_stretches": 0}
+# a run on an idle card without a lead-in: its first sample is NVML's stale idle reading
+COLD = {**POWER, "reason": "the state at the timed launches was not observed: 1 of 5 samples were taken within 1000 "
+                           "ms of the reader's opening, when NVML can still report the state from before the run",
+        "counted": 4, "before": P8, "lead_in": "unavailable (the runner has no work to keep the card busy with)",
+        "lead_in_ms": 0.0, "busy_stretches": 0}
 def power(**changes):
     return {**CUDA, "power_state": {**POWER, **changes}}
 '''
@@ -696,18 +737,18 @@ def test_a_timing_json_out_of_the_schema_fails(throwaway, line, backend, timing,
     ("cuda", "write_timing(**CUDA)"),
     ("vk", "write_timing(**VK, spec={'op00_saxpy_naive': {'0': 64}, 'other': {'1': -2, '2': 0.5, '3': True}})"),
     ("vk", "write_timing(**VK, spec={})"),
-    ("vk", "write_timing(**{**VK, **power(before=P3, after=P2, mem_clock_mhz_min=5001), 'backend': 'vk', "
-           "'timer': 'vk_timestamp', 'comparable': False}, spec={})"),
+    ("vk", "write_timing(**{**VK, **power(before=P3, after=P2, mem_clock_mhz_min=5001, core_clock_mhz_min=780), "
+           "'backend': 'vk', 'timer': 'vk_timestamp', 'comparable': False}, spec={})"),
     ("cuda", "write_timing(**{**CUDA, 'power_state': UNREAD, 'comparable': False})"),
     ("cuda", "write_timing(**power(before={**P2, 'pstate': None}))"),
-    # a run that started on an idle card: NVML's first reading does not count; a short run: one more sample after it
-    ("cuda", "write_timing(**power(before=P8, counted=4))"),
-    ("cuda", "write_timing(**power(before=P8, after=P8, samples=6, counted=1, settle_ms=412.5))"),
+    # a run whose first sample was taken too soon to count: not comparable, the stale sample shown as read
+    ("cuda", "write_timing(**{**CUDA, 'power_state': COLD, 'comparable': False})"),
+    ("vk", "write_timing(**{**VK, 'power_state': {**POWER, 'lead_in': 'timed out', 'lead_in_ms': 6000.2}}, spec={})"),
     # another card: comparable follows its own maximum (6800 of 7000 MHz)
     ("cuda", "write_timing(**power(max_mem_clock_mhz=7000, before={**P2, 'mem_clock_mhz': 6800}, "
              "after={**P2, 'mem_clock_mhz': 6800}, mem_clock_mhz_min=6800, mem_clock_mhz_max=6800))"),
 ], ids=["cuda", "vk", "vk-no-pipeline", "vk-not-comparable", "cuda-state-not-read", "cuda-pstate-unknown",
-        "cuda-idle-first-reading", "cuda-short-run-settled", "cuda-another-card"])
+        "cuda-first-sample-not-counted", "vk-lead-in-timed-out-but-comparable", "cuda-another-card"])
 def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
     """A kernel's timing.json with its backend's timer: no timing.json problem. The run passes where
     tests/tolerances.py has the backend's key (cuda), and fails on "no tolerance" alone where it has none yet (vk)."""

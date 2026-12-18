@@ -1,8 +1,18 @@
 // The performance state of the card a run computes on: its pstate and its memory and SM clocks, read through NVML
 // (the NVIDIA Management Library, libnvidia-ml.so.1 of the driver), loaded when the run starts. Only reading: no
-// setting of the card is changed. A timed run records the state before its first timed launch and after each timed
-// launch in timing.json's "power_state", and "comparable" says whether every sample had the memory clock of the
-// reference state (kMinMemClockRatio). "comparable" qualifies the times only: no comparison of outputs depends on it.
+// setting of the card is changed. A timed run records a sample before its first timed launch and after each timed
+// launch in timing.json's "power_state".
+//
+// What "comparable" certifies: every one of those samples counts (it was taken late enough that NVML's reading is no
+// longer from before the run, kNvmlRefresh) and has a memory clock of at least kMinMemClockRatio of the card's maximum,
+// the state a CUDA process sits in; a run whose state at its timed launches was not observed is not comparable. What
+// it does not: the core (SM) clock, which the state need not fix (with driver 580.196.11 the memory clock reached
+// 9501 to 9751 MHz under bk_vk's work between launches while the SM clock stayed at 1215 to 1590 MHz, against 1695 MHz
+// in a CUDA process), so a kernel bound by arithmetic rather than by memory can still take different times on two
+// backends that are both comparable; the core clocks are recorded beside the memory clocks for that reason. The
+// pstate and the clocks come from separate NVML calls, which NVML refreshes at different moments: within one sample
+// they can disagree for up to one refresh (P0 with 405 MHz was seen); only the memory clock decides. "comparable"
+// qualifies the times only: no comparison of outputs depends on it.
 #pragma once
 
 #include <array>
@@ -20,9 +30,9 @@ namespace bk {
 // and the same bytes as 8-4-4-4-12 hexadecimal digits (measured with driver 580.196.11 for both APIs). Never printed.
 using DeviceUuid = std::array<unsigned char, 16>;
 
-// PROVISIONAL. A timed run is comparable when the memory clock of every sample is at least this fraction of the
-// card's maximum memory clock: the state a CUDA process sits in, which counts as the reference. Basis, driver
-// 580.196.11: the maximum memory clock is 9751 MHz (P0); a CUDA process sits at P2 with 9501 MHz under any load
+// PROVISIONAL. A timed run is comparable when the memory clock of every sample at its timed launches is at least this
+// fraction of the card's maximum memory clock: the state a CUDA process sits in, which counts as the reference. Basis,
+// driver 580.196.11: the maximum memory clock is 9751 MHz (P0); a CUDA process sits at P2 with 9501 MHz under any load
 // (0.974 of it), and the Vulkan runner's P3 has 5001 MHz (0.51). Reproduce the two figures with
 // `nvidia-smi --query-gpu=clocks.max.memory --format=csv` and, while
 // `bk_cuda run op00_saxpy --variant naive --case cases/op00_saxpy/n4x --out <dir> --iters 3000` runs,
@@ -42,8 +52,11 @@ struct PowerSample {
   std::optional<int> pstate;  // 0 (P0, the highest) to 15; unset when NVML reports it unknown
   unsigned mem_clock_mhz = 0;
   unsigned core_clock_mhz = 0;  // NVML's SM clock
-  bool counts = true;           // taken kNvmlRefresh or more after the reader opened (PowerReader::sample)
+  bool counts = true;           // taken kNvmlRefresh or more after the reader opened (sample_counts)
 };
+
+// Whether a sample taken at `taken` by a reader opened at `opened` counts: kNvmlRefresh or more after it.
+bool sample_counts(std::chrono::steady_clock::time_point opened, std::chrono::steady_clock::time_point taken);
 
 // Whether a run whose lowest memory clock was min_mem_clock_mhz is comparable: at least ratio times the card's
 // maximum memory clock (max_mem_clock_mhz > 0).
@@ -51,25 +64,26 @@ bool comparable(unsigned min_mem_clock_mhz, unsigned max_mem_clock_mhz, double r
 
 // What a timed run records (timing.json's "power_state" and "comparable").
 struct PowerRecord {
-  std::string reason;  // why the state was not read, or not every sample; empty when every sample was read
+  // Why the state at the timed launches is not known: it could not be read, a sample is missing, or a sample was taken
+  // too soon to count; empty when every sample was read and counts.
+  std::string reason;
   std::optional<unsigned> max_mem_clock_mhz, max_core_clock_mhz;
   double min_mem_clock_ratio = kMinMemClockRatio;
-  // The samples read: before the first timed launch, after each timed launch, and, when none of those counts (a run
-  // shorter than kNvmlRefresh), one more after the last launch once it can count (settle_ms its wait).
-  int samples = 0;
+  int samples = 0;                    // read: before the first timed launch and after each timed launch
   int counted = 0;                    // of them, those that count (PowerSample::counts)
-  std::optional<PowerSample> before;  // the first sample, counted or not
-  std::optional<PowerSample> after;   // the sample after the last timed launch, counted or not
-  std::optional<unsigned> mem_clock_mhz_min, mem_clock_mhz_max;  // over the samples that count
-  double lead_in_ms = 0;  // the lead-in before the first timed launch (bk/driver.h), 0 without one
-  double settle_ms = 0;   // the wait after the last launch for a sample that counts, 0 without one
+  std::optional<PowerSample> before;  // the first sample, as read, with whether it counts
+  std::optional<PowerSample> after;   // the sample after the last timed launch, as read, with whether it counts
+  std::optional<unsigned> mem_clock_mhz_min, mem_clock_mhz_max;    // over the samples that count
+  std::optional<unsigned> core_clock_mhz_min, core_clock_mhz_max;  // over the samples that count
+  std::string lead_in;     // what the lead-in did (bk/driver.h): "reached", "timed out" or "unavailable (<why>)"
+  double lead_in_ms = 0;   // its length
+  int busy_stretches = 0;  // the stretches of work the backend submitted for the lead-in and between launches
   bool comparable = false;
 };
 
-// The record of a timed run from the samples read, in order: `timed` of them expected before and after the timed
-// launches, then possibly the one sample after the last launch; the card's maximum clocks; and the reason the reading
-// stopped (empty: none). comparable: every timed sample was read, at least one sample counts, and the lowest memory
-// clock of those that count is at least kMinMemClockRatio of the maximum.
+// The record of a timed run from the samples read, in order (`timed` of them expected), the card's maximum clocks and
+// the reason the reading stopped (empty: none). comparable: every sample was read and counts, and the lowest memory
+// clock is at least kMinMemClockRatio of the maximum.
 PowerRecord power_record(const std::vector<PowerSample>& samples, size_t timed,
                          std::optional<unsigned> max_mem_clock_mhz, std::optional<unsigned> max_core_clock_mhz,
                          const std::string& reason);
@@ -88,11 +102,11 @@ class PowerReader {
   std::optional<unsigned> max_core_clock_mhz() const { return max_core_; }
 
   // The state now, or nothing (reason() then says why). About 1 us on driver 580.196.11 (measured). It counts when
-  // taken kNvmlRefresh or more after the reader was made.
+  // taken kNvmlRefresh or more after the reader was made (sample_counts).
   std::optional<PowerSample> sample();
 
-  // When a sample starts to count (the reader's making plus kNvmlRefresh).
-  std::chrono::steady_clock::time_point counts_from() const { return opened_ + kNvmlRefresh; }
+  // Whether a sample taken now would count.
+  bool counting() const { return sample_counts(opened_, std::chrono::steady_clock::now()); }
 
  private:
   struct Nvml;

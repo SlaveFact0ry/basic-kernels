@@ -16,24 +16,37 @@ bool comparable(unsigned min_mem_clock_mhz, unsigned max_mem_clock_mhz, double r
   return max_mem_clock_mhz > 0 && static_cast<double>(min_mem_clock_mhz) >= ratio * max_mem_clock_mhz;
 }
 
+bool sample_counts(std::chrono::steady_clock::time_point opened, std::chrono::steady_clock::time_point taken) {
+  return taken - opened >= kNvmlRefresh;
+}
+
 PowerRecord power_record(const std::vector<PowerSample>& samples, size_t timed,
                          std::optional<unsigned> max_mem_clock_mhz, std::optional<unsigned> max_core_clock_mhz,
                          const std::string& reason) {
   PowerRecord record;
-  record.reason = reason;
-  if (record.reason.empty() && samples.size() < timed) {
-    record.reason = std::to_string(samples.size()) + " of " + std::to_string(timed) + " samples read";
-  }
   record.max_mem_clock_mhz = max_mem_clock_mhz;
   record.max_core_clock_mhz = max_core_clock_mhz;
   record.samples = static_cast<int>(samples.size());
   if (!samples.empty()) record.before = samples.front();
-  if (record.reason.empty()) record.after = samples[timed - 1];
+  if (samples.size() == timed) record.after = samples.back();
+  const auto widen = [](std::optional<unsigned>& low, std::optional<unsigned>& high, unsigned value) {
+    low = std::min(low.value_or(value), value);
+    high = std::max(high.value_or(value), value);
+  };
   for (const PowerSample& sample : samples) {
     if (!sample.counts) continue;
     ++record.counted;
-    record.mem_clock_mhz_min = std::min(record.mem_clock_mhz_min.value_or(sample.mem_clock_mhz), sample.mem_clock_mhz);
-    record.mem_clock_mhz_max = std::max(record.mem_clock_mhz_max.value_or(sample.mem_clock_mhz), sample.mem_clock_mhz);
+    widen(record.mem_clock_mhz_min, record.mem_clock_mhz_max, sample.mem_clock_mhz);
+    widen(record.core_clock_mhz_min, record.core_clock_mhz_max, sample.core_clock_mhz);
+  }
+  record.reason = reason;
+  if (record.reason.empty() && samples.size() < timed) {
+    record.reason = std::to_string(samples.size()) + " of " + std::to_string(timed) + " samples read";
+  } else if (record.reason.empty() && record.counted < record.samples) {
+    record.reason =
+        "the state at the timed launches was not observed: " + std::to_string(record.samples - record.counted) +
+        " of " + std::to_string(record.samples) + " samples were taken within " + std::to_string(kNvmlRefresh.count()) +
+        " ms of the reader's opening, when NVML can still report the state from before the run";
   }
   record.comparable = record.reason.empty() && max_mem_clock_mhz && record.counted > 0 &&
                       comparable(*record.mem_clock_mhz_min, *max_mem_clock_mhz, record.min_mem_clock_ratio);
@@ -128,7 +141,7 @@ std::optional<PowerSample> PowerReader::sample() {
     return std::nullopt;
   }
   if (pstate >= NVML_PSTATE_0 && pstate <= NVML_PSTATE_15) sample.pstate = static_cast<int>(pstate);
-  sample.counts = std::chrono::steady_clock::now() >= counts_from();
+  sample.counts = counting();
   return sample;
 }
 

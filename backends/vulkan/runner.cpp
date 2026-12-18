@@ -34,7 +34,6 @@ namespace bk::vk {
 namespace {
 
 const ShaderDirectory kShaders{BK_VK_SHADER_DIR};
-const ShaderDirectory kRunnerShaders{BK_VK_RUNNER_SHADER_DIR};  // the runner's own: glsl/busy_copy.comp (busy.h)
 
 // The tensor named name in tensors (a vector of Tensor, const or not); an Error naming the ones there otherwise.
 // role: "input" or "output", for the message.
@@ -306,6 +305,8 @@ class VkIterations final : public Iterations {
   }
 
   void finish_busy() override { state_->busy.finish(); }
+
+  int busy_stretches() const override { return state_->busy.submitted(); }
 
   void close() override {
     applied_ = state_->context.specialization();

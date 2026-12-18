@@ -272,6 +272,16 @@ static bk::Status add_one_in_place(bk::cuda::OpCtx& c) {
   return bk::Status::Ok;
 }
 BK_REGISTER_CUDA(op01_adam, input_store_into_g, {.launch = add_one_to_g}, {.precision = "fp32", .deterministic = true});
+
+// op02_softmax_ce: 7 stored into t[0], its int32 labels, an input that is not in place, in every launch; the outputs
+// keep the poison (the run ends at the check of the inputs, before any comparison).
+static __global__ void store_seven(int32_t* element) { *element = 7; }
+static bk::Status store_into_t(bk::cuda::OpCtx& c) {
+  store_seven<<<1, 1, 0, c.stream()>>>(const_cast<int32_t*>(c.in("t").i32()));
+  return bk::Status::Ok;
+}
+BK_REGISTER_CUDA(op02_softmax_ce, input_store_into_t, {.launch = store_into_t},
+                 {.precision = "fp32", .deterministic = true});
 BK_REGISTER_CUDA(op01_adam, add_one_in_place_every_launch, {.launch = add_one_in_place},
                  {.precision = "fp32", .deterministic = true});
 

@@ -52,6 +52,11 @@ that it lists no kernel and refuses --selftest (iteration_command).
   (the comparison never sees the output); one element read one past the end or one before the start of x fails the
   comparison as not finite. op00_saxpy without its bound check passes on n1x (a whole number of blocks) and ends
   with exit 1 on a size that leaves a partial block, by the guard of y.
+- What the runner did on the card (power_state): a bk_vk run of op00_saxpy naive with --warmup 0 --iters 2 has a
+  lead-in that reached the reference state or timed out, never shorter than NVML's refresh window, every timed sample
+  counted, and stretches of busy work; a bk_cuda one has no work of its own, so its samples do not count and it is not
+  comparable. Against that work in the timed interval: with the defaults, spin_2ms's median stays below 2.03 ms and
+  empty_launch's below 0.03 ms (TIMED_BOUNDS_MS).
 - The inputs, once after the last launch (after the last reset under skip-op): a kernel that gives the right output
   of op01_relu_fwd (|x| on cases with no negative x) and stores -|x[0]| into its input x, in every launch (also in a
   run of a single launch, where no determinism check can see it), in launch 2 alone, or in prepare alone, ends the run
@@ -59,7 +64,8 @@ that it lists no kernel and refuses --selftest (iteration_command).
   (bytes, not values, are compared), and 1 added to g, op01_adam's second input. The same kernel without the store
   passes, and so does one that puts the bytes back in launch 3 (the check compares the state after the last launch,
   a known limit). A store into an in-place tensor is not an input overwrite: op00_saxpy naive (y) and an op01_adam
-  variant that adds 1 to p, m and v in every launch exit 0. Under --selftest skip-op bk_cuda's prepare still stores
+  variant that adds 1 to p, m and v in every launch exit 0. An int32 input (op02_softmax_ce's t) is named with its
+  integers; an input of no elements has nothing to compare. Under --selftest skip-op bk_cuda's prepare still stores
   and the run ends after the last reset; bk_vk's priming run is left out, so nothing stores.
 - Several operations in one launch: a cudaMemsetAsync zero-fill then a kernel that accumulates into the output passes,
   and the same kernel without the zero-fill fails as not finite (the poison); op00_saxpy as two kernels through a
@@ -257,12 +263,13 @@ def line_of(row):
 NVML_REFRESH_MS = 1000  # common/include/bk/power_state.h, kNvmlRefresh
 
 
-def test_a_short_run_counts_only_the_sample_after_it(listed, tmp_path):
-    """NVML's reading can still show the card's state from before the run for about a second
-    (common/include/bk/power_state.h, kNvmlRefresh): op00_saxpy naive with --warmup 0 --iters 2 takes a few
-    milliseconds after its state reader opened, so none of its 3 timed samples counts, and the runner reads one more
-    once it can, after the last launch (settle_ms > 0): 4 samples, 1 counted. A bk_vk run whose lead-in took that
-    long or more counts every sample instead, with no sample after it."""
+def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, tmp_path):
+    """What the runner did on the card, from timing.json's power_state, on op00_saxpy naive with --warmup 0 --iters 2
+    (a few milliseconds of launches). bk_vk: a lead-in that reached the reference memory clock or timed out, lasting
+    until NVML's refresh window since the reader opened has passed (common/include/bk/power_state.h, kNvmlRefresh),
+    so that every one of the 3 timed samples counts, and stretches of busy work (the lead-in's and one between the two launches). bk_cuda: no
+    work of its own ("unavailable"), so its 3 samples, all within the window, do not count, and the run is not
+    comparable: the state at its timed launches was not observed. Neither depends on the state the driver chose."""
     found = listed()
     command = iteration_command(found, tmp_path)
     if command is None:
@@ -271,12 +278,36 @@ def test_a_short_run_counts_only_the_sample_after_it(listed, tmp_path):
     out = tmp_path / "out"
     done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), out, "--warmup", "0", "--iters", "2")
     assert done.returncode == 0, describe(done)
-    power = timing_of(out)["power_state"]
-    assert power["reason"] is None, power
-    if power["lead_in_ms"] >= NVML_REFRESH_MS:
-        assert (power["samples"], power["counted"], power["settle_ms"]) == (3, 3, 0), power
+    timing = timing_of(out)
+    power = timing["power_state"]
+    if found.backend == "vk":
+        # the window runs from the reader's opening, a reset (milliseconds) before the lead-in starts
+        assert power["lead_in"] in ("reached", "timed out") and power["lead_in_ms"] >= NVML_REFRESH_MS - 100, power
+        assert power["busy_stretches"] >= 2 and power["reason"] is None, power
+        assert power["samples"] == power["counted"] == 3 and power["before"]["counted"], power
     else:
-        assert (power["samples"], power["counted"]) == (4, 1) and 0 < power["settle_ms"] <= NVML_REFRESH_MS, power
+        assert power["lead_in"].startswith("unavailable (") and power["busy_stretches"] == 0, power
+        assert (power["samples"], power["counted"], timing["comparable"]) == (3, 0, False), power
+        assert power["reason"].startswith("the state at the timed launches was not observed: 3 of 3 samples"), power
+
+
+# The timed interval from above, against the runner's own work on the card (backends/vulkan/busy.h): with the
+# runner's default --warmup 10 --iters 100, the median of a 2 ms spin and of an empty launch stay below these bounds.
+# Measured with driver 580.196.11: spin_2ms 2.0040 (bk_cuda) and 2.0045-2.0047 ms (bk_vk), empty_launch 0.0031 and
+# 0.0035-0.0036 ms; with bk_vk's busy work left running into the timed interval they were 2.138 and 0.138 ms. The
+# margins: 0.025 ms over a spin, 8 times an empty launch.
+TIMED_BOUNDS_MS = {"spin_2ms": 2.03, "empty_launch": 0.03}
+
+
+@pytest.mark.parametrize("variant", TIMED_BOUNDS_MS)
+def test_nothing_of_the_runners_own_work_is_in_the_timed_interval(listed, tmp_path, variant):
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), out)
+    assert done.returncode == 0, describe(done)
+    assert timing_of(out)["median_ms"] <= TIMED_BOUNDS_MS[variant], timing_of(out)
 
 
 def test_the_restore_is_needed_for_saxpy_to_pass(listed, harness, tmp_path):
@@ -885,6 +916,40 @@ def test_a_store_into_a_second_input_is_named(listed, tmp_path):
     assert not out.exists()
 
 
+def test_a_store_into_an_int32_input_shows_its_integers(listed, tmp_path):
+    """input_store_into_t stores 7 into t[0], op02_softmax_ce's int32 labels (2 there in model_b100): the run ends
+    naming t, with both bit patterns and their values as integers."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    case = case_dir("op02_softmax_ce", "model_b100")
+    uploaded = int(np.load(case / manifest_of(case)["inputs"]["t"]["file"]).flat[0])
+    assert uploaded != 7
+    out = tmp_path / "out"
+    done = run(check_command(found), "op02_softmax_ce", "input_store_into_t", case, out, *THREE_LAUNCHES)
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == (f"bk_{found.backend}: error: op02_softmax_ce input_store_into_t: after launch 3, the last: "
+                        "input 't' differs from its uploaded values, but only an in-place tensor (one in the "
+                        "manifest's inputs and expected) may be written: first at element [0] (flat index 0), "
+                        f"0x00000007 (7) now, {uploaded:#010x} ({uploaded}) uploaded"), describe(done)
+    assert not out.exists()
+
+
+def test_an_input_of_no_elements_has_nothing_to_compare(listed, tmp_path):
+    """op01_relu_fwd on a case whose x and out have no element, with a variant that launches nothing (write_nothing):
+    the check of the inputs downloads nothing and the run exits 0, writing its empty output."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    x = np.zeros(0, np.float32)
+    case = write_case(tmp_path / "cases", RELU, "empty", {"x": x}, {"out": [0]}, {}, values={"out": (x, x)})
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, "write_nothing", case, out, *THREE_LAUNCHES)
+    assert done.returncode == 0 and done.stderr == "", describe(done)
+    assert np.load(out / "out.npy").shape == (0,)
+
+
 @pytest.mark.parametrize("variant", ["input_store_none", "input_store_and_back"])
 def test_without_a_store_at_the_end_the_run_passes(listed, harness, tmp_path, variant):
     """input_store_none, the same kernel without the store, passes. input_store_and_back stores -|x[0]| in launch 2
@@ -974,10 +1039,9 @@ def test_the_checks_after_each_launch_are_outside_the_timer(listed, tmp_path, va
     """On a case of LARGE zeros (x, and out not in place), each launch of an empty kernel is followed by the checks:
     every guard, and a download of out (LARGE elements, 64 MiB) compared with the first launch's (empty_launch,
     deterministic) or folded into its envelope (empty_launch_nondet). The time per launch, from the process wall
-    times of runs of 2 and 2 + EXTRA_LAUNCHES launches (the shorter of two runs each, less the lead-in and the wait
-    for a sample of the card's state that timing.json records), is dominated by them; the median device time and
-    the median host wall-clock time, which the runner takes around the launch alone, are at most EMPTY_FRACTION of
-    it."""
+    times of runs of 2 and 2 + EXTRA_LAUNCHES launches (the shorter of two runs each, less the lead-in that
+    timing.json records), is dominated by them; the median device time and the median host wall-clock time, which
+    the runner takes around the launch alone, are at most EMPTY_FRACTION of it."""
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
@@ -994,10 +1058,8 @@ def test_the_checks_after_each_launch_are_outside_the_timer(listed, tmp_path, va
                 elapsed = time.monotonic() - started
                 assert done.returncode == 0, describe(done)
                 timing = timing_of(out)
-                # The lead-in before the first timed launch (bk_vk) and the wait after the last for a sample of the
-                # card's state (a short run), of varying length: not a launch's
-                power = timing["power_state"]
-                seconds[iters] = min(seconds[iters], elapsed - (power["lead_in_ms"] + power["settle_ms"]) / 1000)
+                # The lead-in before the first launch (bk_vk), of varying length: not a launch's
+                seconds[iters] = min(seconds[iters], elapsed - timing["power_state"]["lead_in_ms"] / 1000)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     per_launch_ms = (seconds[2 + EXTRA_LAUNCHES] - seconds[2]) / EXTRA_LAUNCHES * 1000

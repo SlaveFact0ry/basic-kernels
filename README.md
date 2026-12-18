@@ -41,14 +41,18 @@ buffers are bound from the tensor's first element to the end of the guard region
 driver 580.196.11 it is dropped), and `length()` of a runtime array counts the guard too, so element counts come
 from push constants.
 
-A timed run of `bk_cuda` or `bk_vk` records the card's state in `timing.json` (`power_state`: the pstate and the
-memory and SM clocks before the first timed launch and after each, read through NVML, which the driver provides;
-`common/include/bk/power_state.h`) and `comparable`: true when the memory clock of every sample that counts (those
-taken a second or more after the reader opened, when NVML's reading can no longer be from before the run) was at
-least 0.97 of the card's maximum, the state a CUDA process sits in. It qualifies the times; no test verdict depends
-on it, and `scripts/timer_check.py` shows it with each figure. Between its launches, and in a lead-in of up to 6 s
-before the first timed one, `bk_vk` keeps the card busy with work of its own outside the timed interval, so that it
-measures at that state too (`backends/vulkan/op.h`); a timed `bk_vk` run therefore takes a few seconds longer.
+A timed run of `bk_cuda` or `bk_vk` records the card's state in `timing.json` (`power_state`, read through NVML,
+which the driver provides; `common/include/bk/power_state.h`): the pstate and the memory and SM clocks of the sample
+before the first timed launch and of the one after the last, the lowest and highest clocks over all of them, and
+whether each was taken late enough to show the state since the run began (a second after the runner began reading).
+`comparable` is true when every sample at the timed launches was and had at least 0.97 of the card's maximum memory
+clock, the state a CUDA process sits in. It certifies the memory clock, not the core clock: a kernel bound by
+arithmetic can still take different times on two comparable backends. It qualifies the times; no test verdict
+depends on it, and `scripts/timer_check.py` shows it, with the core clocks, beside each figure. Between its launches,
+and in a lead-in of up to 6 s before the first timed one, `bk_vk` keeps the card busy with copies of its own outside the
+timed interval, so that its memory clock is at that state during its launches (`backends/vulkan/op.h`); a timed
+`bk_vk` run therefore takes a few seconds longer. `bk_cuda` does nothing of the kind (it would change what it
+measures), so its runs are comparable only when the warm-up lasts more than about a second.
 
 ## CPU-only checks
 
@@ -90,10 +94,10 @@ basic-kernels/
 │   └── dump.py               # fixed seed -> cases/
 ├── cases/                    # generated, gitignored
 ├── out/                      # runner outputs, gitignored
-├── common/include/bk/        # tensor.h, npy_io.h, case.h, timer.h, cli.h, registry.h
+├── common/include/bk/        # tensor.h, npy_io.h, case.h, timer.h, cli.h, registry.h, power_state.h
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
-│   ├── vulkan/ {vk/, shaders/, host/, runner.cpp}        # -> bk_vk
+│   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
 │   └── tt/     {kernels/dataflow/, kernels/compute/, host/, runner.cpp}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
 ├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py

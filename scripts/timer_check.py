@@ -13,14 +13,16 @@ For n1x's kernel of about 14 us one 1.024 us step is about 7 %, so most of n1x's
 a change in the kernel's time.
 
 Before the figures, one line per run gives the card's state as its timing.json records it (bk_cuda and bk_vk,
-common/include/bk/power_state.h): "comparable" exactly as written, the pstate and the memory and SM clocks before
-the first timed launch and after the last (as read), the lowest and highest memory clock over the samples that count
-(those taken once NVML's reading can no longer be from before the run), the card's maximum, and the lead-in before
-the first timed launch (bk_vk's work to raise the card's state; 0 for bk_cuda);
-or the reason the state was not read; or that the run recorded none. A figure from a run whose
-"comparable" is not true is marked "[not comparable]" (the size ratio names the runs), never dropped: it may have
-been measured at a lower memory clock than the reference state, so it is not to be compared with one that was not.
-This is shown, not judged: the exit status does not depend on it.
+common/include/bk/power_state.h): "comparable" exactly as written, the pstate and the memory/SM clocks before the
+first timed launch and after the last (as read, "(not counted)" when taken too soon to show the state since the run
+began), the lowest and highest memory clock and SM clock over the samples that count, the card's maximum, the
+lead-in before the first launch (its outcome and length) and the stretches of the runner's busy work, and the reason
+when the state at the timed launches was not observed; or that the run recorded none. "comparable" certifies the
+memory clock only: the SM clocks are shown beside it because a kernel bound by arithmetic can still differ between
+two comparable backends. A figure from a run whose "comparable" is not true is marked "[not comparable]" (the size
+ratio names the runs), never dropped: it may have been measured at a lower memory clock than the reference state,
+so it is not to be compared with one that was not. This is shown, not judged: the exit status does not depend on
+it.
 
 Usage: uv run python scripts/timer_check.py BACKEND [--build-dir DIR] [--cases-dir DIR] [--out-dir DIR]
 
@@ -151,29 +153,38 @@ def figures(timings):
 
 
 def _sample(sample):
-    """A sample of power_state: "P2 9501/1695 MHz" (pstate, memory/SM clock), or "unknown"."""
+    """A sample of power_state: "P2 9501/1695 MHz" (pstate, memory/SM clock), "(not counted)" after one that does not
+    count, or "unknown"."""
     if not isinstance(sample, dict):
         return "unknown"
     pstate = "P?" if sample.get("pstate") is None else f"P{sample.get('pstate')}"
-    return f"{pstate} {sample.get('mem_clock_mhz')}/{sample.get('core_clock_mhz')} MHz"
+    stale = "" if sample.get("counted") is True else " (not counted)"
+    return f"{pstate} {sample.get('mem_clock_mhz')}/{sample.get('core_clock_mhz')} MHz{stale}"
+
+
+def _range(power, kind):
+    low, high = power.get(f"{kind}_clock_mhz_min"), power.get(f"{kind}_clock_mhz_max")
+    return f"{low} to {high} MHz" if low is not None else "none"
 
 
 def state_line(case, power, comparable):
-    """The card's state of one run as its timing.json records it, "comparable" exactly as written."""
+    """The card's state of one run as its timing.json records it, "comparable" exactly as written: the samples before
+    the first timed launch and after the last (memory/SM clock), the memory and the SM clock over the samples that
+    count (only the memory clock decides "comparable": bk/power_state.h), the card's maximum, the lead-in, and the
+    reason when there is one."""
     if comparable is ABSENT:
         return f"card state, {case}: no \"comparable\" recorded (the run wrote no power_state)"
     head = f"card state, {case}: comparable {json.dumps(comparable)}"
     if not isinstance(power, dict):
         return f"{head}; power_state {json.dumps(power)}"
-    if power.get("reason") is not None:
-        return f"{head}; state not read: {power['reason']}"
-    settle = power.get("settle_ms")
-    settled = f"; a sample {_seconds(settle)} after the last launch" if power.get("samples") and settle else ""
-    return (f"{head}; before {_sample(power.get('before'))}, after {_sample(power.get('after'))}; memory clock "
-            f"{power.get('mem_clock_mhz_min')} to {power.get('mem_clock_mhz_max')} MHz over the "
-            f"{power.get('counted')} of {power.get('samples')} samples that count, card maximum "
-            f"{power.get('max_mem_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of it; lead-in "
-            f"{_seconds(power.get('lead_in_ms'))}{settled}")
+    reason = f"; {power['reason']}" if power.get("reason") is not None else ""
+    return (f"{head}; before {_sample(power.get('before'))}, after {_sample(power.get('after'))}; over the "
+            f"{power.get('counted')} of {power.get('samples')} samples that count, memory clock "
+            f"{_range(power, 'mem')}, "
+            f"SM clock {_range(power, 'core')}; card maximum {power.get('max_mem_clock_mhz')}/"
+            f"{power.get('max_core_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of the memory "
+            f"clock's; lead-in {power.get('lead_in')} in {_seconds(power.get('lead_in_ms'))}, "
+            f"{power.get('busy_stretches')} stretches of busy work{reason}")
 
 
 def _seconds(ms):
