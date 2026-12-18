@@ -47,12 +47,15 @@ before the first timed launch and of the one after the last, the lowest and high
 whether each was taken late enough to show the state since the run began (a second after the runner began reading).
 `comparable` is true when every sample at the timed launches was and had at least 0.97 of the card's maximum memory
 clock, the state a CUDA process sits in. It certifies the memory clock, not the core clock: a kernel bound by
-arithmetic can still take different times on two comparable backends. It qualifies the times; no test verdict
-depends on it, and `scripts/timer_check.py` shows it, with the core clocks, beside each figure. Between its launches,
-and in a lead-in of up to 6 s before the first timed one, `bk_vk` keeps the card busy with copies of its own outside the
-timed interval, so that its memory clock is at that state during its launches (`backends/vulkan/op.h`); a timed
-`bk_vk` run therefore takes a few seconds longer. `bk_cuda` does nothing of the kind (it would change what it
-measures), so its runs are comparable only when the warm-up lasts more than about a second.
+arithmetic can still take different times on two comparable backends. Nor does it rule out a short drop: NVML's
+readings refresh only about every half second, so a drop to a lower state that lasts less than one refresh, between
+samples or within one, is not seen, and such a run can still be recorded comparable. It qualifies the times; no test
+verdict depends on it, and `scripts/timer_check.py` shows it, with the core clocks, beside each figure. Between its
+launches, and in a lead-in of up to 6 s before the first timed one, `bk_vk` keeps the card busy with copies of its own
+outside the timed interval, so that the driver tends to hold the higher state, and whether it did is what
+`power_state` and `comparable` record (`backends/vulkan/op.h`); a timed `bk_vk` run therefore takes a few seconds
+longer. `bk_cuda` does nothing of the kind (it would change what it measures), so its runs are comparable only when
+the warm-up lasts more than about a second.
 
 ## CPU-only checks
 

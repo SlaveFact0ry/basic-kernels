@@ -9,7 +9,9 @@
 // it does not: the core (SM) clock, which the state need not fix (with driver 580.196.11 the memory clock reached
 // 9501 to 9751 MHz under bk_vk's work between launches while the SM clock stayed at 1215 to 1590 MHz, against 1695 MHz
 // in a CUDA process), so a kernel bound by arithmetic rather than by memory can still take different times on two
-// backends that are both comparable; the core clocks are recorded beside the memory clocks for that reason. The
+// backends that are both comparable; the core clocks are recorded beside the memory clocks for that reason. Nor does
+// it rule out a short drop: NVML's values refresh only about every 0.5 s, so a drop to a lower state that lasts less
+// than one refresh, between samples or within one, is not seen, and such a run can still be recorded comparable. The
 // pstate and the clocks come from separate NVML calls, which NVML refreshes at different moments: within one sample
 // they can disagree for up to one refresh (P0 with 405 MHz was seen); only the memory clock decides. "comparable"
 // qualifies the times only: no comparison of outputs depends on it.

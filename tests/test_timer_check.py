@@ -47,7 +47,7 @@ P3_RUN = {**POWER, "before": P3, "after": P2, "mem_clock_mhz_min": 5001, "core_c
           "lead_in": "timed out", "lead_in_ms": 6001.25}
 P2_LINE = ("comparable true; before P2 9501/1695 MHz, after P2 9501/1695 MHz; over the 101 of 101 samples that count, "
            "memory clock 9501 to 9501 MHz, SM clock 1695 to 1695 MHz; card maximum 9751/2100 MHz, comparable from "
-           "0.97 of the memory clock's; lead-in reached in 1.2 s, 412 stretches of busy work")
+           "0.97 of the card's maximum memory clock; lead-in reached in 1.2 s, 412 stretches of busy work")
 
 
 def timing(case, times=None, **changes):
@@ -106,16 +106,16 @@ STATES = {
     "lower-state": ((P3_RUN, False),
                     "card state, n4x: comparable false; before P3 5001/780 MHz, after P2 9501/1695 MHz; over the 101 "
                     "of 101 samples that count, memory clock 5001 to 9501 MHz, SM clock 780 to 1695 MHz; card maximum "
-                    "9751/2100 MHz, comparable from 0.97 of the memory clock's; lead-in timed out in 6.0 s, 412 "
-                    "stretches of busy work"),
+                    "9751/2100 MHz, comparable from 0.97 of the card's maximum memory clock; lead-in timed out in "
+                    "6.0 s, 412 stretches of busy work"),
     "not-observed": (({**POWER, "reason": "the state at the timed launches was not observed: 1 of 101 samples ...",
                        "counted": 100, "before": P8, "lead_in": "unavailable (none)", "lead_in_ms": 0.0,
                        "busy_stretches": 0}, False),
                      "card state, n4x: comparable false; before P8 405/210 MHz (not counted), after P2 9501/1695 "
                      "MHz; over the 100 of 101 samples that count, memory clock 9501 to 9501 MHz, SM clock 1695 to "
-                     "1695 MHz; card maximum 9751/2100 MHz, comparable from 0.97 of the memory clock's; lead-in "
-                     "unavailable (none) in 0.0 s, 0 stretches of busy work; the state at the timed launches was not "
-                     "observed: 1 of 101 samples ..."),
+                     "1695 MHz; card maximum 9751/2100 MHz, comparable from 0.97 of the card's maximum memory clock; "
+                     "lead-in unavailable (none) in 0.0 s, 0 stretches of busy work; the state at the timed launches "
+                     "was not observed: 1 of 101 samples ..."),
     "flag-as-written": ((POWER, "yes"), f"card state, n4x: {P2_LINE.replace('comparable true', 'comparable \"yes\"')}"),
     "nothing-recorded": (None, 'card state, n4x: no "comparable" recorded (the run wrote no power_state)'),
 }

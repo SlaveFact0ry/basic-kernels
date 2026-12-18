@@ -162,8 +162,10 @@ of this harness, which the outcomes above judge and which the runners and other 
   true or false, {} for a run of a kind other than kernel (no pipeline); backend, op and variant those of the run,
   case the case directory's name; for bk_cuda and bk_vk with a device timer, "power_state" and "comparable"
   (power_problems: comparable certifies that the memory clock at every timed launch was observed and at least 0.97
-  of the card's maximum, not the core clock; absent from every run that times nothing, and from every other
-  runner's); warmup
+  of the card's maximum, not the core clock, nor the absence of a short drop: NVML's readings refresh only about
+  every half second, so a drop to a lower state that lasts less than one refresh, between samples or within one,
+  is not seen, and such a run can still be recorded comparable; absent from every run that times nothing, and from
+  every other runner's); warmup
   the --warmup given, an int; timer: for a kernel the backend's device timer (DEVICE_TIMERS), for every other
   kind "none". With "none", iters_ms is [], median_ms and host_wall_ms are null; with a device timer, iters_ms
   holds --iters finite times >= 0, median_ms is their median (within MEDIAN_TOLERANCE_MS), host_wall_ms a

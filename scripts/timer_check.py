@@ -182,8 +182,8 @@ def state_line(case, power, comparable):
             f"{power.get('counted')} of {power.get('samples')} samples that count, memory clock "
             f"{_range(power, 'mem')}, "
             f"SM clock {_range(power, 'core')}; card maximum {power.get('max_mem_clock_mhz')}/"
-            f"{power.get('max_core_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of the memory "
-            f"clock's; lead-in {power.get('lead_in')} in {_seconds(power.get('lead_in_ms'))}, "
+            f"{power.get('max_core_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of the card's "
+            f"maximum memory clock; lead-in {power.get('lead_in')} in {_seconds(power.get('lead_in_ms'))}, "
             f"{power.get('busy_stretches')} stretches of busy work{reason}")
 
 

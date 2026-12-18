@@ -13,6 +13,10 @@
 # Machine values are read at run time and never stored here: the user name (`id -un`),
 # the host name (`hostname`), and the paths $HOME, $TT_METAL_HOME and the repository root.
 #
+# Writes: one scratch file, `out/check_public.XXXXXXXXXX` under the repository root
+# (`out/` is created if missing and is gitignored), removed on exit; $TMPDIR is not used.
+# It is untracked, so it is neither scanned nor counted as an index entry.
+#
 # Usage: scripts/check_public.sh
 # Output: one `file:line: category[, category]` line per finding on stdout, a summary on stderr.
 # Exit status: 0 no findings, 1 findings, 2 the check could not run (including an empty index).
@@ -136,7 +140,11 @@ main() {
       "stage the files to commit (git add ...), run this script again, commit only on exit 0"
   fi
 
-  grep_output="$(mktemp)"
+  # The scratch file stays in the repository's out/ directory whatever $TMPDIR is.
+  mkdir -p "${repo_root}/out" 2>/dev/null ||
+    die "cannot create the scratch directory ${repo_root}/out"
+  grep_output="$(mktemp "${repo_root}/out/check_public.XXXXXXXXXX" 2>/dev/null)" ||
+    die "cannot create a scratch file in ${repo_root}/out"
   trap cleanup EXIT
 
   # Machine paths of this run; "/" alone would match every absolute path.

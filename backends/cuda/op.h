@@ -122,7 +122,9 @@ class OpCtx {
 // observed), though a CUDA process sits at the reference state from its start; a --warmup of more than a second's
 // launches makes it so. The flag certifies the memory clock, not the core clock: a kernel bound by arithmetic rather
 // than by memory can still take a different time than its counterpart on another backend while both are comparable
-// (common/include/bk/power_state.h).
+// (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only about every half
+// second, so a drop to a lower state that lasts less than one refresh, between readings or within one, is not seen,
+// and such a run can still be recorded comparable.
 struct Entry {
   Status (*prepare)(OpCtx&) = nullptr;
   Status (*launch)(OpCtx&) = nullptr;
