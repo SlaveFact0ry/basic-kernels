@@ -23,21 +23,6 @@ bool is_fidelity(MathFidelity fidelity) {
 
 bool is_float_format(DataFormat format) { return format == DataFormat::Float32 || format == DataFormat::Float16_b; }
 
-// Whether value is exactly a value of format: a float32 (an infinity included) for Float32, a bfloat16, a float32
-// whose low 16 bits are 0, for Float16_b, an integer within int32's range for Int32; never NaN.
-bool exact_in(double value, DataFormat format) {
-  if (std::isnan(value)) return false;
-  if (format == DataFormat::Int32) {
-    return std::isfinite(value) && value == std::trunc(value) && value >= std::numeric_limits<int32_t>::min() &&
-           value <= std::numeric_limits<int32_t>::max();
-  }
-  if (!is_float_format(format)) return false;
-  if (std::isfinite(value) && std::fabs(value) > std::numeric_limits<float>::max()) return false;
-  const float narrow = static_cast<float>(value);
-  if (static_cast<double>(narrow) != value) return false;
-  return format == DataFormat::Float32 || (std::bit_cast<uint32_t>(narrow) & 0xFFFFu) == 0;
-}
-
 std::string joined(const std::vector<std::string>& problems) {
   std::string text;
   for (const std::string& problem : problems) text += (text.empty() ? "" : "; ") + problem;
@@ -118,6 +103,19 @@ Registration::Registration(std::string_view op, std::string_view variant, Build 
       build(build),
       fields(std::move(info)),
       problem_(joined(problems_of(build, fields))) {}
+
+bool exact_in(double value, DataFormat format) {
+  if (std::isnan(value)) return false;
+  if (format == DataFormat::Int32) {
+    return std::isfinite(value) && value == std::trunc(value) && value >= std::numeric_limits<int32_t>::min() &&
+           value <= std::numeric_limits<int32_t>::max();
+  }
+  if (!is_float_format(format)) return false;
+  if (std::isfinite(value) && std::fabs(value) > std::numeric_limits<float>::max()) return false;
+  const float narrow = static_cast<float>(value);
+  if (static_cast<double>(narrow) != value) return false;
+  return format == DataFormat::Float32 || (std::bit_cast<uint32_t>(narrow) & 0xFFFFu) == 0;
+}
 
 std::string format_name(DataFormat format) {
   std::ostringstream text;

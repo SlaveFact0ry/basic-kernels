@@ -16,7 +16,9 @@ function(check_launch name profiler root)
   execute_process(
     COMMAND "${CMAKE_COMMAND}" -E env --unset=TT_METAL_RUNTIME_ROOT --unset=TT_METAL_TDP_LIMIT_WATTS
             TRACY_ONLY_LOCALHOST=0 TRACY_NO_SYS_TRACE=0 TT_METAL_CACHE=elsewhere TT_METAL_INSPECTOR=1
-            TT_METAL_INSPECTOR_RPC=1 TMPDIR=elsewhere TT_METAL_PROFILER_DIR=elsewhere TT_METAL_LOGS_PATH=elsewhere BK_TT_LAUNCHED=0 ${_with}
+            TT_METAL_INSPECTOR_RPC=1 TMPDIR=elsewhere TT_METAL_PROFILER_DIR=elsewhere TT_METAL_LOGS_PATH=elsewhere
+            TT_LOGGER_FILE=elsewhere TT_METAL_SHM_TRACKING_DISABLED=0 OMPI_MCA_btl=tcp OMPI_MCA_shmem=posix
+            HWLOC_COMPONENTS=opencl BK_TT_LAUNCHED=0 ${_with}
             "${LAUNCHER}" ${ARGN}
     WORKING_DIRECTORY "${_scratch}"
     RESULT_VARIABLE _code OUTPUT_VARIABLE _stdout ERROR_VARIABLE _stderr)
@@ -33,6 +35,11 @@ function(check_launch name profiler root)
     "TMPDIR=${RUNTIME_DIR}/tmp\n"
     "TT_METAL_PROFILER_DIR=${profiler}\n"
     "TT_METAL_LOGS_PATH=${profiler}/logs\n"
+    "TT_LOGGER_FILE=${profiler}/logs/tt_metal.log\n"
+    "TT_METAL_SHM_TRACKING_DISABLED=1\n"
+    "OMPI_MCA_btl=self\n"
+    "OMPI_MCA_shmem=mmap\n"
+    "HWLOC_COMPONENTS=-gl,-opencl\n"
     "TT_METAL_RUNTIME_ROOT=${root}\n"
     "BK_TT_LAUNCHED=1\n")
   if(NOT _code STREQUAL "0" OR NOT _stdout STREQUAL _wanted OR NOT _stderr STREQUAL "")

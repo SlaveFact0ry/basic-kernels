@@ -121,6 +121,17 @@ int main(int argc, char** argv) {
       {"TMPDIR", temporary.string()},
       {"TT_METAL_PROFILER_DIR", profiler.string()},
       {"TT_METAL_LOGS_PATH", (profiler / "logs").string()},
+      // The TT library's log (tt-logger), which goes to stdout otherwise, before and after the command's own output.
+      {"TT_LOGGER_FILE", (profiler / "logs" / "tt_metal.log").string()},
+      // No segment in the system's shared memory for tt-smi's view of the card's memory.
+      {"TT_METAL_SHM_TRACKING_DISABLED", "1"},
+      // MPI, which the TT library initialises when it opens the device (one process here): no TCP listener on every
+      // interface and no segment in the system's shared memory (btl self only), no probe of the shared memory
+      // (shmem mmap: the session directory, under TMPDIR); and no GPU driver loaded to list the machine's devices
+      // (hwloc's OpenCL and OpenGL components, which OpenMPI's topology would use).
+      {"OMPI_MCA_btl", "self"},
+      {"OMPI_MCA_shmem", "mmap"},
+      {"HWLOC_COMPONENTS", "-gl,-opencl"},
       {bk::tt::kLaunchedVariable, "1"},
   };
   for (const auto& [name, value] : environment) {

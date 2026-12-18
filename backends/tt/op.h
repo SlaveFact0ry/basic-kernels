@@ -19,6 +19,13 @@
 //                                          for `run`, <out>/tt_profiler and <out>/tt_profiler/logs (<out> from --out,
 //                                          made absolute; the launcher creates nothing there); for every other
 //                                          command, <repository>/out/bk_tt_runtime/profiler and .../profiler/logs
+//   TT_LOGGER_FILE=<that logs directory>/tt_metal.log
+//                                          the TT library's own log (stdout otherwise; created when it first logs)
+//   TT_METAL_SHM_TRACKING_DISABLED=1       no segment in /dev/shm for tt-smi's view of the card's memory
+//   OMPI_MCA_btl=self, OMPI_MCA_shmem=mmap MPI, which the TT library starts when it opens the device: no TCP
+//                                          listener on every interface, nothing in /dev/shm (its session directory
+//                                          is under TMPDIR)
+//   HWLOC_COMPONENTS=-gl,-opencl           no GPU driver loaded when MPI lists the machine's devices
 //   TT_METAL_RUNTIME_ROOT                  the TT-Metalium checkout this build was configured with ($TT_METAL_HOME at
 //                                          configure time) when it is not set; when it is set, it must name that
 //                                          same directory
@@ -61,6 +68,18 @@ using ::tt::tt_metal::MathFidelity;
 //     columns 24..31 are padding (75 % used; 2250 tiles for B = 100).
 //
 // A tensor of rank 2 is the same matrix in both views.
+//
+// Within a tile (backends/tt/layout.h has the whole rule, the pinned TT-Metalium's tilize): element (r, c) of a matrix
+// is in tile (r / 32, c / 32), tiles row by row, at position (r % 32 / 16) * 512 + (c % 32 / 16) * 256 + (r % 16) * 16
+// + c % 16 of its 1024 (four 16x16 faces: top left, top right, bottom left, bottom right, each row by row).
+//
+// The labels. An int32 tensor, such as op02_softmax_ce's labels t of shape (B), is Int32 on the device (4096 bytes a
+// tile), laid out by the same rule, its values as they are: t[b] is element (b / 32, b % 32) of the matrix
+// (ceil(B / 32), 32), so in tile b / 1024 at position (b / 32 % 32 / 16) * 512 + (b % 32 / 16) * 256 + (b / 32 % 16) *
+// 16 + b % 16 (for B <= 1024, all in tile 0). A data movement kernel reads it as an int32 at that position of the
+// tile's page; Int32 is also a circular buffer format of the compute kernels. Every tensor thus has one layout, which
+// the runner's guards, poisoning and input check treat alike. The padding default, 0, is also a class: a kernel that
+// has to tell padding apart registers another value, e.g. .padding = {{"t", -1}}.
 enum class View { LastTwo, Flat };
 
 // A tensor's own device format (VariantInfo::formats).
@@ -154,6 +173,10 @@ std::string format_name(DataFormat format);
 std::string fidelity_name(MathFidelity fidelity);
 std::string padding_text(double value);
 std::string_view view_name(View view);  // "last_two", "flat"
+
+// Whether value is exactly a value of format: a float32 (an infinity included) for Float32, a bfloat16 (a float32 whose
+// low 16 bits are 0) for Float16_b, an integer within int32's range for Int32; never NaN, nor for another format.
+bool exact_in(double value, DataFormat format);
 
 // The format of a tensor of the case for a variant: its own (.formats), else Int32 for an int32 tensor, else .format.
 DataFormat tensor_format(const VariantInfo& info, std::string_view tensor, Dtype dtype);

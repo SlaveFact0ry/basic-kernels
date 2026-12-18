@@ -41,11 +41,16 @@ endif()
 set(_bk_tt_libexec "${CMAKE_BINARY_DIR}/libexec")
 set(_bk_tt_checks "${CMAKE_BINARY_DIR}/checks")
 
-# The real runner's own code (runner.cpp, op.cpp behind op.h), compiled once for bk_tt_runner and for the copies of it
-# that the checks below build.
-add_library(bk_tt_runner_objects OBJECT runner.cpp op.cpp)
-target_include_directories(bk_tt_runner_objects PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
-target_link_libraries(bk_tt_runner_objects PUBLIC bk_common TT::Metalium)
+# The TT side shared by the real runner and the checks (op.cpp behind op.h, layout.cpp behind layout.h, device.cpp
+# behind device.h; a static library, which holds no registration), and the real runner's own code (runner.cpp, with
+# main), each compiled once for bk_tt_runner and for the copies of it that the checks below build.
+add_library(bk_tt_core STATIC op.cpp layout.cpp device.cpp)
+target_include_directories(bk_tt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(bk_tt_core PUBLIC bk_common TT::Metalium)
+target_compile_options(bk_tt_core PRIVATE -Wall -Wextra)
+
+add_library(bk_tt_runner_objects OBJECT runner.cpp)
+target_link_libraries(bk_tt_runner_objects PUBLIC bk_tt_core)
 target_compile_definitions(bk_tt_runner_objects PUBLIC "BK_TT_KERNEL_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/kernels\"")
 target_compile_options(bk_tt_runner_objects PRIVATE -Wall -Wextra)
 
@@ -108,6 +113,17 @@ target_link_libraries(bk_tt_bad_variant_name PRIVATE bk_tt_runner_objects)
 add_test(NAME bk_tt_bad_variant_name
   COMMAND "${CMAKE_COMMAND}" -D "BUILD_DIR=${CMAKE_BINARY_DIR}" -D TARGET=bk_tt_bad_variant_name
           -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/bad_variant_name.cmake")
+
+# The host layout of the device tensors (layout.h) without a device (checks/layout_check.cpp, started through its
+# launcher): tests/test_tt_layout.py compares its tiles with a numpy model of its own; the tests here compare its
+# bfloat16 bits and its tiles with TT-Metalium's own conversions.
+add_executable(bk_tt_layout_check_runner checks/layout_check.cpp)
+target_link_libraries(bk_tt_layout_check_runner PRIVATE bk_tt_core)
+target_compile_options(bk_tt_layout_check_runner PRIVATE -Wall -Wextra)
+set_target_properties(bk_tt_layout_check_runner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_bk_tt_libexec}")
+bk_tt_add_launcher(bk_tt_layout_check bk_tt_layout_check_runner "${_bk_tt_checks}")
+add_test(NAME bk_tt_layout_bf16 COMMAND bk_tt_layout_check bf16)
+add_test(NAME bk_tt_layout_tiles COMMAND bk_tt_layout_check tiles)
 
 # The launcher's environment and refusals, on launchers whose runner is a probe that prints what it was given
 # (checks/env_probe.cpp) and loads no TT library, so that no refusal is ever tested with a runner that could use the

@@ -4,19 +4,21 @@
 // well (backends/tt/CMakeLists.txt); the TT kernels (kernels/) are compiled by the TT runtime when a run builds them,
 // from BK_TT_KERNEL_DIR.
 //
-// The device side is not there yet: info, the runs of passthrough, passthrough_bf16 and zeros, and every run on the
-// iteration path end with exit 1 without opening the device (a kernel's run after the checks of its registration
-// against the case). list, describe, a stub and the errors of the command line, the registry and the case files need
-// no device.
+// info opens the device (device.h). The runs are not there yet: the runs of passthrough, passthrough_bf16 and zeros,
+// and every run on the iteration path, end with exit 1 without opening the device (a kernel's run after the checks of
+// its registration against the case). list, describe, a stub and the errors of the command line, the registry and the
+// case files need no device.
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "bk/driver.h"
 #include "bk/error.h"
+#include "device.h"
 #include "launch.h"
 #include "op.h"
 
@@ -29,7 +31,14 @@ std::string without_device(std::string_view what) {
 
 class TtBackend final : public Backend {
  public:
-  void info(std::ostream&) override { throw Error(without_device("info")); }
+  // Opens the device, reads its facts, closes it, then prints them (device.h).
+  void info(std::ostream& out) override {
+    Device device;
+    std::ostringstream facts;
+    write_info(device, facts);
+    device.close();
+    out << facts.str();
+  }
 
   std::vector<HostTensor> run_direct(const Case&, Kind kind, const std::vector<HostTensor>&,
                                      const std::vector<HostTensor>&) override {

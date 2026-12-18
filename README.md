@@ -55,15 +55,19 @@ the TT library reads part of it while it loads. It sets these for every command,
 | `TT_METAL_INSPECTOR`, `TT_METAL_INSPECTOR_RPC` | `0`: no inspector files, no inspector server |
 | `TMPDIR` | `out/bk_tt_runtime/tmp` |
 | `TT_METAL_PROFILER_DIR`, `TT_METAL_LOGS_PATH` | `run`: `<out>/tt_profiler` and `<out>/tt_profiler/logs`; other commands: `out/bk_tt_runtime/profiler` and `.../logs` |
+| `TT_LOGGER_FILE` | `logs/tt_metal.log` in that profiler directory: the TT library's own log |
+| `TT_METAL_SHM_TRACKING_DISABLED` | `1`: no segment in `/dev/shm` for tt-smi's view of the card's memory |
+| `OMPI_MCA_btl`, `OMPI_MCA_shmem`, `HWLOC_COMPONENTS` | `self`, `mmap`, `-gl,-opencl`: MPI, which the TT library starts when it opens the device, opens no TCP listener, writes nothing to `/dev/shm` and loads no GPU driver |
 | `TT_METAL_RUNTIME_ROOT` | the configured checkout, when it is not set |
 
 It refuses to start, before any TT library is loaded, when `TT_METAL_TDP_LIMIT_WATTS` is set (with it the runtime
 changes the card's power limit until the chip is reset), when `TT_METAL_RUNTIME_ROOT` names another directory than the
 configured checkout, and when the checkout has no `runtime/sfpi`. `bk_tt describe [<op> --variant <v>]` prints what a
 variant's registration says about its device tensors (math fidelity, formats, view, padding values:
-`backends/tt/op.h`), without the device; the tests read the formats from it. `bk_tt` does not open the device yet:
-`info` and every run but a stub's exit 1. After a build, `ctest --preset tt` runs its start-up checks of the registry
-and the launcher's checks, without the device.
+`backends/tt/op.h`), without the device; the tests read the formats from it. `bk_tt info` opens the card and prints
+its architecture, current AI clock, grids, DRAM channels and sizes; the runs do not use the device yet (every run but a
+stub's exits 1). After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks and
+the host layout's comparisons with TT-Metalium's own tilize and bfloat16 conversions, without the device.
 
 A TT kernel variant is registered in its host file (`backends/tt/op.h` has the details):
 
@@ -155,7 +159,7 @@ basic-kernels/
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
-│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, launcher.cpp, runner.cpp}  # -> bk_tt
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, launcher.cpp, runner.cpp, layout.cpp, device.cpp}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
 ├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
 ├── notes/                    # per-op logs

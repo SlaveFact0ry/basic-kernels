@@ -296,8 +296,14 @@ def test_list_stubs_and_errors_use_no_device(listed, tmp_path):
 # vk: the Vulkan loader reads only the driver manifests VK_ICD_FILENAMES names (the system's loader 1.3.204 ignores the
 # newer name, VK_DRIVER_FILES), and /dev/null names none, so the loader has no driver and no device; the NVIDIA Vulkan
 # driver is libGLX_nvidia.
+# tt: the user mode driver inside the TT runtime lists the cards TT_VISIBLE_DEVICES names, and an empty value names
+# none, so the runner finds no device 0 to open (TT_METAL_VISIBLE_DEVICES, the runtime's own name, is read but not
+# used at the pinned commit). No "loads": bk_tt links the TT runtime, so its libraries are loaded by every run, the
+# ones that use no device included, and a library load is no evidence of the card's use, which goes through
+# /dev/tenstorrent; the test asserts the error of the hidden run and the success of the plain one alone.
 DEVICES = {"cuda": {"hide": {"CUDA_VISIBLE_DEVICES": ""}, "says": "cudaErrorNoDevice", "loads": "libcuda.so"},
-           "vk": {"hide": {"VK_ICD_FILENAMES": os.devnull}, "says": "no Vulkan device", "loads": "libGLX_nvidia.so"}}
+           "vk": {"hide": {"VK_ICD_FILENAMES": os.devnull}, "says": "no Vulkan device", "loads": "libGLX_nvidia.so"},
+           "tt": {"hide": {"TT_VISIBLE_DEVICES": ""}, "says": "cannot open the Tenstorrent device 0"}}
 
 
 POWER_INFO_KEYS = ("pstate", "max_mem_clock_mhz", "max_core_clock_mhz")  # common/include/bk/power_state.h
@@ -332,8 +338,9 @@ def test_the_direct_kinds_use_the_device(listed, tmp_path, variant):
     the same files from host memory would pass every comparison. So a valid run of a hardware runner with its
     device hidden exits 1 with the runner's no-device error and writes neither an output nor timing.json, and the
     same run in the session's environment exits 0 and loads the device's driver library (LD_DEBUG=libs, as in
-    test_list_stubs_and_errors_use_no_device). The fake runner has no device: hidden or not, it runs, and it loads
-    no driver library. The device is opened by the runner only, after the session's device check."""
+    test_list_stubs_and_errors_use_no_device; not for bk_tt, which loads its runtime in every run: DEVICES). The fake
+    runner has no device: hidden or not, it runs, and it loads no driver library. The device is opened by the runner
+    only, after the session's device check."""
     found = listed()
     device = DEVICES.get(found.backend)
     assert device or found.backend not in CPP_BACKENDS, f"DEVICES has no entry for {found.backend}"
@@ -356,7 +363,8 @@ def test_the_direct_kinds_use_the_device(listed, tmp_path, variant):
         last = hidden.stderr.splitlines()[-1:]
         assert last and last[0].startswith(f"{program(found)}: error: ") and device["says"] in last[0], describe(hidden)
         assert not (tmp_path / "hidden-out").exists(), sorted(path.name for path in (tmp_path / "hidden-out").iterdir())
-        assert any(device["loads"] in text for text in texts), f"{device['loads']} was not loaded"
+        if "loads" in device:  # tt has none (DEVICES)
+            assert any(device["loads"] in text for text in texts), f"{device['loads']} was not loaded"
     else:
         assert hidden.returncode == 0, describe(hidden)
         assert not any(DRIVER_LIBRARY.search(text) for text in texts)
