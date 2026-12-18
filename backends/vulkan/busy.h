@@ -25,6 +25,8 @@
 
 namespace bk::vk {
 
+// Made by bk_vk's runner at the first stretch (runner.cpp, start_busy), which the driver asks for only in measurement
+// mode: a run without --measure has no Busy, no submitter on the second queue and no buffers of it.
 class Busy {
  public:
   explicit Busy(const Context& context);

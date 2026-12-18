@@ -178,7 +178,6 @@ class RunContext final : public OpCtx {
 struct RunState {
   RunState(ValidationLog& log, const Case& case_, const std::vector<HostTensor>& inputs, SpecOverrides& overrides)
       : device(log),
-        busy(device.context),
         buffers(device, case_, inputs),
         timer(device.context),
         context(device, case_, buffers, timer, overrides) {
@@ -217,7 +216,7 @@ struct RunState {
   };
 
   Device device;
-  Busy busy;  // the work between launches (busy.h), on buffers of its own
+  std::optional<Busy> busy;  // the work of measurement mode (busy.h): made at its first stretch, so none without it
   RunBuffers buffers;
   std::vector<Restore> restored;
   std::vector<GuardedBuffer*> poisoned;  // the outputs that are not in place
@@ -275,7 +274,9 @@ class VkIterations final : public Iterations {
     if (run_ == nullptr) throw Error("the iteration path has no op body to run for a variant of this kind");
     // The work between launches has finished before the timed interval (driver.h, finish_busy): checked here, so
     // that a stretch left running can never share the device with the op body.
-    if (state_->busy.running()) throw Error("the work between launches still runs at the op body (busy.h)");
+    if (state_->busy && state_->busy->running()) {
+      throw Error("the work between launches still runs at the op body (busy.h)");
+    }
     return named([this] {
       state_->timer.restart();
       const Status status = run_(state_->context);
@@ -299,14 +300,17 @@ class VkIterations final : public Iterations {
   std::optional<DeviceUuid> device_uuid() override { return state_->device.context.device_uuid(); }
 
   bool start_busy(bool lead_in) override {
-    if (!state_->busy.available()) return false;
-    state_->busy.start(lead_in);
+    if (!state_->busy) state_->busy.emplace(state_->device.context);
+    if (!state_->busy->available()) return false;
+    state_->busy->start(lead_in);
     return true;
   }
 
-  void finish_busy() override { state_->busy.finish(); }
+  void finish_busy() override {
+    if (state_->busy) state_->busy->finish();
+  }
 
-  int busy_stretches() const override { return state_->busy.submitted(); }
+  int busy_stretches() const override { return state_->busy ? state_->busy->submitted() : 0; }
 
   void close() override {
     applied_ = state_->context.specialization();

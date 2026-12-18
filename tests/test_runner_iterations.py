@@ -57,7 +57,9 @@ that it lists no kernel and refuses --selftest (iteration_command).
   samples do not count and the run is not comparable; with it, a lead-in no shorter than NVML's refresh window (bk_vk:
   stretches of busy work; bk_cuda: warm-up launches it adds) and every timed sample counted. Against the runner's
   work in the timed interval, in both modes: with the defaults, spin_2ms's median stays below 2.03 ms and
-  empty_launch's below 0.03 ms (TIMED_BOUNDS_MS).
+  empty_launch's below 0.03 ms (TIMED_BOUNDS_MS). The launches bk_cuda's measurement mode adds are checked like the
+  others: a variant that changes its output, or writes out of range, from launch 40 on passes --warmup 1 --iters 2
+  and fails on launch 40 with --measure added (bk_vk's mode adds no launch).
 - The inputs, once after the last launch (after the last reset under skip-op): a kernel that gives the right output
   of op01_relu_fwd (|x| on cases with no negative x) and stores -|x[0]| into its input x, in every launch (also in a
   run of a single launch, where no determinism check can see it), in launch 2 alone, or in prepare alone, ends the run
@@ -837,6 +839,46 @@ def test_a_write_out_of_range_ends_the_run_by_the_guard(listed, tmp_path, varian
     assert lines[0] == (f"bk_{found.backend}: error: {RELU} {variant}: launch 1: the guard {side} {buffer} changed, a "
                         f"write out of range: index {index} holds {holds:#010x}, not the marker {marker:#010x}; "
                         f"{changed} of its 4096 elements changed"), describe(done)
+    assert not out.exists()
+
+
+LATE_LAUNCH = 40  # the first launch of the late-fault check variants (kLateLaunch, iteration_variants.cu)
+
+
+@pytest.mark.parametrize("variant", ["changes_from_launch_40", "guard_write_from_launch_40"])
+def test_the_launches_measurement_mode_adds_are_checked_like_the_others(listed, tmp_path, variant):
+    """The time-based warm-up of bk_cuda's measurement mode (common/include/bk/driver.h) launches the op more often
+    than asked, and each of those launches has the checks of any other, numbered on after the requested warm-up. Two
+    check variants give op01_relu_fwd's right output until launch 40, then 1 added to out[0] (registered
+    deterministic) or 0 written just after the end of out. --warmup 1 --iters 2 never reaches launch 40: exit 0. With
+    --measure added, the lead-in's launches (about a second of them) do, and the run ends with exit 1 on launch 40
+    exactly, the first added launch to change (launch 1 is the requested warm-up), with the determinism or guard
+    message, and writes nothing. bk_vk's measurement mode adds no launch (its lead-in is busy work of its own,
+    backends/vulkan/busy.h), and its check runner has no such variant."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    if found.backend == "vk":
+        pytest.skip("bk_vk: measurement mode adds no launch (its lead-in is busy work, backends/vulkan/busy.h)")
+    case = positive_relu_case(tmp_path / "cases")
+    plain = run(check_command(found), RELU, variant, case, tmp_path / "plain", "--warmup", "1", "--iters", "2")
+    assert plain.returncode == 0, describe(plain)
+    out = tmp_path / "out"
+    done = run(check_command(found), RELU, variant, case, out, "--warmup", "1", "--iters", "2", "--measure")
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    head = f"bk_{found.backend}: error: {RELU} {variant}: launch {LATE_LAUNCH}: "
+    if variant == "guard_write_from_launch_40":
+        assert lines[0] == (f"{head}the guard after the end of output 'out' ({POSITIVE} elements) changed, a write out "
+                            f"of range: index {POSITIVE} holds 0x00000000, not the marker 0x7fc5a001; 1 of its 4096 "
+                            "elements changed"), describe(done)
+    else:
+        x = np.load(case / "x.npy")
+        first, late = (int(np.float32(value).view(np.uint32)) for value in (x[0], x[0] + np.float32(1)))
+        assert lines[0].startswith(f"{head}output 'out' differs from launch 1, but the variant is registered "
+                                   f"deterministic: first at element [0] (flat index 0), {late:#010x} (")
+        assert f") after launch {LATE_LAUNCH}, {first:#010x} (" in lines[0], describe(done)
+        assert lines[0].endswith(") after launch 1"), describe(done)
     assert not out.exists()
 
 

@@ -95,7 +95,8 @@ def test_the_report_prints_each_figure_to_its_digits():
                      "  read n1x: a/timing.json", "  read n4x: b/timing.json",
                      "measurement mode as recorded: n1x true; n4x true",
                      f"card state, n1x: {P2_LINE}", f"card state, n4x: {P2_LINE}",
-                     "pair n1x | n4x, the size ratio's: memory clock 9501 | 9501 MHz, SM clock 1695 | 1695 MHz",
+                     "pair n1x | n4x, the size ratio's: memory clock 9501 | 9501 MHz, SM clock 1695 | 1695 MHz, "
+                     "SM spread 0.0% | 0.0%",
                      "size ratio, median_ms(n4x) / median_ms(n1x): 3.5781",
                      "device-to-wall difference, host_wall_ms - median_ms: n1x 0.0073 ms; n4x 0.0055 ms",
                      "iteration spread, iters_ms min / median / max: n1x 0.0110 / 0.0128 / 0.0500 ms; "
@@ -170,14 +171,35 @@ def test_a_pair_whose_core_clocks_differ_by_more_than_5_percent_is_marked():
         " [core clocks not compared: n1x and n4x have no counted sample]")
 
 
+@pytest.mark.parametrize("a, b, mark", [
+    ((1000, 1099), (1100, 1200), " [core clocks differ: 1000-1099 vs 1100-1200 MHz, 16.7%]"),  # 1 MHz apart
+    ((1000, 1100), (1100, 1200), " [core clocks vary: 1000-1100 vs 1100-1200 MHz, up to 16.7% apart]"),  # touching
+    ((1215, 1440), (1215, 1440), " [core clocks vary: 1215-1440 vs 1215-1440 MHz, up to 15.6% apart]"),  # identical
+    ((780, 1695), (1260, 1260), " [core clocks vary: 780-1695 vs 1260 MHz, up to 38.1% apart]"),  # one inside
+    ((1230, 1305), (1275, 1275), ""),  # inside, 3.5 % at most: no mark
+], ids=["apart-by-1", "touching", "identical", "inside", "inside-within-5-percent"])
+def test_the_mark_says_differ_only_when_the_ranges_share_no_value(a, b, mark):
+    """The trigger is core_difference over 5 % either way; ranges that share a value, touching ones included, read
+    "vary", and only ranges that share none "differ"."""
+    def power(clocks):
+        return {**POWER, "core_clock_mhz_min": clocks[0], "core_clock_mhz_max": clocks[1]}
+    assert tc.pair_mark("a", power(a), "b", power(b)) == mark
+    assert tc.overlap(a, b) == tc.overlap(b, a) == ("differ" not in mark)
+
+
+def test_the_spread_is_a_runs_own_range_against_its_highest():
+    assert [tc.spread(clocks) for clocks in ((1230, 1305), (1260, 1260), (780, 1695), None)] == [
+        "5.7%", "0.0%", "54.0%", "-"]
+
+
 def test_the_size_ratio_carries_the_pair_mark():
     """n1x and n4x with core clocks 25.7 % apart: the pair line shows both runs' clocks, and the size ratio, the figure
     derived from the pair, is marked; the per-run figures are not (both runs are comparable)."""
     n4x = timing("n4x", power_state={**POWER, "core_clock_mhz_min": 1260, "core_clock_mhz_max": 1260})
     found = tc.figures({"n1x": timing("n1x"), "n4x": n4x})
     lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
-    assert lines[6] == ("pair n1x | n4x, the size ratio's: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz "
-                        "[core clocks differ: 1695 vs 1260 MHz, 25.7%]")
+    assert lines[6] == ("pair n1x | n4x, the size ratio's: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz, "
+                        "SM spread 0.0% | 0.0% [core clocks differ: 1695 vs 1260 MHz, 25.7%]")
     assert lines[7] == ("size ratio, median_ms(n4x) / median_ms(n1x): 3.5781 [core clocks differ: 1695 vs 1260 MHz, "
                         "25.7%]")
     assert "[core clocks" not in " ".join(lines[8:]) and "[not comparable]" not in " ".join(lines)
@@ -216,6 +238,8 @@ from pathlib import Path
 
 with open(os.environ["BK_STANDIN_LOG"], "a") as log:
     log.write("bk_{backend} " + " ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("BK_STANDIN_FAIL") == "{backend}":
+    sys.exit("bk_{backend}: error: the stand-in fails")
 arguments = [argument for argument in sys.argv[3:] if argument != "--measure"]
 options = dict(zip(arguments[0::2], arguments[1::2]))
 case = Path(options["--case"]).name
@@ -240,10 +264,11 @@ VK_TIMES = {case: [time * 2 for time in times] for case, times in TIMES.items()}
 
 @pytest.fixture
 def stand_ins(tmp_path):
-    """script(gpu, out, backends) -> (completed process, log lines): timer_check.py BACKENDS (default cuda) with the
-    stand-in nvidia-smi first on PATH (gpu: "free", "busy", or "busy-after-a-run"), --build-dir naming the stand-in
-    bk_cuda and bk_vk, --cases-dir with op00_saxpy's two case directories (empty: the stand-ins read nothing) and
-    --out-dir out (tmp_path/out)."""
+    """script(gpu, out, backends, build_dirs, fail) -> (completed process, log lines): timer_check.py BACKENDS
+    (default cuda) with the stand-in nvidia-smi first on PATH (gpu: "free", "busy", or "busy-after-a-run"), a
+    --build-dir for each of build_dirs (default: tmp_path/build, which holds the stand-in bk_cuda and bk_vk),
+    --cases-dir with op00_saxpy's two case directories (empty: the stand-ins read nothing) and --out-dir out
+    (tmp_path/out). fail names a backend whose stand-in exits 1 without writing anything."""
     nvidia_smi = tmp_path / "path" / "nvidia-smi"
     runners = {"cuda": BK_RUNNER.format(backend="cuda", timer="cudaEvent", times=TIMES, wall=WALL, states=STAND_IN),
                "vk": BK_RUNNER.format(backend="vk", timer="vk_timestamp", times=VK_TIMES, wall=WALL,
@@ -258,17 +283,18 @@ def stand_ins(tmp_path):
         (tmp_path / "cases" / "op00_saxpy" / case).mkdir(parents=True)
     log, busy = tmp_path / "calls.log", tmp_path / "busy"
 
-    def script(gpu, out=None, backends=("cuda",)):
+    def script(gpu, out=None, backends=("cuda",), build_dirs=(tmp_path / "build",), fail=""):
         log.unlink(missing_ok=True)
         busy.unlink(missing_ok=True)
         if gpu == "busy":
             busy.touch()
-        done = subprocess.run([sys.executable, str(SCRIPT), *backends, f"--build-dir={tmp_path / 'build'}",
+        done = subprocess.run([sys.executable, str(SCRIPT), *backends, *(f"--build-dir={path}" for path in build_dirs),
                                f"--cases-dir={tmp_path / 'cases'}", f"--out-dir={out or tmp_path / 'out'}"],
                               capture_output=True, text=True, timeout=120,
                               env={**os.environ, "PATH": f"{nvidia_smi.parent}{os.pathsep}{os.environ['PATH']}",
                                    "BK_STANDIN_LOG": str(log), "BK_STANDIN_BUSY": str(busy),
-                                   "BK_STANDIN_BUSY_AFTER_RUN": "1" if gpu == "busy-after-a-run" else ""})
+                                   "BK_STANDIN_BUSY_AFTER_RUN": "1" if gpu == "busy-after-a-run" else "",
+                                   "BK_STANDIN_FAIL": fail})
         return done, log.read_text().splitlines() if log.exists() else []
 
     return script
@@ -303,11 +329,17 @@ def test_with_the_device_free_the_check_prints_the_figures_of_the_two_files_it_r
     assert "[from runs that are not comparable: n4x]" in done.stdout
 
 
+ORDER_SENTENCE = ("{second} started on a card that {first} had just used, so its runs may have begun in a higher "
+                  "state than {second} run first or alone; no record holds the state a run began in (a card-state "
+                  "line's \"before\" is the sample after the warm-up and the lead-in)")
+
+
 def test_two_backends_are_compared_case_by_case(stand_ins, tmp_path):
     """cuda vk: both backends' runs, one at a time each after its device check (never two runners at once), each
-    backend's figures as alone, then per case the two medians and their ratio, both runs' comparable as written, and
-    their clocks side by side; vk's core clock (1260 MHz) is more than 5 % from cuda's (1695 MHz in n1x; 780-1695 in
-    n4x, 38.1 % at its low end), so both pairs are marked on their ratio. A mark is no failure: exit 0."""
+    backend's figures as alone, then the order of the runs and that vk started on a card cuda had just used, and per
+    case the two medians and their ratio, both runs' comparable as written, and their clocks side by side with each
+    run's own spread. vk's core clock (1260 MHz) is more than 5 % from cuda's: in n1x the two share no value (1695 vs
+    1260: "differ"); in n4x cuda's 780-1695 holds 1260 ("vary", up to 38.1 % apart). A mark is no failure: exit 0."""
     done, calls = stand_ins("free", backends=("cuda", "vk"))
     assert done.returncode == 0, done.stdout + done.stderr
     runs = [call.split()[0] for call in calls if call.startswith("bk_")]
@@ -317,14 +349,65 @@ def test_two_backends_are_compared_case_by_case(stand_ins, tmp_path):
     cross = lines[lines.index("backends compared, cuda | vk: op00_saxpy naive, ratio median_ms(vk) / "
                               "median_ms(cuda)"):]
     assert cross[1:] == [
+        "run order: cuda n1x, cuda n4x, vk n1x, vk n4x, each right after the one before",
+        ORDER_SENTENCE.format(first="cuda", second="vk"),
         "n1x: median_ms 0.0128 | 0.0256, ratio 2.0000 [core clocks differ: 1695 vs 1260 MHz, 25.7%]; comparable "
         "true | true",
-        "  n1x clocks: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz [core clocks differ: 1695 vs 1260 MHz, "
-        "25.7%]",
-        "n4x: median_ms 0.0458 | 0.0916, ratio 2.0000 [from runs that are not comparable: cuda] [core clocks differ: "
-        "780-1695 vs 1260 MHz, 38.1%]; comparable false | true",
-        "  n4x clocks: memory clock 5001-9501 | 9501 MHz, SM clock 780-1695 | 1260 MHz [core clocks differ: 780-1695 "
-        "vs 1260 MHz, 38.1%]"]
+        "  n1x clocks: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz, SM spread 0.0% | 0.0% [core clocks "
+        "differ: 1695 vs 1260 MHz, 25.7%]",
+        "n4x: median_ms 0.0458 | 0.0916, ratio 2.0000 [from runs that are not comparable: cuda] [core clocks vary: "
+        "780-1695 vs 1260 MHz, up to 38.1% apart]; comparable false | true",
+        "  n4x clocks: memory clock 5001-9501 | 9501 MHz, SM clock 780-1695 | 1260 MHz, SM spread 54.0% | 0.0% [core "
+        "clocks vary: 780-1695 vs 1260 MHz, up to 38.1% apart]"]
+
+
+def test_the_order_is_the_one_given(stand_ins):
+    """vk cuda: vk's runs first, then cuda's; the order line and the sentence say so, and the ratio is cuda's over
+    vk's."""
+    done, calls = stand_ins("free", backends=("vk", "cuda"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_vk", "bk_vk", "bk_cuda", "bk_cuda"]
+    lines = done.stdout.splitlines()
+    cross = lines[lines.index("backends compared, vk | cuda: op00_saxpy naive, ratio median_ms(cuda) / "
+                              "median_ms(vk)"):]
+    assert cross[1:3] == ["run order: vk n1x, vk n4x, cuda n1x, cuda n4x, each right after the one before",
+                          ORDER_SENTENCE.format(first="vk", second="cuda")]
+    assert cross[3].startswith("n1x: median_ms 0.0256 | 0.0128, ratio 0.5000 [core clocks differ: 1260 vs 1695 MHz")
+
+
+def test_when_the_second_backend_fails_the_first_backends_figures_are_printed(stand_ins):
+    """cuda vk with bk_vk failing: cuda's figures, exactly as cuda alone prints them, on stdout; the failed run and
+    that the two were not compared on stderr; exit 1. With bk_cuda failing, the first, nothing is printed and vk does
+    not run."""
+    alone, _ = stand_ins("free")
+    done, calls = stand_ins("free", backends=("cuda", "vk"), fail="vk")
+    assert done.returncode == 1 and done.stdout == alone.stdout, done.stdout + done.stderr
+    errors = done.stderr.splitlines()
+    assert errors[0].startswith("timer_check: ") and "bk_vk: error: the stand-in fails" in done.stderr
+    assert errors[-1] == "timer_check: cuda's figures are above; vk was not measured, so the two were not compared"
+    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_cuda", "bk_cuda", "bk_vk"]
+    done, calls = stand_ins("free", backends=("cuda", "vk"), fail="cuda")
+    assert done.returncode == 1 and done.stdout == "" and "figures are above" not in done.stderr, done.stderr
+    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_cuda"]
+
+
+def test_a_build_directory_per_backend(stand_ins, tmp_path):
+    """--build-dir once per backend, in their order: bk_vk from its own directory. Given once, it must hold both
+    runners: a missing one is reported before any device check or run (exit 1). Given more times than there are
+    backends: a usage error (exit 2) before anything is read."""
+    vk_build = tmp_path / "vk-build" / "bin"
+    vk_build.mkdir(parents=True)
+    (tmp_path / "build" / "bin" / "bk_vk").rename(vk_build / "bk_vk")
+    done, calls = stand_ins("free", backends=("cuda", "vk"), build_dirs=(tmp_path / "build", vk_build.parent))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_cuda", "bk_cuda", "bk_vk", "bk_vk"]
+    done, calls = stand_ins("free", backends=("cuda", "vk"))
+    assert done.returncode == 1 and calls == [] and done.stdout == "", done.stdout + done.stderr
+    assert "bk_vk is missing" in done.stderr and "--build-dir, once per backend" in done.stderr, done.stderr
+    for backends, count in ((("cuda", "vk"), 3), (("cuda",), 2)):
+        done, calls = stand_ins("free", backends=backends, build_dirs=[tmp_path / "build"] * count)
+        assert done.returncode == 2 and calls == [], done.stderr
+        assert f"--build-dir is given {count} times" in done.stderr, done.stderr
 
 
 def test_a_device_that_turns_busy_stops_the_check_before_the_second_run(stand_ins, tmp_path):

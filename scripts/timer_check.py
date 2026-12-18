@@ -30,23 +30,33 @@ script collects times; a line gives the mode as each timing.json records it.
 
 Pairs. Where two runs are compared (n1x with n4x in the size ratio; with two backends, each case's two runs), a line
 puts their memory and SM clocks side by side, each as the lowest-highest over the run's samples that count ("no
-counted sample" when none does), and the pair is marked on every figure derived from it when the core clocks differ
-by more than CORE_CLOCK_TOLERANCE (5 %, the owner's figure): "[core clocks differ: A vs B MHz, P%]", where the
-difference is the largest relative difference between a value of one run's range and one of the other's, against
-the larger of the two (core_difference: the ranges' extremes, so an overlap cannot hide a difference, and a run's own
-spread counts), or "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed.
+counted sample" when none does), with each run's own SM clock spread ((highest - lowest) / highest). The pair is
+marked on every figure derived from it when its core clocks are more than CORE_CLOCK_TOLERANCE (5 %, the owner's
+figure) apart, by core_difference: the largest relative difference between a value of one run's range and one of the
+other's, against the larger of the two (the ranges' extremes, so an overlap cannot hide a difference, and a run's
+own spread counts). The mark's words say which kind: "[core clocks differ: A vs B MHz, P%]" when the two ranges
+share no value; "[core clocks vary: A vs B MHz, up to P% apart]" when they do, identical ranges and ranges that touch
+(one's highest is the other's lowest) included, since the runs may then have run at one clock while each moved by
+more than 5 %; "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed.
 "comparable" certifies the memory clock only; the core clocks decide this mark only. Marks are shown, not judged.
 
-Given two backends (e.g. `cuda vk`), the script runs both, one after the other (each run after its device check),
-prints each backend's figures as above, and then, per case, the two medians and their ratio (the second backend's
-over the first's), each run's "comparable" as written, the two runs' clocks side by side, and the pair's marks.
+Given two backends (e.g. `cuda vk`), the script checks both runners, both backends' cases and output directories
+before the first run, then runs both, one after the other with no wait between them (each run after its device
+check), prints each backend's figures as above, and then the order of the runs, a sentence that the second backend
+started on a card the first had just used (no record holds the state a run began in: "before" is the sample after
+the warm-up and the lead-in), and, per case, the two medians and their ratio (the second backend's over the
+first's), each run's "comparable" as written, the two runs' clocks side by side, and the pair's marks. When the
+second backend's runs cannot be had, the first backend's figures are printed, the reason goes to stderr, and the
+exit status is 1.
 
-Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR] [--cases-dir DIR] [--out-dir DIR]
+Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR]... [--cases-dir DIR] [--out-dir DIR]
 
     BACKEND      cuda, vk or tt; a second, different one compares the two
     --build-dir  the runner is DIR/bin/bk_<backend>; without it $BK_BUILD_DIR/bin/bk_<backend>, else
                  build/<preset>/bin/bk_<backend> (cuda: cuda, vk: vulkan, tt: tt): the tests' rule
-                 (tests/conftest.py, runner_path), mirrored in runner_path below
+                 (tests/conftest.py, runner_path), mirrored in runner_path below. Given once, it holds every
+                 backend's runner; with two backends it may be given twice, one per backend in their order (two
+                 presets' builds); any other count is a usage error (exit 2)
     --cases-dir  the cases: without it $BK_CASES_DIR, else cases/ (tests/case_files.py, cases_dir)
     --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/, making the directories
                  that are missing. The script marks <out-dir>/<backend> as its own (MARKER) and removes only those two
@@ -62,9 +72,9 @@ case and a refused output directory are reported before the first check, as the 
 start nothing reads no device.) Each run is the runner's default, --warmup 10 --iters 100, with --measure for
 bk_cuda and bk_vk.
 
-Exit status: 0 the figures were printed; 1 they were not: the device is busy or cannot be checked, the runner or a
-case is missing, the output directory is refused, or a run failed (its command, exit code and last stderr lines are
-printed).
+Exit status: 0 the figures were printed; 1 they were not, or with two backends only the first's were: the device is
+busy or cannot be checked, the runner or a case is missing, the output directory is refused, or a run failed (its
+command, exit code and last stderr lines are printed).
 """
 
 import argparse
@@ -245,10 +255,23 @@ def core_difference(a, b):
     return max(abs(a[1] - b[0]) / max(a[1], b[0]), abs(b[1] - a[0]) / max(b[1], a[0]))
 
 
+def overlap(a, b):
+    """Whether ranges a and b, (lowest, highest) each, share a value: ranges that touch (a's highest is b's lowest)
+    do."""
+    return a[0] <= b[1] and b[0] <= a[1]
+
+
+def spread(clocks):
+    """A run's own spread, (highest - lowest) / highest, as printed: "0.0%" for one value, "-" without a range."""
+    return "-" if clocks is None else f"{100 * (clocks[1] - clocks[0]) / clocks[1]:.1f}%"
+
+
 def pair_mark(label_a, power_a, label_b, power_b):
-    """The mark of a pair of runs compared with each other, "" when it needs none: "[core clocks differ: A vs B MHz,
-    P%]" when core_difference exceeds CORE_CLOCK_TOLERANCE, "[core clocks not compared: X has no counted sample]"
-    when a run's core clock was not observed."""
+    """The mark of a pair of runs compared with each other, "" when it needs none. The trigger is core_difference
+    above CORE_CLOCK_TOLERANCE; the words say what kind of difference it is: "[core clocks differ: A vs B MHz, P%]"
+    when the two ranges share no value, "[core clocks vary: A vs B MHz, up to P% apart]" when they do (identical or
+    touching ranges included: the runs may have run at the same clock, but each moved by more than the tolerance
+    allows a pair). "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed."""
     a, b = clock_range(power_a, "core"), clock_range(power_b, "core")
     missing = [label for label, clocks in ((label_a, a), (label_b, b)) if clocks is None]
     if missing:
@@ -257,14 +280,18 @@ def pair_mark(label_a, power_a, label_b, power_b):
     difference = core_difference(a, b)
     if difference <= CORE_CLOCK_TOLERANCE:
         return ""
+    if overlap(a, b):
+        return f" [core clocks vary: {_range_text(a)} vs {_range_text(b)} MHz, up to {100 * difference:.1f}% apart]"
     return f" [core clocks differ: {_range_text(a)} vs {_range_text(b)} MHz, {100 * difference:.1f}%]"
 
 
 def pair_line(title, label_a, power_a, label_b, power_b):
-    """The two runs' memory and core clocks side by side (over the samples that count), with the pair's mark."""
+    """The two runs' memory and core clocks side by side (over the samples that count), each run's own SM clock
+    spread, and the pair's mark."""
+    a, b = clock_range(power_a, "core"), clock_range(power_b, "core")
     return (f"{title}: memory clock {_range_text(clock_range(power_a, 'mem'))} | "
-            f"{_range_text(clock_range(power_b, 'mem'))} MHz, SM clock {_range_text(clock_range(power_a, 'core'))} | "
-            f"{_range_text(clock_range(power_b, 'core'))} MHz{pair_mark(label_a, power_a, label_b, power_b)}")
+            f"{_range_text(clock_range(power_b, 'mem'))} MHz, SM clock {_range_text(a)} | {_range_text(b)} MHz, "
+            f"SM spread {spread(a)} | {spread(b)}{pair_mark(label_a, power_a, label_b, power_b)}")
 
 
 def report(backend, timer, paths, found):
@@ -392,14 +419,15 @@ def run_case(runner, case_dir, out, backend):
         raise CheckError(f"{out / 'timing.json'} cannot be read: {error}") from error
 
 
-def measure_backend(backend, build_dir, cases, out_dir):
-    """Run both cases of backend; (timer, {case: timing.json path}, {case: timing}). CheckError when they cannot be
-    had. out_dir is --out-dir as given: it is checked before it is resolved, as resolving follows the symbolic links
-    that it refuses."""
+def prepare_backend(backend, build_dir, cases, out_dir):
+    """The checks made before any run of backend: (runner, {case: case directory}, its output directory). CheckError
+    when one fails. out_dir is --out-dir as given: it is checked before it is resolved, as resolving follows the
+    symbolic links that it refuses."""
     runner = runner_path(backend, build_dir)
     if not runner.is_file():
         raise CheckError(f"runner {runner} is missing (cmake --preset {PRESETS[backend]} && "
-                         f"cmake --build --preset {PRESETS[backend]}, or --build-dir or ${BUILD_DIR_VARIABLE})")
+                         f"cmake --build --preset {PRESETS[backend]}, or --build-dir, once per backend when they are "
+                         f"built apart, or ${BUILD_DIR_VARIABLE})")
     case_dirs = {case: cases / OP / case for case in (CASE_N, CASE_4N)}
     missing = [str(path) for path in case_dirs.values() if not path.is_dir()]
     if missing:
@@ -409,6 +437,12 @@ def measure_backend(backend, build_dir, cases, out_dir):
     own = out_dir.resolve() / backend
     refuse_foreign(own)
     refuse_unwritable(own)
+    return runner, case_dirs, own
+
+
+def run_backend(backend, runner, case_dirs, own):
+    """Both runs of backend, each after its device check; (timer, {case: timing.json path}, {case: timing}).
+    CheckError when they cannot be had."""
     timings, paths = {}, {}
     for case, case_dir in case_dirs.items():
         available, output = device_available(backend)
@@ -429,7 +463,7 @@ def measure_backend(backend, build_dir, cases, out_dir):
 
 def check(backend, build_dir, cases, out_dir):
     """Run both cases and return the lines to print; CheckError when the figures cannot be had."""
-    timer, paths, timings = measure_backend(backend, build_dir, cases, out_dir)
+    timer, paths, timings = run_backend(backend, *prepare_backend(backend, build_dir, cases, out_dir))
     return report(backend, timer, paths, figures(timings))
 
 
@@ -438,7 +472,12 @@ def cross_report(backends, timings):
     two medians and their ratio (the second's over the first's), each run's "comparable" as written, the two runs'
     clocks side by side, and the pair's marks, on the ratio, the only figure derived from the pair."""
     first, second = backends
-    lines = [f"backends compared, {first} | {second}: {OP} {VARIANT}, ratio median_ms({second}) / median_ms({first})"]
+    lines = [f"backends compared, {first} | {second}: {OP} {VARIANT}, ratio median_ms({second}) / median_ms({first})",
+             f"run order: {', '.join(f'{backend} {case}' for backend in backends for case in (CASE_N, CASE_4N))}, "
+             "each right after the one before",
+             f"{second} started on a card that {first} had just used, so its runs may have begun in a higher state "
+             f"than {second} run first or alone; no record holds the state a run began in (a card-state line's "
+             "\"before\" is the sample after the warm-up and the lead-in)"]
     for case in (CASE_N, CASE_4N):
         a, b = timings[first][case], timings[second][case]
         found = {first: a, second: b}
@@ -457,23 +496,38 @@ def main(argv=None):
                                                  "given two backends, their runs compared as well.")
     parser.add_argument("backends", nargs="+", choices=BACKENDS, metavar="BACKEND",
                         help="cuda, vk or tt; a second one compares the two")
-    parser.add_argument("--build-dir", default=None, help="the runner is DIR/bin/bk_<backend>")
+    parser.add_argument("--build-dir", action="append", default=None,
+                        help="the runner is DIR/bin/bk_<backend>: once for every backend, or once per backend in "
+                             "their order")
     parser.add_argument("--cases-dir", default=None, help="the cases (default: $BK_CASES_DIR, else cases/)")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT), help="the runs' outputs (default: out/timer_check)")
     arguments = parser.parse_args(argv)
-    if len(arguments.backends) > 2 or len(set(arguments.backends)) != len(arguments.backends):
+    backends = arguments.backends
+    if len(backends) > 2 or len(set(backends)) != len(backends):
         parser.error("one backend, or two different ones to compare")
+    build_dirs = arguments.build_dir or [None]
+    if len(build_dirs) not in (1, len(backends)):
+        parser.error(f"--build-dir is given {len(build_dirs)} times: give it once, for every backend, or once per "
+                     "backend in their order")
+    build_dirs = build_dirs * len(backends) if len(build_dirs) == 1 else build_dirs
     lines, timings = [], {}
     try:
-        for backend in arguments.backends:
-            timer, paths, timings[backend] = measure_backend(backend, arguments.build_dir,
-                                                             cases_dir(arguments.cases_dir), Path(arguments.out_dir))
+        cases = cases_dir(arguments.cases_dir)
+        prepared = [prepare_backend(backend, build_dir, cases, Path(arguments.out_dir))
+                    for backend, build_dir in zip(backends, build_dirs)]
+        for backend, (runner, case_dirs, own) in zip(backends, prepared):
+            timer, paths, timings[backend] = run_backend(backend, runner, case_dirs, own)
             lines += report(backend, timer, paths, figures(timings[backend]))
     except CheckError as error:
+        if lines:  # the first backend's figures, measured before the second failed
+            print("\n".join(lines))
         print(f"timer_check: {error}", file=sys.stderr)
+        if lines:
+            print(f"timer_check: {backends[0]}'s figures are above; {backends[1]} was not measured, so the two were "
+                  "not compared", file=sys.stderr)
         return EXIT_NOT_MEASURED
-    if len(arguments.backends) == 2:
-        lines += cross_report(arguments.backends, timings)
+    if len(backends) == 2:
+        lines += cross_report(backends, timings)
     print("\n".join(lines))
     return EXIT_PRINTED
 

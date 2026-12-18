@@ -141,12 +141,13 @@ class OpCtx {
 // stretches of that work; "off", 0, 0 without it); "comparable" is true when every one of those readings was taken late
 // enough to show the state since the run began and had at least 0.97 of the card's maximum memory clock, which a run
 // without --measure seldom has (its first readings come within a second of the runner's start). It certifies the memory
-// clock at the timed launches, not the core clock: under the work above the SM clock stayed at 1215-1590 MHz against
-// 1695 MHz in a CUDA process (driver 580.196.11), so a kernel bound by arithmetic rather than by memory can still take
-// a different time than its CUDA counterpart while both are comparable; the core clocks are recorded beside the memory
-// clocks (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only about every
-// half second, so a drop to a lower state that lasts less than one refresh, between readings or within one, is not
-// seen, and such a run can still be recorded comparable.
+// clock at the timed launches, not the core clock: under the work above the SM clock varies with what ran on the card
+// before: 1215-1365 MHz in runs started on a card idle for 20 s, up to 1860 MHz in runs started just after a CUDA
+// process had used it, against 1695 MHz in a CUDA process (driver 580.196.11), so a kernel bound by arithmetic rather
+// than by memory can still take a different time than its CUDA counterpart while both are comparable; the core clocks
+// are recorded beside the memory clocks (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's
+// readings refresh only about every half second, so a drop to a lower state that lasts less than one refresh, between
+// readings or within one, is not seen, and such a run can still be recorded comparable.
 //
 // The rules. Every submission must be waited for before run returns, and every command buffer begun must be
 // submitted: exit 1 otherwise (the runner reads the timestamps after run returns). At most 64 command buffers per

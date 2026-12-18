@@ -329,6 +329,30 @@ BK_REGISTER_CUDA(op01_relu_fwd, write_before_start_1, {.launch = copy_and_write<
 BK_REGISTER_CUDA(op01_relu_fwd, write_before_start_block, {.launch = copy_and_write<-256, 256>},
                  {.precision = "fp32", .deterministic = true});
 
+// Launches beyond the requested ones (the time-based warm-up of measurement mode, common/include/bk/driver.h): copy_x's
+// output in every launch before kLateLaunch and, from that launch on, 1 added to out[0] (changes_from_launch_40,
+// registered deterministic: the launch's determinism check must end the run) or 0 written just after the end of out
+// (guard_write_from_launch_40: the launch's guard check must). kLateLaunch is beyond the --warmup + --iters of the
+// tests that run them, so only the launches that measurement mode adds reach it.
+constexpr int kLateLaunch = 40;
+static int late_launches = 0;
+template <bool kGuard>
+static bk::Status late_fault(bk::cuda::OpCtx& c) {
+  copy_x(c);
+  if (++late_launches < kLateLaunch) return bk::Status::Ok;
+  bk::cuda::Tensor& out = c.out("out");
+  if constexpr (kGuard) {
+    write_out_of_range(out.f32(), out.numel(), 1, c.stream());
+  } else {
+    add_one_kernel<<<1, 1, 0, c.stream()>>>(out.f32());
+  }
+  return bk::Status::Ok;
+}
+BK_REGISTER_CUDA(op01_relu_fwd, changes_from_launch_40, {.launch = late_fault<false>},
+                 {.precision = "fp32", .deterministic = true});
+BK_REGISTER_CUDA(op01_relu_fwd, guard_write_from_launch_40, {.launch = late_fault<true>},
+                 {.precision = "fp32", .deterministic = true});
+
 // One element written just after the end of the input x (through a pointer cast from its read-only one), and of a
 // scratch buffer of 16 elements.
 static bk::Status write_after_input(bk::cuda::OpCtx& c) {
