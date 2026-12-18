@@ -54,6 +54,7 @@ import pytest
 from ref.dump_check import Violation
 from tests import case_files, tolerances
 from tests.compare import Tol
+from tests.test_registry import CASE_MISFITS
 
 
 def test_runner_case(runner_case, harness):
@@ -1309,9 +1310,17 @@ def test_a_missing_runner_is_one_test_per_module(tmp_path, allow):
     assert output.count("run the CPU-only checks: `uv run pytest --backends=fake`") == 1
 
 
-REGISTRY_BACKEND_TESTS = ("test_list_is_well_formed", "test_listed_ops_are_the_backends_ops",
-                          "test_every_op_has_the_skeleton_variants",
-                          "test_every_op_has_a_stub_or_kernels_with_tolerances")
+# The tests of tests/test_registry.py that take one parameter per backend, as their node ids for vk.
+REGISTRY_BACKEND_TESTS = (
+    *(f"{name}[vk]" for name in ("test_list_is_well_formed", "test_listed_ops_are_the_backends_ops",
+                                 "test_every_op_has_the_skeleton_variants",
+                                 "test_every_op_has_a_stub_or_kernels_with_tolerances",
+                                 "test_only_the_described_runners_were_described",
+                                 "test_the_runners_own_kinds_are_described",
+                                 "test_every_tt_kernel_states_its_math_fidelity_and_formats",
+                                 "test_describe_without_arguments_has_one_line_per_key_of_every_variant")),
+    *(f"test_a_tt_registration_that_does_not_fit_the_case_ends_the_run_before_the_device[vk-{variant}]"
+      for variant in CASE_MISFITS))
 
 
 @pytest.mark.parametrize("selection", ["k", "deselect", "k-collect-only"])
@@ -1323,7 +1332,7 @@ def test_a_selection_without_a_test_of_a_missing_runner_says_so(tmp_path, select
     nothing, the section says that no collected test stands for it and that none of vk's was collected."""
     build = tmp_path / "no-build"
     selected = (["-k", "not vk"] if selection.startswith("k") else
-                [f"--deselect=tests/test_registry.py::{name}[vk]" for name in REGISTRY_BACKEND_TESTS])
+                [f"--deselect=tests/test_registry.py::{node}" for node in REGISTRY_BACKEND_TESTS])
     collect_only = selection.endswith("collect-only")
     done = pytest_session("-v", "--backends=vk", f"--build-dir={build}", f"--cases-dir={tmp_path / 'no-cases'}",
                           f"--out-dir={tmp_path / 'out'}", "tests/test_registry.py", *selected,

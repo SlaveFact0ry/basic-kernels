@@ -52,6 +52,28 @@ void print_list(const std::vector<Variant>& variants) {
   write_stdout(text);
 }
 
+// The describe command: every variant's description, or one variant's (Command::Describe, bk/driver.h).
+void print_description(const std::vector<Variant>& variants, const DescribeArgs& args, const Backend& backend) {
+  std::string text;
+  if (args.op.empty()) {
+    for (const Variant& variant : variants) {
+      for (const auto& [key, value] : backend.describe(variant)) {
+        text += variant.op + " " + variant.variant + " " + key + ": " + value + "\n";
+      }
+    }
+  } else {
+    const auto found = std::find_if(variants.begin(), variants.end(), [&args](const Variant& variant) {
+      return variant.op == args.op && variant.variant == args.variant;
+    });
+    if (found == variants.end()) {
+      throw Error("op " + quote(args.op) + " variant " + quote(args.variant) +
+                  " is not registered (see the list command)");
+    }
+    for (const auto& [key, value] : backend.describe(*found)) text += key + ": " + value + "\n";
+  }
+  write_stdout(text);
+}
+
 // Whether two paths name one directory, as Python's Path.resolve() compares them.
 bool same_directory(const std::filesystem::path& a, const std::filesystem::path& b) {
   return std::filesystem::weakly_canonical(a) == std::filesystem::weakly_canonical(b);
@@ -286,10 +308,15 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
 
 }  // namespace
 
+Description Backend::describe(const Variant&) const { throw Error("this runner has no describe command"); }
+
 int run_runner(int argc, char** argv, const Runner& runner, Backend& backend) {
   const std::string program = "bk_" + std::string(runner.backend);
-  const CliRules rules{
-      .program = program, .spec = runner.spec, .drop_barrier = runner.drop_barrier, .measure = runner.measure};
+  const CliRules rules{.program = program,
+                       .spec = runner.spec,
+                       .drop_barrier = runner.drop_barrier,
+                       .measure = runner.measure,
+                       .describe = runner.describe};
   const auto error = [&program](std::string_view message) {
     std::cerr << program << ": error: " << one_line(message) << std::endl;
   };
@@ -312,6 +339,9 @@ int run_runner(int argc, char** argv, const Runner& runner, Backend& backend) {
       }
       case Command::Run:
         return run(line.run, variants, runner, backend);
+      case Command::Describe:
+        print_description(variants, line.describe, backend);
+        return 0;
     }
     throw Error("unknown command");
   } catch (const RegistryError& registry_error) {

@@ -128,8 +128,12 @@ std::vector<Variant> variants(unsigned backend) {
 
   // The runner's own variants list fp32 and det: zeros must fail its comparison under that tolerance key, which the
   // tests look up as listed, and passthrough must equal the fp32 expected output bit for bit (CONTEXT §5, §8).
+  // passthrough_bf16 (bk_tt), which puts the values through bfloat16 device tensors, lists bf16 and det; it is
+  // reported, not judged under a tolerance key.
   const auto runner_variant = [](std::string_view op, Kind kind) {
-    return Variant{std::string(op), std::string(kind_name(kind)), kind, "fp32", true, nullptr};
+    return Variant{
+        std::string(op), std::string(kind_name(kind)), kind, kind == Kind::PassthroughBf16 ? "bf16" : "fp32", true,
+        nullptr};
   };
   std::vector<Variant> list;
   for (const Op& op : kOps) {
@@ -143,6 +147,8 @@ std::vector<Variant> variants(unsigned backend) {
                              registration});
     }
     list.push_back(runner_variant(op.name, Kind::Passthrough));
+    // bk_tt also puts the values through its bfloat16 device format (CONTEXT §5).
+    if ((backend & kTt) != 0) list.push_back(runner_variant(op.name, Kind::PassthroughBf16));
     list.push_back(runner_variant(op.name, Kind::Zeros));
     // An op without a kernel is not implemented: its stub exits 2, an xfail and not a pass (CONTEXT §1.1, §1.5).
     if (!has_kernel) list.push_back(runner_variant(op.name, Kind::Stub));

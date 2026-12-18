@@ -135,12 +135,15 @@ def test_a_path_out_of_the_case_directory_is_refused_and_changes_nothing(listed,
 
 @pytest.mark.parametrize("key", OUT_PROBLEMS)
 def test_an_unusable_out_directory_is_a_one_line_error_that_changes_nothing(listed, tmp_path, key):
+    """The error names the file of the output directory at fault, so that an error of another cause (the read-only
+    directory's comes only when the outputs are written, after the run itself) does not pass for it."""
     found = listed()
     case_dir, out = copy_case(tmp_path, *SOFTMAX), tmp_path / "out"
     OUT_PROBLEMS[key](out)
     before = snapshot(out)
     try:
-        error_line(found, run_case(found, SOFTMAX[0], "passthrough", case_dir, out))
+        line = error_line(found, run_case(found, SOFTMAX[0], "passthrough", case_dir, out))
+        assert str(out) in line, line
         assert snapshot(out) == before
     finally:
         if out.is_dir():

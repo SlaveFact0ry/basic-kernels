@@ -4,8 +4,8 @@
 // One line per op:  BK_OP(<op>, <backends>)  with <backends> some of kCuda, kVk, kTt joined by " | ".
 // Comments are whole lines starting with //; tests/test_registry.py reads this file line by line.
 //
-// Each runner registers passthrough and zeros for every op of its backend, and stub for every such op that has no
-// registered kernel (common/src/registry.cpp). Include this file with BK_OP defined.
+// Each runner registers passthrough and zeros for every op of its backend (bk_tt also passthrough_bf16), and stub for
+// every such op that has no registered kernel (common/src/registry.cpp). Include this file with BK_OP defined.
 
 BK_OP(op00_saxpy, kCuda | kVk | kTt)
 BK_OP(op01_relu_fwd, kCuda | kVk | kTt)

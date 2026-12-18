@@ -105,6 +105,13 @@
       "output": {
         "outputOnFailure": true
       }
+    },
+    {
+      "name": "tt",
+      "configurePreset": "tt",
+      "output": {
+        "outputOnFailure": true
+      }
     }
   ]
 }

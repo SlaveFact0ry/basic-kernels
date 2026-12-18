@@ -16,20 +16,50 @@ left out for it (it would compare OPS with itself); the other assertions apply t
 The C++ runners take their ops from common/include/bk/ops.def. test_ops_def_is_the_op_table reads that file and
 compares it with OPS in every session, so that an op or a backend missing from it is found also for a backend whose
 runner is not built (and in the CPU-only sessions).
+
+bk_tt also describes its variants (`describe`; tests/conftest.py's runner contract and backends/tt/op.h): the
+session's discovery reads its argument-less `describe` once and checks that it describes exactly the listed pairs
+with their kinds; the tests here check the values. The runner's own kinds have fixed descriptions
+(RUNNER_KIND_DESCRIPTIONS); every kernel states one of the four math fidelities and a format of its float32 tensors
+that the harness prepares, and `describe <op> --variant <v>` gives the same lines as the argument-less `describe`, which
+has one line per key of every variant. A copy of bk_tt with registrations made for the purpose
+(<build>/checks/bk_tt_good_registrations, backends/tt/checks/good_registrations.cpp) shows that a registration that
+does not fit a case ends the run before the device, naming the problem. These tests are bk_tt's: for another backend
+they are skipped with that reason (there `describe` is an unknown command, tests/test_runner_cli.py).
 """
 
+import math
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from ref.bf16_case import parse_description, parse_described
 from ref.case_spec import BACKENDS as CPP_BACKENDS
 from ref.case_spec import OPS
+from tests.test_fake_runner import SOFTMAX, copy_case
 from tests.tolerances import lookup
 
 SKELETON = {"passthrough", "zeros"}  # every op of every runner
 SKELETON_TT = SKELETON | {"passthrough_bf16"}
 RESERVED = {"stub", "passthrough", "passthrough_bf16", "zeros"}  # variant names of the kinds of the same name
+
+DESCRIBED = ("tt",)  # the runners with `describe` (tests/conftest.py, DESCRIBED_BACKENDS)
+MATH_FIDELITIES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")  # tt::tt_metal::MathFidelity without Invalid
+FLOAT_FORMATS = ("Float32", "Float16_b")  # the formats of float32 tensors whose inputs the harness prepares
+TENSOR_FORMATS = (*FLOAT_FORMATS, "Int32")  # a tensor's own format: Int32 for an int32 tensor
+VIEWS = ("last_two", "flat")
+# The descriptions of bk_tt's own kinds (backends/tt/runner.cpp): no compute kernel, so no math fidelity; the float32
+# tensors Float32, or Float16_b for passthrough_bf16; the default view. A stub has no device tensors.
+RUNNER_KIND_DESCRIPTIONS = {
+    "stub": {"kind": "stub"},
+    "passthrough": {"kind": "passthrough", "math_fidelity": "none", "format": "Float32", "view": "last_two"},
+    "passthrough_bf16": {"kind": "passthrough_bf16", "math_fidelity": "none", "format": "Float16_b",
+                         "view": "last_two"},
+    "zeros": {"kind": "zeros", "math_fidelity": "none", "format": "Float32", "view": "last_two"},
+}
+TIMEOUT = 60  # seconds for one `describe` or refused run; each takes well under one
 
 OPS_DEF = Path(__file__).resolve().parents[1] / "common" / "include" / "bk" / "ops.def"
 OPS_DEF_BITS = {"kCuda": "cuda", "kVk": "vk", "kTt": "tt"}  # the backend bits of ops.def (common/include/bk/registry.h)
@@ -148,3 +178,124 @@ def test_every_op_has_a_stub_or_kernels_with_tolerances(listed):
                 except KeyError as error:
                     problems.append(f"{op} {row.variant}: {error.args[0]}")
     assert not problems, "\n".join(problems)
+
+
+# ---------------------------------------------------------------------------------------------------
+# bk_tt's `describe`.
+
+
+def _described(listed):
+    """The Discovery of a runner with `describe`; a skip with the reason for any other."""
+    found = listed()
+    if found.backend not in DESCRIBED:
+        pytest.skip(f"only bk_tt describes its variants; for {found.runner.name} `describe` is an unknown command")
+    return found
+
+
+def _describe(found, *args):
+    """found's runner's `describe` with args: exit 0 and nothing on stderr; its stdout."""
+    done = subprocess.run([*found.command, "describe", *args], stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=TIMEOUT)
+    assert done.returncode == 0 and done.stderr == "", (
+        f"{' '.join(done.args)}: exit {done.returncode}\nstdout:\n{done.stdout}\nstderr:\n{done.stderr}")
+    return done.stdout
+
+
+def test_only_the_described_runners_were_described(listed):
+    """The session's discovery called `describe` for bk_tt alone and kept an entry for every listed pair."""
+    found = listed()
+    if found.backend in DESCRIBED:
+        assert found.described is not None
+        assert set(found.described) == {(row.op, row.variant) for row in found.rows}
+    else:
+        assert found.described is None
+
+
+def test_the_runners_own_kinds_are_described(listed):
+    """Each stub, passthrough, passthrough_bf16 and zeros of bk_tt has exactly its kind's description."""
+    found = _described(listed)
+    entries = {(row.op, row.variant): dict(found.described[(row.op, row.variant)]) for row in found.rows}
+    wrong = {(row.op, row.variant): entries[(row.op, row.variant)] for row in found.rows
+             if row.kind != "kernel" and entries[(row.op, row.variant)] != RUNNER_KIND_DESCRIPTIONS[row.kind]}
+    assert not wrong, f"not as RUNNER_KIND_DESCRIPTIONS: {wrong}"
+    assert {row.kind for row in found.rows if row.kind != "kernel"} == set(RUNNER_KIND_DESCRIPTIONS)
+
+
+def test_every_tt_kernel_states_its_math_fidelity_and_formats(listed):
+    """`describe <op> --variant <v>` of every kernel exits 0 with the lines of the argument-less `describe`: one of the
+    four math fidelities, a format of the float32 tensors that the harness prepares, a view, and for each tensor
+    registered a format of TENSOR_FORMATS or a padding value that is a number or an infinity."""
+    found = _described(listed)
+    kernels = [row for row in found.rows if row.kind == "kernel"]
+    if not kernels:
+        pytest.skip("bk_tt lists no kernel: no kernel's description to check (its own kinds are checked by "
+                    "test_the_runners_own_kinds_are_described)")
+    problems = []
+    for row in kernels:
+        entry = dict(found.described[(row.op, row.variant)])
+        one = parse_description(_describe(found, row.op, "--variant", row.variant))
+        if list(one.items()) != list(found.described[(row.op, row.variant)]):
+            problems.append(f"{row.op} {row.variant}: alone {one}, in the whole description {entry}")
+        if entry.get("math_fidelity") not in MATH_FIDELITIES:
+            problems.append(f"{row.op} {row.variant}: math_fidelity {entry.get('math_fidelity')!r}")
+        if entry.get("format") not in FLOAT_FORMATS:
+            problems.append(f"{row.op} {row.variant}: format {entry.get('format')!r}")
+        if entry.get("view") not in VIEWS:
+            problems.append(f"{row.op} {row.variant}: view {entry.get('view')!r}")
+        for key, value in entry.items():
+            if key.startswith("format.") and value not in TENSOR_FORMATS:
+                problems.append(f"{row.op} {row.variant}: {key} {value!r}")
+            if key.startswith("padding.") and (not re.fullmatch(r"-?(inf|[0-9][0-9.e+-]*)", value)
+                                               or math.isnan(float(value))):
+                problems.append(f"{row.op} {row.variant}: {key} {value!r}")
+    assert not problems, "\n".join(problems)
+
+
+def test_describe_without_arguments_has_one_line_per_key_of_every_variant(listed):
+    """The argument-less `describe` prints, in the order of `list`, "<op> <variant> <key>: <value>" for each key of
+    each variant's own description: as many lines as the descriptions have keys, the runner's own kinds by
+    RUNNER_KIND_DESCRIPTIONS, every kernel's and every variant of op01_relu_fwd's as `describe <op> --variant <v>`
+    prints it alone."""
+    found = _described(listed)
+    text = _describe(found)
+    assert parse_described(text) == {pair: dict(items) for pair, items in found.described.items()}
+    wanted = []
+    for row in found.rows:
+        if row.kind == "kernel" or row.op == "op01_relu_fwd":
+            entry = parse_description(_describe(found, row.op, "--variant", row.variant))
+        else:
+            entry = RUNNER_KIND_DESCRIPTIONS[row.kind]
+        if row.kind != "kernel":
+            assert entry == RUNNER_KIND_DESCRIPTIONS[row.kind], (row, entry)
+        wanted += [f"{row.op} {row.variant} {key}: {value}" for key, value in entry.items()]
+    assert text.splitlines() == wanted
+    assert len(text.splitlines()) == sum(len(dict(items)) for items in found.described.values())
+
+
+# Registrations that fit the start-up checks but not op02_softmax_ce's case
+# (backends/tt/checks/good_registrations.cpp), and what the run's error says about each.
+CASE_MISFITS = {
+    "not_a_tensor": ".formats names q, not a tensor in case model_b100",
+    "labels_as_float": ".formats gives t the format Float32, but it is int32 in case model_b100",
+    "dx_as_int32": ".formats gives dx the format Int32, but it is float32 in case model_b100",
+    "pads_an_output": ".padding names dx, not an input in case model_b100",
+    "x_padding_not_bf16": ".padding of x, 257, is not exact in Float16_b, its format in case model_b100",
+    "label_padding_not_int32": ".padding of t, 0.5, is not exact in Int32, its format in case model_b100",
+}
+
+
+@pytest.mark.parametrize("variant", CASE_MISFITS)
+def test_a_tt_registration_that_does_not_fit_the_case_ends_the_run_before_the_device(listed, tmp_path, variant):
+    """What only a case can show (backends/tt/op.h, VariantInfo) is checked when the run has read the case, before the
+    device is opened: exit 1, the variant and the problem as the last line of stderr, nothing on stdout, no --out."""
+    found = _described(listed)
+    checks = found.runner.parent.parent / "checks" / "bk_tt_good_registrations"
+    assert checks.is_file(), f"{checks} is missing: it is built with the runner (backends/tt/checks/)"
+    case_dir, out = copy_case(tmp_path, *SOFTMAX), tmp_path / "out"
+    done = subprocess.run([str(checks), "run", SOFTMAX[0], "--variant", variant, "--case", str(case_dir), "--out",
+                           str(out)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+    described = f"{' '.join(done.args)}: exit {done.returncode}\nstdout:\n{done.stdout}\nstderr:\n{done.stderr}"
+    assert done.returncode == 1 and done.stdout == "", described
+    assert done.stderr.splitlines()[-1:] and done.stderr.splitlines()[-1].startswith(
+        f"bk_tt: error: {SOFTMAX[0]} {variant}: {CASE_MISFITS[variant]}"), described
+    assert not out.exists()

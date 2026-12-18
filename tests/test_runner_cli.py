@@ -10,10 +10,12 @@ they were.
 
 The usage errors are the contract's, the same for every runner; where runners differ by design the table says so:
 --measure by bk_cuda and bk_vk only, --spec and --selftest drop-barrier by bk_vk only, and --selftest by the C++
-runners only (the fake runner has no iteration path for it to check).
+runners only (the fake runner has no iteration path for it to check). `describe` is a command of bk_tt only
+(DESCRIBE_BACKENDS): for the other runners it is an unknown command, exit 1; its usage errors exit 1 everywhere.
 
-No device: test_list_stubs_and_errors_use_no_device runs `list`, a stub, three usage and registry errors, and three
-cases that fail their checks (no manifest, a manifest that is not JSON, an input that is not an .npy file) twice,
+No device: test_list_stubs_and_errors_use_no_device runs `list`, a stub, three usage and registry errors, three
+`describe` runs (of every variant, of a stub, of an unregistered pair: exit 0, 0, 1 for bk_tt, 1 for the others) and
+three cases that fail their checks (no manifest, a manifest that is not JSON, an input that is not an .npy file) twice,
 the second time with no CUDA device visible (CUDA_VISIBLE_DEVICES empty) and the dynamic loader's log on
 (LD_DEBUG=libs, written to files): the results are the same, and no NVIDIA driver library is loaded (libcuda;
 libnvidia-*; libGLX_nvidia, the NVIDIA Vulkan driver), so neither CUDA nor Vulkan reached the GPU. A Tenstorrent
@@ -30,6 +32,7 @@ import subprocess
 
 import pytest
 
+from ref.bf16_case import parse_described
 from ref.case_spec import BACKENDS as CPP_BACKENDS
 from tests.test_fake_runner import SOFTMAX, copy_case
 
@@ -39,6 +42,7 @@ SPEC_BACKENDS = ("vk",)  # accept --spec <id>=<value>
 MEASURE_BACKENDS = ("cuda", "vk")  # accept --measure, measurement mode (common/include/bk/driver.h)
 DROP_BARRIER_BACKENDS = ("vk",)  # accept --selftest drop-barrier
 SELFTEST_BACKENDS = CPP_BACKENDS  # accept --selftest
+DESCRIBE_BACKENDS = ("tt",)  # have the describe command (tests/conftest.py, DESCRIBED_BACKENDS)
 UNREGISTERED_OP = "op99_none"
 UNREGISTERED_VARIANT = "not_registered"
 DRIVER_LIBRARY = re.compile(r"libcuda\.so|libnvidia-|libGLX_nvidia\.so")
@@ -69,6 +73,14 @@ USAGE_ERRORS = {
     "unregistered-op": ["run", UNREGISTERED_OP, "--variant", "passthrough", "--case", "{case}", "--out", "{out}"],
     "unregistered-op-stub": ["run", UNREGISTERED_OP, "--variant", "stub", "--case", "{case}", "--out", "{out}"],
     "unregistered-variant": ["run", "{op}", "--variant", UNREGISTERED_VARIANT, "--case", "{case}", "--out", "{out}"],
+    # describe: an unknown command but for bk_tt, whose describe takes nothing or <op> --variant <v>
+    "describe-op-without-variant": ["describe", "{op}"],
+    "describe-variant-without-op": ["describe", "--variant", "stub"],
+    "describe-two-ops": ["describe", "{op}", "{op}", "--variant", "stub"],
+    "describe-variant-twice": ["describe", "{op}", "--variant", "stub", "--variant", "stub"],
+    "describe-empty-variant": ["describe", "{op}", "--variant", ""],
+    "describe-option-of-run": ["describe", "{op}", "--variant", "stub", "--case", "{case}"],
+    "describe-unregistered": ["describe", UNREGISTERED_OP, "--variant", "stub"],
 }
 
 # Options that only some runners accept: an error for every other runner, even with a stub.
@@ -90,6 +102,20 @@ DEVICE_FREE_RUNS = {
     "manifest-not-json": (["run", "{op}", "--variant", "passthrough", "--case", "{bad_manifest}", "--out", "{out}"], 1),
     "input-not-npy": (["run", "{op}", "--variant", "zeros", "--case", "{bad_input}", "--out", "{out}"], 1),
 }
+
+# The describe runs of a runner that has the command, and their exit codes; for any other runner each exits 1.
+DESCRIBE_RUNS = {
+    "describe": (["describe"], 0),
+    "describe-stub": (["describe", "{op}", "--variant", "stub"], 0),
+    "describe-unregistered": (USAGE_ERRORS["describe-unregistered"], 1),
+}
+
+
+def device_free_runs(found):
+    """DEVICE_FREE_RUNS and DESCRIBE_RUNS, the latter with exit 1 for a runner without describe."""
+    describe = {name: (args, code if found.backend in DESCRIBE_BACKENDS else 1)
+                for name, (args, code) in DESCRIBE_RUNS.items()}
+    return {**DEVICE_FREE_RUNS, **describe}
 
 
 def stub_op(found):
@@ -213,6 +239,23 @@ def test_an_option_of_another_runner_exits_1(listed, tmp_path, earlier_output, o
         assert_error(found, tmp_path, done, earlier_output)
 
 
+def test_describe_is_a_command_of_bk_tt_alone(listed, tmp_path):
+    """bk_tt describes every listed variant ("<op> <variant> <key>: <value>" lines, nothing on stderr) and one variant
+    ("<key>: <value>": a stub's is its kind alone), reading and writing nothing; for any other runner `describe` is an
+    unknown command, exit 1."""
+    found = listed()
+    every = run(found, tmp_path, ["describe"])
+    one = run(found, tmp_path, ["describe", "{op}", "--variant", "stub"])
+    if found.backend not in DESCRIBE_BACKENDS:
+        assert_error(found, tmp_path, every)
+        assert_error(found, tmp_path, one)
+        return
+    assert every.returncode == 0 and every.stderr == "", describe(every)
+    assert {(row.op, row.variant) for row in found.rows} == set(parse_described(every.stdout))
+    assert (one.returncode, one.stdout, one.stderr) == (0, "kind: stub\n", ""), describe(one)
+    assert_unchanged(tmp_path, None)
+
+
 def bad_cases(found, tmp_path):
     """tmp_path/bad-manifest, whose manifest.json is not JSON, and tmp_path/bad-input, whose manifest is valid for
     a stub op but whose input file is not an .npy file."""
@@ -233,7 +276,8 @@ def test_list_stubs_and_errors_use_no_device(listed, tmp_path):
     logs.mkdir()
     without_device = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "LD_DEBUG": "libs",
                       "LD_DEBUG_OUTPUT": str(logs / "run")}  # the loader adds .<pid>
-    for name, (args, code) in DEVICE_FREE_RUNS.items():
+    runs = device_free_runs(found)
+    for name, (args, code) in runs.items():
         plain = run(found, tmp_path, args)
         assert plain.returncode == code, describe(plain)
         hidden = run(found, tmp_path, args, env=without_device)
@@ -241,7 +285,7 @@ def test_list_stubs_and_errors_use_no_device(listed, tmp_path):
             f"{name}: differs without a device:\n{describe(plain)}\n{describe(hidden)}")
         assert_unchanged(tmp_path, None)
     texts = [path.read_text(errors="replace") for path in sorted(logs.iterdir())]
-    assert len(texts) >= len(DEVICE_FREE_RUNS) and all("calling init:" in text for text in texts), (
+    assert len(texts) >= len(runs) and all("calling init:" in text for text in texts), (
         "LD_DEBUG wrote no loader log for every run: the check below would see nothing")
     loaded = sorted({line.strip() for text in texts for line in text.splitlines() if DRIVER_LIBRARY.search(line)})
     assert not loaded, "a driver library was loaded:\n" + "\n".join(loaded[:20])

@@ -168,25 +168,67 @@ std::optional<RunArgs> parse_run(const std::vector<std::string_view>& args, cons
   return run;
 }
 
+// The arguments of describe: nothing (every variant), or <op> --variant <v> in any order. Returns nullopt for -h or
+// --help.
+std::optional<DescribeArgs> parse_describe(const std::vector<std::string_view>& args) {
+  std::optional<std::string_view> op, variant;
+  for (size_t i = 0; i < args.size(); ++i) {
+    const std::string_view arg = args[i];
+    if (is_help(arg)) return std::nullopt;
+    if (is_value(arg)) {
+      if (op) throw UsageError("describe takes one op, got " + quote(*op) + " and " + quote(arg));
+      op = arg;
+      continue;
+    }
+    const size_t equals = arg.starts_with("--") ? arg.find('=') : std::string_view::npos;
+    const std::string_view name = arg.substr(0, equals);
+    if (name != "--variant") throw UsageError("unknown option " + quote(name) + " (describe takes <op> --variant <v>)");
+    if (variant) throw UsageError("--variant is given more than once");
+    if (equals != std::string_view::npos) {
+      variant = arg.substr(equals + 1);
+    } else if (i + 1 < args.size() && is_value(args[i + 1])) {
+      variant = args[++i];
+    } else {
+      throw UsageError("--variant needs a value");
+    }
+  }
+  if (!op && !variant) return DescribeArgs{};
+  if (!op) throw UsageError("describe --variant needs an op: describe <op> --variant <v>");
+  if (!variant) throw UsageError("describe " + quote(*op) + " needs --variant <v>");
+  if (op->empty()) throw UsageError("<op> is empty");
+  if (variant->empty()) throw UsageError("--variant is empty");
+  return DescribeArgs{std::string(*op), std::string(*variant)};
+}
+
+// The commands a runner takes, for the messages: "run, list or info", and describe where it has it.
+std::string commands(const CliRules& rules) {
+  return rules.describe ? "run, list, info or describe" : "run, list or info";
+}
+
 }  // namespace
 
 CommandLine parse_command_line(int argc, const char* const argv[], const CliRules& rules) {
   std::vector<std::string_view> args;
   for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
-  if (args.empty()) throw UsageError("a command is required: run, list or info");
+  if (args.empty()) throw UsageError("a command is required: " + commands(rules));
   const std::string_view command = args.front();
-  if (is_help(command)) return {Command::Help, {}};
+  if (is_help(command)) return {Command::Help, {}, {}};
   if (command == "list" || command == "info") {
-    if (args.size() == 2 && is_help(args[1])) return {Command::Help, {}};
+    if (args.size() == 2 && is_help(args[1])) return {Command::Help, {}, {}};
     if (args.size() > 1) throw UsageError(std::string(command) + " takes no arguments, got " + quote(args[1]));
-    return {command == "list" ? Command::List : Command::Info, {}};
+    return {command == "list" ? Command::List : Command::Info, {}, {}};
   }
   if (command == "run") {
     const std::optional<RunArgs> run = parse_run({args.begin() + 1, args.end()}, rules);
-    if (!run) return {Command::Help, {}};
-    return {Command::Run, *run};
+    if (!run) return {Command::Help, {}, {}};
+    return {Command::Run, *run, {}};
   }
-  throw UsageError("unknown command " + quote(command) + " (run, list or info)");
+  if (command == "describe" && rules.describe) {
+    const std::optional<DescribeArgs> describe = parse_describe({args.begin() + 1, args.end()});
+    if (!describe) return {Command::Help, {}, {}};
+    return {Command::Describe, {}, *describe};
+  }
+  throw UsageError("unknown command " + quote(command) + " (" + commands(rules) + ")");
 }
 
 std::string usage(const CliRules& rules, bool details) {
@@ -196,14 +238,22 @@ std::string usage(const CliRules& rules, bool details) {
                      "    [--warmup N] [--iters N]" + (rules.measure ? " [--measure]" : "") +
                      (rules.spec ? " [--spec <id>=<value> ...]" : "") +
                      (rules.drop_barrier ? " [--selftest skip-op|drop-barrier]\n" : " [--selftest skip-op]\n") +
-                     "       " + program + " list\n" + "       " + program + " info\n";
+                     "       " + program + " list\n" + "       " + program + " info\n" +
+                     (rules.describe ? "       " + program + " describe [<op> --variant <v>]\n" : "");
   if (!details) return text;
   text +=
       "\n"
       "commands:\n"
       "  run   run one variant of an op on one case; writes <out_dir>/<name>.npy per output, then timing.json\n"
       "  list  print the registered variants, one line each: op variant kind precision determinism, sorted\n"
-      "  info  print device facts as key: value lines\n"
+      "  info  print device facts as key: value lines\n";
+  if (rules.describe) {
+    text +=
+        "  describe\n"
+        "        print what the registrations say about the device tensors, without a device: for every variant\n"
+        "        in the order of list, one '<op> <variant> <key>: <value>' line per key; for one, '<key>: <value>'\n";
+  }
+  text +=
       "\n"
       "options of run:\n"
       "  --warmup N          untimed iterations before the timed ones (default 10, at least 0)\n"

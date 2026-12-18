@@ -1,0 +1,145 @@
+# bk_tt, the Tenstorrent runner, on the TT-Metalium build that cmake/BkTTMetalium.cmake found. It is two programs:
+# - <build>/bin/bk_tt, the launcher (launcher.cpp): no TT library, no host file; it sets the TT runtime's
+#   environment (op.h) and executes the real runner, since the TT library reads part of that environment while it
+#   loads, before main();
+# - <build>/libexec/bk_tt_runner, the real runner (runner.cpp, op.cpp, the per-op host files), which links
+#   TT::Metalium and refuses to start without the launcher.
+# Every program here that loads the TT library is started through a launcher of its own, built from launcher.cpp
+# (bk_tt_add_launcher).
+#
+# The per-op host files: every <name>.cpp directly in host/ (CONTEXT §3) is a direct source of the real runner, since a
+# registration in a library would be dropped by the linker (common/CMakeLists.txt). host/ is searched again at every
+# build (CONFIGURE_DEPENDS), so adding a per-op file needs no change here, and the runner builds while it is empty.
+# Any other source file there (another extension, or in a subdirectory) would not be built, and its registrations would
+# be missing from `list` without a word, so it stops the configure step, also when it is added after the first
+# configure. Headers are not compiled on their own and may be anywhere. The TT kernels (kernels/dataflow/,
+# kernels/compute/) are not built here: the TT runtime compiles them when a run builds its programs, from
+# BK_TT_KERNEL_DIR.
+file(GLOB_RECURSE _bk_tt_seam_files CONFIGURE_DEPENDS LIST_DIRECTORIES false
+  RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+  "${CMAKE_CURRENT_SOURCE_DIR}/host/*")
+set(_bk_tt_op_files "")
+set(_bk_tt_unbuilt "")
+foreach(_file IN LISTS _bk_tt_seam_files)
+  get_filename_component(_extension "${_file}" LAST_EXT)
+  string(TOLOWER "${_extension}" _extension)
+  if(_file MATCHES "^host/[^/]+\\.cpp$")
+    list(APPEND _bk_tt_op_files "${CMAKE_CURRENT_SOURCE_DIR}/${_file}")
+  elseif(_extension MATCHES "^\\.(cpp|cc|cxx|c|cu)$")
+    list(APPEND _bk_tt_unbuilt "backends/tt/${_file}")
+  endif()
+endforeach()
+if(_bk_tt_unbuilt)
+  list(JOIN _bk_tt_unbuilt "\n  " _bk_tt_unbuilt_text)
+  message(FATAL_ERROR
+    "The TT runner would not build these source files, so their registrations would be missing:\n"
+    "  ${_bk_tt_unbuilt_text}\n"
+    "It compiles every <name>.cpp directly in backends/tt/host/ (CONTEXT §3: one file per variant, named "
+    "op<nn>_<name>_<variant>). Rename or move them; headers (.h, .hpp) may stay anywhere.")
+endif()
+
+set(_bk_tt_libexec "${CMAKE_BINARY_DIR}/libexec")
+set(_bk_tt_checks "${CMAKE_BINARY_DIR}/checks")
+
+# The real runner's own code (runner.cpp, op.cpp behind op.h), compiled once for bk_tt_runner and for the copies of it
+# that the checks below build.
+add_library(bk_tt_runner_objects OBJECT runner.cpp op.cpp)
+target_include_directories(bk_tt_runner_objects PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(bk_tt_runner_objects PUBLIC bk_common TT::Metalium)
+target_compile_definitions(bk_tt_runner_objects PUBLIC "BK_TT_KERNEL_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/kernels\"")
+target_compile_options(bk_tt_runner_objects PRIVATE -Wall -Wextra)
+
+add_executable(bk_tt_runner ${_bk_tt_op_files})
+target_link_libraries(bk_tt_runner PRIVATE bk_tt_runner_objects)
+set_target_properties(bk_tt_runner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_bk_tt_libexec}")
+
+# bk_tt_add_launcher(<name> <runner target> <output directory> [ROOT <directory>]): a launcher (launcher.cpp) that
+# executes <runner target>, with the TT-Metalium checkout ROOT (default BK_TT_ROOT_DEFAULT) as the runtime's root.
+function(bk_tt_add_launcher name runner directory)
+  cmake_parse_arguments(PARSE_ARGV 3 _arg "" "ROOT" "")
+  if(NOT DEFINED _arg_ROOT)
+    set(_arg_ROOT "${BK_TT_ROOT_DEFAULT}")
+  endif()
+  add_executable(${name} "${PROJECT_SOURCE_DIR}/backends/tt/launcher.cpp")
+  target_compile_definitions(${name} PRIVATE
+    "BK_TT_RUNNER=\"$<TARGET_FILE:${runner}>\""
+    "BK_TT_ROOT_DEFAULT=\"${_arg_ROOT}\""
+    "BK_TT_CACHE_DIR=\"${BK_TT_CACHE_DIR}\""
+    "BK_TT_RUNTIME_DIR=\"${BK_TT_RUNTIME_DIR}\"")
+  target_compile_options(${name} PRIVATE -Wall -Wextra)
+  add_dependencies(${name} ${runner})
+  set_target_properties(${name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${directory}")
+endfunction()
+
+bk_tt_add_launcher(bk_tt bk_tt_runner "${CMAKE_BINARY_DIR}/bin")
+
+# The checks, after a build: `ctest --test-dir <build>`. They use no device: list and describe read the registrations
+# only, and the launcher's checks run a probe in place of the runner.
+#
+# The registry's start-up checks: a copy of the runner with registrations it must refuse (checks/bad_registrations.cpp)
+# exits 1, and bk_tt itself starts and lists.
+add_executable(bk_tt_bad_registrations_runner checks/bad_registrations.cpp)
+target_link_libraries(bk_tt_bad_registrations_runner PRIVATE bk_tt_runner_objects)
+set_target_properties(bk_tt_bad_registrations_runner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_bk_tt_libexec}")
+bk_tt_add_launcher(bk_tt_bad_registrations bk_tt_bad_registrations_runner "${_bk_tt_checks}")
+add_test(NAME bk_tt_bad_registrations
+  COMMAND "${CMAKE_COMMAND}" -D "RUNNER=$<TARGET_FILE:bk_tt_bad_registrations>"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/bad_registrations.cmake")
+add_test(NAME bk_tt_list COMMAND bk_tt list)
+
+# The TT fields of registrations the runner must accept (checks/good_registrations.cpp), as describe prints them, in
+# another copy of the runner; tests/test_registry.py also runs its kernels on a case, which the registrations do not
+# fit on purpose, for the checks a run makes before the device.
+add_executable(bk_tt_good_registrations_runner checks/good_registrations.cpp)
+target_link_libraries(bk_tt_good_registrations_runner PRIVATE bk_tt_runner_objects)
+# A VariantInfo written with designated initializers leaves the fields it omits at their defaults, as a host file's
+# does (op.h); clang's -Wextra would name every omitted field.
+target_compile_options(bk_tt_good_registrations_runner PRIVATE -Wall -Wextra -Wno-missing-designated-field-initializers)
+set_target_properties(bk_tt_good_registrations_runner PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_bk_tt_libexec}")
+bk_tt_add_launcher(bk_tt_good_registrations bk_tt_good_registrations_runner "${_bk_tt_checks}")
+add_test(NAME bk_tt_good_registrations
+  COMMAND "${CMAKE_COMMAND}" -D "RUNNER=$<TARGET_FILE:bk_tt_good_registrations>"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/good_registrations.cmake")
+
+# A registration whose variant is not a name (checks/bad_variant_name.cpp) must fail to compile with one error that
+# states the rule. Not part of the build: the test builds it and expects that failure.
+add_library(bk_tt_bad_variant_name OBJECT EXCLUDE_FROM_ALL checks/bad_variant_name.cpp)
+target_link_libraries(bk_tt_bad_variant_name PRIVATE bk_tt_runner_objects)
+add_test(NAME bk_tt_bad_variant_name
+  COMMAND "${CMAKE_COMMAND}" -D "BUILD_DIR=${CMAKE_BINARY_DIR}" -D TARGET=bk_tt_bad_variant_name
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/bad_variant_name.cmake")
+
+# The launcher's environment and refusals, on launchers whose runner is a probe that prints what it was given
+# (checks/env_probe.cpp) and loads no TT library, so that no refusal is ever tested with a runner that could use the
+# card: one launcher with the configured checkout as its root, one with a root that has no runtime/sfpi.
+add_executable(bk_tt_env_probe checks/env_probe.cpp)
+target_include_directories(bk_tt_env_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_options(bk_tt_env_probe PRIVATE -Wall -Wextra)
+set_target_properties(bk_tt_env_probe PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${_bk_tt_libexec}")
+bk_tt_add_launcher(bk_tt_launch_probe bk_tt_env_probe "${_bk_tt_checks}")
+set(_bk_tt_root_without_sfpi "${CMAKE_CURRENT_BINARY_DIR}/root_without_sfpi")
+file(MAKE_DIRECTORY "${_bk_tt_root_without_sfpi}/runtime")
+bk_tt_add_launcher(bk_tt_launch_without_sfpi bk_tt_env_probe "${_bk_tt_checks}" ROOT "${_bk_tt_root_without_sfpi}")
+
+# What the launcher sets, for run and for the other commands (checks/launch_environment.cmake).
+add_test(NAME bk_tt_launch_environment
+  COMMAND "${CMAKE_COMMAND}" -D "LAUNCHER=$<TARGET_FILE:bk_tt_launch_probe>" -D "ROOT=${BK_TT_ROOT_DEFAULT}"
+          -D "CACHE_DIR=${BK_TT_CACHE_DIR}" -D "RUNTIME_DIR=${BK_TT_RUNTIME_DIR}"
+          -D "SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/launch_scratch"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/launch_environment.cmake")
+
+# What it refuses (checks/launch_refused.cmake): exit 1 with the reason, the probe never started.
+add_test(NAME bk_tt_launch_refuses_tdp_limit
+  COMMAND "${CMAKE_COMMAND}" -D "LAUNCHER=$<TARGET_FILE:bk_tt_launch_probe>" -D "SET=TT_METAL_TDP_LIMIT_WATTS=300"
+          -D "SAYS=TT_METAL_TDP_LIMIT_WATTS is set" -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/launch_refused.cmake")
+add_test(NAME bk_tt_launch_refuses_an_empty_tdp_limit
+  COMMAND "${CMAKE_COMMAND}" -D "LAUNCHER=$<TARGET_FILE:bk_tt_launch_probe>" -D "SET=TT_METAL_TDP_LIMIT_WATTS="
+          -D "SAYS=TT_METAL_TDP_LIMIT_WATTS is set" -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/launch_refused.cmake")
+add_test(NAME bk_tt_launch_refuses_another_root
+  COMMAND "${CMAKE_COMMAND}" -D "LAUNCHER=$<TARGET_FILE:bk_tt_launch_probe>"
+          -D "SET=TT_METAL_RUNTIME_ROOT=${_bk_tt_root_without_sfpi}"
+          -D "SAYS=TT_METAL_RUNTIME_ROOT is '.*', not the TT-Metalium checkout"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/launch_refused.cmake")
+add_test(NAME bk_tt_launch_refuses_a_root_without_sfpi
+  COMMAND "${CMAKE_COMMAND}" -D "LAUNCHER=$<TARGET_FILE:bk_tt_launch_without_sfpi>" -D "SAYS=has no runtime/sfpi"
+          -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/launch_refused.cmake")

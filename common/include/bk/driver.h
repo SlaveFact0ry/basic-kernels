@@ -7,7 +7,9 @@
 #include <cstddef>
 #include <memory>
 #include <ostream>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "bk/case.h"
@@ -29,7 +31,12 @@ struct Runner {
   bool spec = false;              // accepts --spec and writes "spec" in timing.json (bk_vk only)
   bool drop_barrier = false;      // accepts --selftest drop-barrier (bk_vk only)
   bool measure = false;           // accepts --measure, measurement mode (bk_cuda and bk_vk)
+  bool describe = false;          // has the describe command (Backend::describe; bk_tt only)
 };
+
+// What `describe` prints of one variant: (key, value) pairs in the order printed. A key is letters, digits, _ and .;
+// a value is not empty, neither starts nor ends with a space and holds no line break.
+using Description = std::vector<std::pair<std::string, std::string>>;
 
 // The device side of one run on the iteration path: a kernel, or any kind but stub under --selftest skip-op. The
 // backend opens it with the device and the buffers of the run (one per input and per output, each zero-filled when
@@ -105,15 +112,20 @@ class Iterations {
   virtual std::vector<ShaderSpec> specialization() const { return {}; }
 };
 
-// The device side of a runner. Each call opens the device and closes it again before it returns (open_iterations:
-// when the object it returns is destroyed), on every path, errors included; the driver calls none of them for list,
-// a stub, a usage error or a case that fails its checks.
+// The device side of a runner. Each call but describe opens the device and closes it again before it returns
+// (open_iterations: when the object it returns is destroyed), on every path, errors included; the driver calls none
+// of them for list, a stub, a usage error or a case that fails its checks, and for describe only describe.
 class Backend {
  public:
   virtual ~Backend() = default;
 
   // The info command: device facts as "key: value" lines, keys of lowercase letters, digits and _.
   virtual void info(std::ostream& out) = 0;
+
+  // The describe command (a runner with Runner::describe): what the registration of variant says about its device
+  // tensors, read from the registration alone; it opens no device and reads no case. Never called for a runner
+  // without the command.
+  virtual Description describe(const Variant& variant) const;
 
   // A run of passthrough or zeros, the kinds without an op body, which prove the buffer path before any kernel:
   // one device buffer per input and per output, each zero-filled when allocated, an in-place output sharing its
@@ -139,6 +151,10 @@ class Backend {
 // variant), a case that fails its checks, a device or file error, a check after a launch that fails: a changed
 // guard, or a deterministic kernel's output that differs between launches; an input changed at the end of the run),
 // with "<runner>: error: <reason>" as the last line of stderr.
+//
+// describe (Runner::describe) prints Backend::describe of every variant, in the order of list, as one
+// "<op> <variant> <key>: <value>" line per key; with <op> --variant <v>, that variant's as "<key>: <value>" lines
+// (an unregistered pair is an error, exit 1). Like list, it opens no device.
 //
 // The checks after every launch of a kernel run, warm-up launches included, outside the device timer and the host
 // wall clock (launch_checks.h): every guard (bk/guard.h), then every output downloaded. The output of a kernel

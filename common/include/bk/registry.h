@@ -77,7 +77,8 @@ class RegistryError : public std::runtime_error {
 };
 
 // The variants of the runner of one backend (kCuda, kVk or kTt), sorted by op and variant: for each op of ops.def
-// that runs on the backend, its registered kernels, passthrough, zeros, and stub when it has no kernel. Throws
+// that runs on the backend, its registered kernels, passthrough, passthrough_bf16 (kTt only), zeros, and stub when it
+// has no kernel. Throws
 // RegistryError, naming every problem, when a registration names an op that is not one of the backend's ops in
 // ops.def, uses a reserved variant name, repeats an (op, variant) pair, lacks a valid precision or determinism, or
 // has an incomplete entry (Registration::entry_problem).

@@ -41,6 +41,56 @@ buffers are bound from the tensor's first element to the end of the guard region
 driver 580.196.11 it is dropped), and `length()` of a runtime array counts the guard too, so element counts come
 from push constants.
 
+The `tt` preset reads a TT-Metalium checkout and its build that other projects share, and never builds or changes
+them: configure takes the checkout from `TT_METAL_HOME` (kept in the cache as `BK_TT_METAL_HOME`), links its `build/`
+(`BK_TT_METAL_BUILD_DIR`), and stops unless the checkout is at the commit the harness is checked against
+(`BK_TT_METAL_COMMIT`). `build/tt/bin/bk_tt` is a small launcher that links no TT library; it executes the real runner
+`build/tt/libexec/bk_tt_runner` (which refuses to start without it) after setting the TT runtime's environment, since
+the TT library reads part of it while it loads. It sets these for every command, overwriting a value already there:
+
+| Variable | Value |
+| --- | --- |
+| `TRACY_ONLY_LOCALHOST`, `TRACY_NO_SYS_TRACE` | `1`: the TT library's profiler client listens on the loopback only and does not sample the process |
+| `TT_METAL_CACHE` | `build/tt/tt-cache` (the kernels the runtime compiles) |
+| `TT_METAL_INSPECTOR`, `TT_METAL_INSPECTOR_RPC` | `0`: no inspector files, no inspector server |
+| `TMPDIR` | `out/bk_tt_runtime/tmp` |
+| `TT_METAL_PROFILER_DIR`, `TT_METAL_LOGS_PATH` | `run`: `<out>/tt_profiler` and `<out>/tt_profiler/logs`; other commands: `out/bk_tt_runtime/profiler` and `.../logs` |
+| `TT_METAL_RUNTIME_ROOT` | the configured checkout, when it is not set |
+
+It refuses to start, before any TT library is loaded, when `TT_METAL_TDP_LIMIT_WATTS` is set (with it the runtime
+changes the card's power limit until the chip is reset), when `TT_METAL_RUNTIME_ROOT` names another directory than the
+configured checkout, and when the checkout has no `runtime/sfpi`. `bk_tt describe [<op> --variant <v>]` prints what a
+variant's registration says about its device tensors (math fidelity, formats, view, padding values:
+`backends/tt/op.h`), without the device; the tests read the formats from it. `bk_tt` does not open the device yet:
+`info` and every run but a stub's exit 1. After a build, `ctest --preset tt` runs its start-up checks of the registry
+and the launcher's checks, without the device.
+
+A TT kernel variant is registered in its host file (`backends/tt/op.h` has the details):
+
+```cpp
+BK_REGISTER_TT(op02_softmax_ce, rowmax, build,
+               {.precision = "bf16", .deterministic = true, .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
+                .format = tt::DataFormat::Float16_b, .formats = {{"t", tt::DataFormat::Int32}},
+                .view = bk::tt::View::LastTwo, .padding = {{"x", -INFINITY}}});
+```
+
+| Field | Meaning | Default |
+| --- | --- | --- |
+| `.precision`, `.deterministic` | the tolerance key, as for the other backends | required |
+| `.math_fidelity` | `LoFi`, `HiFi2`, `HiFi3` or `HiFi4`, passed to the compute kernels' `ComputeConfig` | required (never `ComputeConfig`'s own default) |
+| `.format` | the device format of the float32 tensors: `Float32` or `Float16_b` (the harness rounds `Float16_b` inputs to bfloat16 and recomputes the reference from them) | required |
+| `.formats` | a tensor's own format: `Float32` or `Float16_b`, `Int32` for an int32 tensor | none; an int32 tensor is `Int32` |
+| `.view` | how a tensor is cut into 32x32 tiles: `LastTwo` (a batch of matrices, its last two dimensions) or `Flat` (one matrix, the leading dimensions folded into the rows) | `LastTwo` |
+| `.padding` | the value of a tensor's padding elements, exact in its format (`-inf` and `inf` included, NaN not) | 0 |
+
+With `LastTwo` a (B, 30, 24, 24) tensor takes one tile per (n, c) plane, padded from 24 x 24 to 32 x 32 (3000 tiles for
+B = 100); with `Flat` it is the matrix (B·720, 24) padded to 32 columns, so a tile holds 32 consecutive image rows and
+planes share tiles (2250 tiles). A padding value matters where a kernel reads the padding: a row maximum over
+op02_softmax_ce's x (B, 10) reads 22 padding columns per row, which must be `-inf`, not 0, for rows of negative
+logits. A registration that breaks these rules stops the runner at start-up (exit 1, one line per registration);
+what needs a case (a tensor the case lacks, a format that does not fit its dtype, a padding name that is not an input)
+ends a run before the device.
+
 A timed run of `bk_cuda` or `bk_vk` records the card's state in `timing.json` (`power_state`, read through NVML,
 which the driver provides; `common/include/bk/power_state.h`): the pstate and the memory and SM clocks of the sample
 before the first timed launch and of the one after the last, the lowest and highest clocks over all of them, and
@@ -105,7 +155,7 @@ basic-kernels/
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
-│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, runner.cpp}  # -> bk_tt
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, launcher.cpp, runner.cpp}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
 ├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
 ├── notes/                    # per-op logs
