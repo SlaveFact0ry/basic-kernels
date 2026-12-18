@@ -10,6 +10,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -68,6 +69,31 @@ double median(std::vector<double> values) {
   return values.size() % 2 == 1 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
 }
 
+// PROVISIONAL. The longest lead-in before the first timed launch (driver.h). Basis, driver 580.196.11: with bk_vk's
+// work between launches (backends/vulkan/busy.h) NVML reported the reference memory clock after 2.6 to 4.0 s from P3
+// or P8 (op00_saxpy n1x and n4x; once not within 6 s), its refresh of about 0.5 s included.
+constexpr std::chrono::seconds kLeadInTimeout{6};
+
+// The lead-in (driver.h): stretches of the backend's work between launches until NVML reports at least
+// kMinMemClockRatio of the card's maximum memory clock, or kLeadInTimeout. Nothing when the state cannot be read or
+// the backend has no such work: then nothing is done before the first timed launch, not even waiting (bk_cuda: a wait
+// of up to 1 s there moved op00_saxpy n1x from 0.0143 to 0.0163 ms, out of the state its first launches run in).
+// Returns its length in milliseconds.
+double lead_in(Iterations& device, PowerReader& power) {
+  const auto start = std::chrono::steady_clock::now();
+  const auto length = [&start] {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  };
+  if (!power.max_mem_clock_mhz()) return 0;
+  while (std::chrono::steady_clock::now() - start < kLeadInTimeout) {
+    const std::optional<PowerSample> now = power.sample();
+    if (!now || comparable(now->mem_clock_mhz, *power.max_mem_clock_mhz(), kMinMemClockRatio)) break;
+    if (!device.start_busy(true)) return 0;
+    device.finish_busy();
+  }
+  return length();
+}
+
 // The iteration path: prepare once, then --warmup untimed and --iters timed iterations, each a reset (restore and
 // poison, outside the timer), the op body (inside it) and the checks after the launch (outside it, and outside the
 // host wall clock: LaunchChecks). The device timer times the op body alone, and the host wall clock the same span
@@ -82,29 +108,60 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
   if (device->prepare() == Status::NotImplemented) return std::nullopt;
   const bool skip_op = args.selftest == Selftest::SkipOp;
   LaunchChecks checks(case_, variant);
+  // The card's state before the first timed launch and after each one (driver.h); a skip-op run times nothing.
+  std::optional<PowerReader> power;
+  if (!skip_op) power.emplace(device->device_uuid());
+  std::vector<PowerSample> samples;
+  double lead_in_ms = 0;
+  const auto sample = [&] {
+    if (const std::optional<PowerSample> now = power->sample()) samples.push_back(*now);
+  };
   std::vector<double> wall_ms;
   const int64_t count = int64_t{args.warmup} + args.iters;
   for (int64_t i = 0; i < count; ++i) {
+    device->finish_busy();  // nothing of the work between launches runs at the reset or in the timed interval
     device->reset();
     if (skip_op) continue;
+    if (i == args.warmup) {
+      lead_in_ms = lead_in(*device, *power);
+      sample();  // before the first timed launch
+    }
     const auto start = std::chrono::steady_clock::now();
     const Status status = device->body();
     const auto stop = std::chrono::steady_clock::now();
     if (status == Status::NotImplemented) return std::nullopt;
     if (i >= args.warmup) {
+      sample();  // after this timed launch
       timing.iters_ms.push_back(device->device_ms());
       wall_ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
     }
+    if (i + 1 < count) device->start_busy(false);  // while the host checks this launch
     checks.after_launch(*device, i + 1);
   }
+  device->finish_busy();
   if (skip_op) {
     checks.after_reset(*device);
     checks.check_inputs(*device, inputs, "after the last reset (--selftest skip-op runs no launch)");
   } else {
     checks.check_inputs(*device, inputs, "after launch " + std::to_string(count) + ", the last");
+    // When no sample of the timed launches counts (a run shorter than kNvmlRefresh after the reader opened), one
+    // more once it can: after the last launch and its checks, so that the wait changes nothing that was timed.
+    const size_t timed = static_cast<size_t>(args.iters) + 1;
+    double settle_ms = 0;
+    if (samples.size() == timed &&
+        std::none_of(samples.begin(), samples.end(), [](const PowerSample& s) { return s.counts; })) {
+      const auto start = std::chrono::steady_clock::now();
+      std::this_thread::sleep_until(power->counts_from());
+      sample();
+      settle_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
     timing.timer = runner.device_timer;
     timing.median_ms = median(timing.iters_ms);
     timing.host_wall_ms = median(wall_ms);
+    timing.power =
+        power_record(samples, timed, power->max_mem_clock_mhz(), power->max_core_clock_mhz(), power->reason());
+    timing.power->lead_in_ms = lead_in_ms;
+    timing.power->settle_ms = settle_ms;
   }
   device->close();
   if (runner.spec) timing.spec = device->specialization();

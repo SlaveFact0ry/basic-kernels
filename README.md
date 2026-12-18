@@ -41,6 +41,15 @@ buffers are bound from the tensor's first element to the end of the guard region
 driver 580.196.11 it is dropped), and `length()` of a runtime array counts the guard too, so element counts come
 from push constants.
 
+A timed run of `bk_cuda` or `bk_vk` records the card's state in `timing.json` (`power_state`: the pstate and the
+memory and SM clocks before the first timed launch and after each, read through NVML, which the driver provides;
+`common/include/bk/power_state.h`) and `comparable`: true when the memory clock of every sample that counts (those
+taken a second or more after the reader opened, when NVML's reading can no longer be from before the run) was at
+least 0.97 of the card's maximum, the state a CUDA process sits in. It qualifies the times; no test verdict depends
+on it, and `scripts/timer_check.py` shows it with each figure. Between its launches, and in a lead-in of up to 6 s
+before the first timed one, `bk_vk` keeps the card busy with work of its own outside the timed interval, so that it
+measures at that state too (`backends/vulkan/op.h`); a timed `bk_vk` run therefore takes a few seconds longer.
+
 ## CPU-only checks
 
 ```bash

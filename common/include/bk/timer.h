@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+#include "bk/power_state.h"
+
 namespace bk {
 
 // The specialization constants that one shader's pipeline was created with (bk_vk, --spec): each id with its value
@@ -35,6 +37,9 @@ struct Timing {
   // the object "spec", {"<shader>": {"<id>": <value>, ...}, ...}; {} for a run that created no pipeline. Unset for
   // the other runners, whose timing.json has no "spec".
   std::optional<std::vector<ShaderSpec>> spec;
+  // bk_cuda and bk_vk, a timed run only: the card's state before the first timed launch and after each one, written
+  // as "power_state" with "comparable" next to it (bk/power_state.h). Unset for a run that times nothing.
+  std::optional<PowerRecord> power;
 };
 
 // Writes timing as JSON to path; a time that is not finite is an Error.

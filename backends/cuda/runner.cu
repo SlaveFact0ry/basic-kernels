@@ -2,6 +2,7 @@
 // case files, the iteration rules and the exit codes; this file is the CUDA backend. The per-op host files (host/)
 // and kernels (kernels/) are sources of this executable as well (backends/cuda/CMakeLists.txt).
 #include <array>
+#include <cstring>
 #include <memory>
 
 #include "bk/driver.h"
@@ -79,6 +80,15 @@ class Context final : public OpCtx {
   // The scratch buffers by name, each owned by buffers_.
   std::vector<std::pair<std::string, GuardedBuffer*>> scratch_;
 };
+
+// The UUID of device 0, the device of the command (Device), as NVML knows it (bk/power_state.h).
+DeviceUuid cuda_uuid() {
+  cudaDeviceProp properties{};
+  check(cudaGetDeviceProperties(&properties, 0), "cudaGetDeviceProperties");
+  DeviceUuid uuid{};
+  std::memcpy(uuid.data(), properties.uuid.bytes, uuid.size());
+  return uuid;
+}
 
 // The iteration path of bk_cuda (bk::Iterations): restore and poison with asynchronous copies and fills on the
 // default stream, then a stream synchronisation, all outside the timer; the op body between two events recorded
@@ -166,6 +176,8 @@ class CudaIterations final : public Iterations {
     buffers_.input(case_.inputs().at(index).name).download(bytes);
   }
 
+  std::optional<DeviceUuid> device_uuid() override { return cuda_uuid(); }
+
  private:
   // run(), with an Error it throws prefixed by "<op> <variant>: ".
   template <typename Run>
@@ -228,6 +240,7 @@ class CudaBackend final : public Backend {
         << "l2_cache_bytes: " << properties.l2CacheSize << "\n"
         << "memory_bus_width_bits: " << properties.memoryBusWidth << "\n"
         << "total_global_memory_bytes: " << properties.totalGlobalMem << "\n";
+    print_power_info(out, cuda_uuid());
   }
 
   std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,

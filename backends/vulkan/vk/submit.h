@@ -32,7 +32,9 @@ struct Submission {
 
 class Submitter {
  public:
+  // Submits to queue, the context's compute queue unless another of its queues is given (busy.h).
   explicit Submitter(const Context& context);
+  Submitter(const Context& context, const ::vk::raii::Queue& queue);
 
   // Waits for every submission that was not waited for, so that no command buffer or buffer of the caller is freed
   // while the device still runs it.
@@ -45,13 +47,17 @@ class Submitter {
   // the submission is waited for.
   Cmd& begin();
 
-  // Ends the recording of cmd, begun by begin(), and submits it to the compute queue with a fence of its own.
+  // Ends the recording of cmd, begun by begin(), and submits it to the queue with a fence of its own.
   Submission submit(Cmd& cmd);
 
   // Waits until the device has finished the submission, then frees its command buffer and keeps its fence for a later
   // submission. The fence is polled for up to kPoll (500 us), then waited for blocking. A submission that was already
   // waited for, or that is not this Submitter's, is a bk::Error.
   void wait(Submission submission);
+
+  // Whether the device has finished the submission (its fence is signalled), without waiting; true for a submission
+  // already waited for.
+  bool finished(Submission submission) const;
 
   // The command buffers begun and not submitted, and the submissions not waited for.
   size_t recording() const;
@@ -86,6 +92,7 @@ class Submitter {
   static constexpr std::chrono::microseconds kPoll{500};
 
   const Context& context_;
+  const ::vk::raii::Queue& queue_;
   ::vk::raii::CommandPool pool_ = nullptr;
   std::vector<::vk::raii::Fence> free_fences_;  // signalled once, waited for, not yet reset
   std::list<Entry> entries_;                    // a list: an entry stays where it is while others come and go

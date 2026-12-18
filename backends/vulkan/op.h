@@ -126,6 +126,14 @@ class OpCtx {
 // submissions that run at once on the device are counted both. The host wall-clock time (host_wall_ms) is that of the
 // whole call, from just before it to its return, waits included.
 //
+// What else runs on the card. Between the launches of a timed run the runner keeps the card busy with work of its own
+// (backends/vulkan/busy.h): copies of private buffers, on a second queue, while the host checks the launch; and before
+// the first timed launch a lead-in of the same work until the card's memory clock is that of the reference state (up
+// to 6 s; common/include/bk/driver.h). Without it the card sits at a lower state between bk_vk's short submissions and
+// a memory-bound op runs about 1.9 times slower than under CUDA. That work has finished before the runner submits the
+// reset and the op body: none of it is in the timed interval or on the device while the op runs, and it touches no
+// buffer of the op. timing.json's "power_state" and "comparable" record the state the run's launches saw.
+//
 // The rules. Every submission must be waited for before run returns, and every command buffer begun must be
 // submitted: exit 1 otherwise (the runner reads the timestamps after run returns). At most 64 command buffers per
 // call (the query pool's size): exit 1 for one more. Allocation (alloc, pipeline, descriptor_set) belongs in the

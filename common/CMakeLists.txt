@@ -29,9 +29,31 @@ add_library(bk_common STATIC
   src/json.cpp
   src/launch_checks.cpp
   src/npy_io.cpp
+  src/power_state.cpp
   src/registry.cpp
   src/tensor.cpp
   src/timer.cpp)
 target_include_directories(bk_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(bk_common PRIVATE bk_cnpy)
+target_link_libraries(bk_common PRIVATE bk_cnpy ${CMAKE_DL_LIBS})
 target_compile_options(bk_common PRIVATE -Wall -Wextra)
+
+# The card's performance state (bk/power_state.h): nvml.h, the header the CUDA toolkit ships, declares the NVML
+# functions the reader calls; the library itself, libnvidia-ml.so.1, comes with the driver and is loaded at run time,
+# so a runner without it still runs (and records why the state is missing). Without the header the runners read no
+# state, and their timing.json says so.
+find_package(CUDAToolkit QUIET)
+find_path(BK_NVML_INCLUDE_DIR nvml.h HINTS ${CUDAToolkit_INCLUDE_DIRS})
+if(BK_NVML_INCLUDE_DIR)
+  message(STATUS "nvml.h for the card's performance state: ${BK_NVML_INCLUDE_DIR}")
+  target_include_directories(bk_common SYSTEM PRIVATE "${BK_NVML_INCLUDE_DIR}")
+  target_compile_definitions(bk_common PRIVATE BK_NVML_H)
+else()
+  message(STATUS "nvml.h not found (it comes with the CUDA toolkit): the runners will not read the card's state")
+endif()
+
+# The record of the card's state (bk/power_state.h, power_record) on samples chosen here, without a device.
+add_executable(bk_power_record checks/power_record.cpp)
+target_link_libraries(bk_power_record PRIVATE bk_common)
+target_compile_options(bk_power_record PRIVATE -Wall -Wextra)
+set_target_properties(bk_power_record PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/checks")
+add_test(NAME bk_power_record COMMAND bk_power_record)

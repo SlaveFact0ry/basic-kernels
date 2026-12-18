@@ -12,6 +12,16 @@ values and the two most frequent values. On the RTX 3090 with CUDA 12.4 a run sh
 For n1x's kernel of about 14 us one 1.024 us step is about 7 %, so most of n1x's spread is that quantisation, not
 a change in the kernel's time.
 
+Before the figures, one line per run gives the card's state as its timing.json records it (bk_cuda and bk_vk,
+common/include/bk/power_state.h): "comparable" exactly as written, the pstate and the memory and SM clocks before
+the first timed launch and after the last (as read), the lowest and highest memory clock over the samples that count
+(those taken once NVML's reading can no longer be from before the run), the card's maximum, and the lead-in before
+the first timed launch (bk_vk's work to raise the card's state; 0 for bk_cuda);
+or the reason the state was not read; or that the run recorded none. A figure from a run whose
+"comparable" is not true is marked "[not comparable]" (the size ratio names the runs), never dropped: it may have
+been measured at a lower memory clock than the reference state, so it is not to be compared with one that was not.
+This is shown, not judged: the exit status does not depend on it.
+
 Usage: uv run python scripts/timer_check.py BACKEND [--build-dir DIR] [--cases-dir DIR] [--out-dir DIR]
 
     BACKEND      cuda, vk or tt
@@ -99,6 +109,11 @@ class Figures:
     spread: dict  # {case: (min, median, max) of iters_ms}
     finest_step: dict  # {case: the smallest difference between two distinct iters_ms values, or None}
     frequent: dict  # {case: [(value, count)] of the two most frequent iters_ms values, the larger count first}
+    power: dict  # {case: timing.json's "power_state", or None when it has none}
+    comparable: dict  # {case: timing.json's "comparable" as written, or ABSENT}
+
+
+ABSENT = object()  # a timing.json without "comparable"
 
 
 def _is_time(value):
@@ -130,7 +145,44 @@ def figures(timings):
         spread={case: (min(timing["iters_ms"]), statistics.median(timing["iters_ms"]), max(timing["iters_ms"]))
                 for case, timing in timings.items()},
         finest_step={case: _finest_step(timing["iters_ms"]) for case, timing in timings.items()},
-        frequent={case: _frequent(timing["iters_ms"]) for case, timing in timings.items()})
+        frequent={case: _frequent(timing["iters_ms"]) for case, timing in timings.items()},
+        power={case: timing.get("power_state") for case, timing in timings.items()},
+        comparable={case: timing.get("comparable", ABSENT) for case, timing in timings.items()})
+
+
+def _sample(sample):
+    """A sample of power_state: "P2 9501/1695 MHz" (pstate, memory/SM clock), or "unknown"."""
+    if not isinstance(sample, dict):
+        return "unknown"
+    pstate = "P?" if sample.get("pstate") is None else f"P{sample.get('pstate')}"
+    return f"{pstate} {sample.get('mem_clock_mhz')}/{sample.get('core_clock_mhz')} MHz"
+
+
+def state_line(case, power, comparable):
+    """The card's state of one run as its timing.json records it, "comparable" exactly as written."""
+    if comparable is ABSENT:
+        return f"card state, {case}: no \"comparable\" recorded (the run wrote no power_state)"
+    head = f"card state, {case}: comparable {json.dumps(comparable)}"
+    if not isinstance(power, dict):
+        return f"{head}; power_state {json.dumps(power)}"
+    if power.get("reason") is not None:
+        return f"{head}; state not read: {power['reason']}"
+    settle = power.get("settle_ms")
+    settled = f"; a sample {_seconds(settle)} after the last launch" if power.get("samples") and settle else ""
+    return (f"{head}; before {_sample(power.get('before'))}, after {_sample(power.get('after'))}; memory clock "
+            f"{power.get('mem_clock_mhz_min')} to {power.get('mem_clock_mhz_max')} MHz over the "
+            f"{power.get('counted')} of {power.get('samples')} samples that count, card maximum "
+            f"{power.get('max_mem_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of it; lead-in "
+            f"{_seconds(power.get('lead_in_ms'))}{settled}")
+
+
+def _seconds(ms):
+    """A lead-in in milliseconds as seconds to 0.1, or as written when it is not a number."""
+    return f"{ms / 1000:.1f} s" if isinstance(ms, (int, float)) and not isinstance(ms, bool) else json.dumps(ms)
+
+
+def _not_comparable(found, case):
+    return found.comparable[case] is not True
 
 
 def report(backend, timer, paths, found):
@@ -140,17 +192,23 @@ def report(backend, timer, paths, found):
     def us(value):
         return f"{value * 1000:.{STEP_DIGITS}f} us"
 
+    def mark(case):
+        return " [not comparable]" if _not_comparable(found, case) else ""
+
     def per_case(values, form, unit=" ms"):
-        return "; ".join(f"{case} {form(value)}{unit}" for case, value in values.items())
+        return "; ".join(f"{case} {form(value)}{unit}{mark(case)}" for case, value in values.items())
 
     def steps(case):
         finest = "one value only" if found.finest_step[case] is None else us(found.finest_step[case])
         frequent = ", ".join(f"{us(value)} x{count}" for value, count in found.frequent[case])
-        return f"{case} {finest}; {frequent}"
+        return f"{case} {finest}; {frequent}{mark(case)}"
 
+    not_comparable = [case for case in found.comparable if _not_comparable(found, case)]
+    ratio_mark = f" [from runs that are not comparable: {', '.join(not_comparable)}]" if not_comparable else ""
     return [f"timer check, {backend}: {OP} {VARIANT}, --warmup {WARMUP} --iters {ITERS}, timer {timer}",
             *(f"  read {case}: {path}" for case, path in paths.items()),
-            f"size ratio, median_ms({CASE_4N}) / median_ms({CASE_N}): {found.ratio:.{DIGITS}f}",
+            *(state_line(case, found.power[case], found.comparable[case]) for case in found.comparable),
+            f"size ratio, median_ms({CASE_4N}) / median_ms({CASE_N}): {found.ratio:.{DIGITS}f}{ratio_mark}",
             "device-to-wall difference, host_wall_ms - median_ms: " + per_case(found.wall_minus_device, ms.format),
             "iteration spread, iters_ms min / median / max: "
             + per_case(found.spread, lambda spread: " / ".join(ms.format(value) for value in spread)),

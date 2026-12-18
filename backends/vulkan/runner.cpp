@@ -23,6 +23,7 @@
 #include "bk/driver.h"
 #include "bk/error.h"
 #include "bk/registry.h"
+#include "busy.h"
 #include "op.h"
 #include "run_buffers.h"
 #include "vk/context.h"
@@ -33,6 +34,7 @@ namespace bk::vk {
 namespace {
 
 const ShaderDirectory kShaders{BK_VK_SHADER_DIR};
+const ShaderDirectory kRunnerShaders{BK_VK_RUNNER_SHADER_DIR};  // the runner's own: glsl/busy_copy.comp (busy.h)
 
 // The tensor named name in tensors (a vector of Tensor, const or not); an Error naming the ones there otherwise.
 // role: "input" or "output", for the message.
@@ -177,6 +179,7 @@ class RunContext final : public OpCtx {
 struct RunState {
   RunState(ValidationLog& log, const Case& case_, const std::vector<HostTensor>& inputs, SpecOverrides& overrides)
       : device(log),
+        busy(device.context),
         buffers(device, case_, inputs),
         timer(device.context),
         context(device, case_, buffers, timer, overrides) {
@@ -215,6 +218,7 @@ struct RunState {
   };
 
   Device device;
+  Busy busy;  // the work between launches (busy.h), on buffers of its own
   RunBuffers buffers;
   std::vector<Restore> restored;
   std::vector<GuardedBuffer*> poisoned;  // the outputs that are not in place
@@ -270,6 +274,9 @@ class VkIterations final : public Iterations {
 
   Status body() override {
     if (run_ == nullptr) throw Error("the iteration path has no op body to run for a variant of this kind");
+    // The work between launches has finished before the timed interval (driver.h, finish_busy): checked here, so
+    // that a stretch left running can never share the device with the op body.
+    if (state_->busy.running()) throw Error("the work between launches still runs at the op body (busy.h)");
     return named([this] {
       state_->timer.restart();
       const Status status = run_(state_->context);
@@ -289,6 +296,16 @@ class VkIterations final : public Iterations {
   void download_input(size_t index, std::vector<std::byte>& bytes) override {
     state_->buffers.input(case_.inputs().at(index).name).download(bytes);
   }
+
+  std::optional<DeviceUuid> device_uuid() override { return state_->device.context.device_uuid(); }
+
+  bool start_busy(bool lead_in) override {
+    if (!state_->busy.available()) return false;
+    state_->busy.start(lead_in);
+    return true;
+  }
+
+  void finish_busy() override { state_->busy.finish(); }
 
   void close() override {
     applied_ = state_->context.specialization();
@@ -341,6 +358,7 @@ class VkBackend final : public Backend {
     {
       const Context context(log_);
       context.info(facts);
+      print_power_info(facts, context.device_uuid());
     }  // closed: a message of its destruction is counted before the check
     log_.check();
     out << facts.str();

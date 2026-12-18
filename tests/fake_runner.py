@@ -41,7 +41,9 @@ A run that is not a stub, in this order:
    (step 2), so that a wrong manifest cannot make the runner allocate and write terabytes;
 6. write timing.json last (it marks a complete run, step 1), with CONTEXT §7's keys in its order: backend
    "fake", op, variant, case (the manifest's), timer "none", warmup (the --warmup given), iters_ms [],
-   median_ms null, host_wall_ms null (a kind without an iteration loop measures no time).
+   median_ms null, host_wall_ms null (a kind without an iteration loop measures no time). No "power_state" or
+   "comparable": like bk_cuda and bk_vk in a run that times nothing, it has no times for them to qualify, and it has
+   no device.
 
 The manifest check rejects: a manifest.json that is missing, not a regular file (a FIFO or a device, which
 would make reading block or never end), larger than MANIFEST_BYTES_LIMIT, not UTF-8 (UTF-16 and a byte order mark

@@ -2,6 +2,7 @@
 // modifications in context.h.
 #include "vk/context.h"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdlib>
@@ -291,12 +292,15 @@ void Context::pick_physical_device() {
     physical_device_ = std::move(candidate);
     queue_family_ = *family;
     queue_flags_ = families[*family].queueFlags;
+    queue_count_ = families[*family].queueCount;
     timestamp_valid_bits_ = families[*family].timestampValidBits;
     const auto chain =
         physical_device_.getProperties2<::vk::PhysicalDeviceProperties2, ::vk::PhysicalDeviceVulkan11Properties,
                                         ::vk::PhysicalDeviceVulkan13Properties>();
     properties_ = chain.get<::vk::PhysicalDeviceProperties2>().properties;
     subgroup_operations_ = chain.get<::vk::PhysicalDeviceVulkan11Properties>().subgroupSupportedOperations;
+    const auto& uuid = chain.get<::vk::PhysicalDeviceVulkan11Properties>().deviceUUID;
+    std::copy(uuid.begin(), uuid.end(), device_uuid_.begin());
     subgroup_size_min_ = chain.get<::vk::PhysicalDeviceVulkan13Properties>().minSubgroupSize;
     subgroup_size_max_ = chain.get<::vk::PhysicalDeviceVulkan13Properties>().maxSubgroupSize;
     memory_ = physical_device_.getMemoryProperties();
@@ -381,11 +385,13 @@ void Context::create_device() {
     chain.unlink<::vk::PhysicalDeviceShaderClockFeaturesKHR>();
   }
 
-  const float priority = 1.0f;
+  // The compute queue, and a second one of the same family when it has one, for the work between launches
+  // (backends/vulkan/busy.h): equal priorities.
+  const std::array<float, 2> priorities{1.0f, 1.0f};
   ::vk::DeviceQueueCreateInfo queue{};
   queue.queueFamilyIndex = queue_family_;
-  queue.queueCount = 1;
-  queue.pQueuePriorities = &priority;
+  queue.queueCount = queue_count_ >= 2 ? 2 : 1;
+  queue.pQueuePriorities = priorities.data();
   auto& create = chain.get<::vk::DeviceCreateInfo>();
   create.queueCreateInfoCount = 1;
   create.pQueueCreateInfos = &queue;
@@ -394,6 +400,7 @@ void Context::create_device() {
   create.pEnabledFeatures = nullptr;  // PhysicalDeviceFeatures2 in the chain holds them
   device_ = ::vk::raii::Device(physical_device_, create);
   queue_ = ::vk::raii::Queue(device_, queue_family_, 0);
+  if (queue_count_ >= 2) busy_queue_ = ::vk::raii::Queue(device_, queue_family_, 1);
   robust_buffer_access_ = chain.get<::vk::PhysicalDeviceFeatures2>().features.robustBufferAccess;
 }
 

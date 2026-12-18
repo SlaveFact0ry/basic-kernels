@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 
+#include "bk/power_state.h"
 #include "vk/vulkan.h"
 
 namespace bk::vk {
@@ -73,9 +74,14 @@ class Context {
 
   const ::vk::raii::Device& device() const { return device_; }
   const ::vk::raii::Queue& queue() const { return queue_; }
+  // The second queue of the compute queue's family, for the work between launches (backends/vulkan/busy.h); a null
+  // handle when the family has one queue.
+  const ::vk::raii::Queue& busy_queue() const { return busy_queue_; }
   uint32_t queue_family() const { return queue_family_; }
   const ::vk::PhysicalDeviceLimits& limits() const { return properties_.limits; }
   uint32_t timestamp_valid_bits() const { return timestamp_valid_bits_; }
+  // The UUID of the physical device (VkPhysicalDeviceVulkan11Properties::deviceUUID), NVML's too (bk/power_state.h).
+  const DeviceUuid& device_uuid() const { return device_uuid_; }
   uint32_t subgroup_size_min() const { return subgroup_size_min_; }
   uint32_t subgroup_size_max() const { return subgroup_size_max_; }
 
@@ -103,6 +109,7 @@ class Context {
   ::vk::PhysicalDeviceProperties properties_;
   ::vk::PhysicalDeviceMemoryProperties memory_;
   uint32_t subgroup_size_min_ = 0, subgroup_size_max_ = 0;
+  DeviceUuid device_uuid_{};
   ::vk::SubgroupFeatureFlags subgroup_operations_;
   uint32_t queue_family_ = 0;
   ::vk::QueueFlags queue_flags_;
@@ -113,6 +120,8 @@ class Context {
   bool shader_device_clock_ = false;   // VK_KHR_shader_clock's shaderDeviceClock, enabled when supported
   ::vk::raii::Device device_ = nullptr;
   ::vk::raii::Queue queue_ = nullptr;
+  ::vk::raii::Queue busy_queue_ = nullptr;
+  uint32_t queue_count_ = 0;  // of the compute queue's family
 };
 
 }  // namespace bk::vk

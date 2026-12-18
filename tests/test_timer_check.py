@@ -36,13 +36,21 @@ tc = _load_script()
 
 TIMES = {"n1x": [0.0125, 0.0110, 0.0131, 0.0500], "n4x": [0.0480, 0.0420, 0.0476, 0.0440]}  # medians 0.0128, 0.0458
 WALL = {"n1x": 0.02013, "n4x": 0.05132}
+P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695}
+P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780}
+POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
+         "samples": 101, "counted": 101, "before": P2, "after": P2, "mem_clock_mhz_min": 9501,
+         "mem_clock_mhz_max": 9501, "lead_in_ms": 0.0, "settle_ms": 0.0}
+P3_RUN = {**POWER, "before": P3, "after": P2, "mem_clock_mhz_min": 5001, "lead_in_ms": 6001.25}
+P2_LINE = ("comparable true; before P2 9501/1695 MHz, after P2 9501/1695 MHz; memory clock 9501 to 9501 MHz over the "
+           "101 of 101 samples that count, card maximum 9751 MHz, comparable from 0.97 of it; lead-in 0.0 s")
 
 
 def timing(case, times=None, **changes):
     times = TIMES[case] if times is None else times
     return {"backend": "cuda", "op": "op00_saxpy", "variant": "naive", "case": case, "timer": "cudaEvent",
             "warmup": 10, "iters_ms": times, "median_ms": statistics.median(times), "host_wall_ms": WALL[case],
-            **changes}
+            "power_state": POWER, "comparable": True, **changes}
 
 
 def test_figures_are_the_ratio_the_wall_difference_and_the_spread():
@@ -80,12 +88,56 @@ def test_the_report_prints_each_figure_to_its_digits():
     lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
     assert lines == ["timer check, cuda: op00_saxpy naive, --warmup 10 --iters 100, timer cudaEvent",
                      "  read n1x: a/timing.json", "  read n4x: b/timing.json",
+                     f"card state, n1x: {P2_LINE}", f"card state, n4x: {P2_LINE}",
                      "size ratio, median_ms(n4x) / median_ms(n1x): 3.5781",
                      "device-to-wall difference, host_wall_ms - median_ms: n1x 0.0073 ms; n4x 0.0055 ms",
                      "iteration spread, iters_ms min / median / max: n1x 0.0110 / 0.0128 / 0.0500 ms; "
                      "n4x 0.0420 / 0.0458 / 0.0480 ms",
                      "timer steps, finest difference between two iters_ms values; the two most frequent values: "
                      "n1x 0.600 us; 11.000 us x1, 12.500 us x1 | n4x 0.400 us; 42.000 us x1, 44.000 us x1"]
+
+
+# n4x's state as recorded: (power_state, comparable), and the line that shows it
+STATES = {
+    "lower-state": ((P3_RUN, False),
+                    "card state, n4x: comparable false; before P3 5001/780 MHz, after P2 9501/1695 MHz; memory clock "
+                    "5001 to 9501 MHz over the 101 of 101 samples that count, card maximum 9751 MHz, comparable from "
+                    "0.97 of it; lead-in 6.0 s"),
+    "short-run-settled": (({**POWER, "samples": 102, "counted": 1, "settle_ms": 412.5}, True),
+                          f"card state, n4x: {P2_LINE.replace('101 of 101', '1 of 102')}; a sample 0.4 s after the "
+                          "last launch"),
+    "state-not-read": (({**POWER, "reason": "NVML cannot be loaded"}, False),
+                       "card state, n4x: comparable false; state not read: NVML cannot be loaded"),
+    "flag-as-written": ((POWER, "yes"), f"card state, n4x: {P2_LINE.replace('comparable true', 'comparable \"yes\"')}"),
+    "nothing-recorded": (None, 'card state, n4x: no "comparable" recorded (the run wrote no power_state)'),
+}
+
+
+@pytest.mark.parametrize("key", [key for key in STATES if key != "short-run-settled"])
+def test_a_run_that_is_not_comparable_is_shown_and_its_figures_marked(key):
+    """The state line shows "comparable" exactly as written (or that there is none); every figure of that run, and the
+    size ratio, which it enters, carry the mark; n1x's do not. The figures themselves are unchanged."""
+    state, line = STATES[key]
+    n4x = timing("n4x", power_state=state[0], comparable=state[1]) if state else {
+        name: value for name, value in timing("n4x").items() if name not in ("power_state", "comparable")}
+    found = tc.figures({"n1x": timing("n1x"), "n4x": n4x})
+    lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
+    assert lines[3:5] == [f"card state, n1x: {P2_LINE}", line]
+    assert lines[5] == ("size ratio, median_ms(n4x) / median_ms(n1x): 3.5781 [from runs that are not comparable: "
+                        "n4x]")
+    assert lines[6] == ("device-to-wall difference, host_wall_ms - median_ms: n1x 0.0073 ms; n4x 0.0055 ms "
+                        "[not comparable]")
+    assert lines[7].endswith("n4x 0.0420 / 0.0458 / 0.0480 ms [not comparable]") and "0.0500 ms;" in lines[7]
+    assert lines[8].endswith("44.000 us x1 [not comparable]") and "12.500 us x1 |" in lines[8]
+
+
+def test_a_settled_sample_is_shown():
+    """A run too short for its timed samples to count, comparable from the sample after it: the state line says so,
+    and no figure is marked."""
+    state, line = STATES["short-run-settled"]
+    found = tc.figures({"n1x": timing("n1x"), "n4x": timing("n4x", power_state=state[0], comparable=state[1])})
+    lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
+    assert lines[4] == line and "not comparable" not in "\n".join(lines)
 
 
 @pytest.mark.parametrize("backend", ["cuda", "vk", "tt"])
@@ -126,11 +178,16 @@ case = Path(options["--case"]).name
 times, wall = {times}[case], {wall}[case]
 timing = {{"backend": "cuda", "op": sys.argv[2], "variant": options["--variant"], "case": case, "timer": "cudaEvent",
           "warmup": int(options["--warmup"]), "iters_ms": times, "median_ms": statistics.median(times),
-          "host_wall_ms": wall}}
+          "host_wall_ms": wall, **{states}[case]}}
 (Path(options["--out"]) / "timing.json").write_text(json.dumps(timing))
 if os.environ.get("BK_STANDIN_BUSY_AFTER_RUN"):
     Path(os.environ["BK_STANDIN_BUSY"]).touch()
 '''
+
+
+# The stand-in runner's state: n1x comparable, n4x not.
+STAND_IN = {"n1x": {"power_state": POWER, "comparable": True},
+            "n4x": {"power_state": P3_RUN, "comparable": False}}
 
 
 @pytest.fixture
@@ -140,7 +197,7 @@ def stand_ins(tmp_path):
     op00_saxpy's two case directories (empty: the stand-in reads nothing) and --out-dir out (tmp_path/out)."""
     nvidia_smi, runner = tmp_path / "path" / "nvidia-smi", tmp_path / "build" / "bin" / "bk_cuda"
     for path, text in ((nvidia_smi, NVIDIA_SMI),
-                       (runner, f"#!{sys.executable}\n" + BK_CUDA.format(times=TIMES, wall=WALL))):
+                       (runner, f"#!{sys.executable}\n" + BK_CUDA.format(times=TIMES, wall=WALL, states=STAND_IN))):
         path.parent.mkdir(parents=True)
         path.write_text(text)
         path.chmod(0o755)
@@ -186,6 +243,9 @@ def test_with_the_device_free_the_check_prints_the_figures_of_the_two_files_it_r
     assert all(f"  read {case}: {path}" in done.stdout.splitlines() for case, path in files.items())
     found = tc.figures({case: json.loads(path.read_text()) for case, path in files.items()})
     assert done.stdout.splitlines()[3:] == tc.report("cuda", "cudaEvent", files, found)[3:]
+    # Shown as the files hold it; not comparable is not a failure (exit 0 above).
+    assert done.stdout.splitlines()[3:5] == [f"card state, n1x: {P2_LINE}", STATES["lower-state"][1]]
+    assert "[from runs that are not comparable: n4x]" in done.stdout
 
 
 def test_a_device_that_turns_busy_stops_the_check_before_the_second_run(stand_ins, tmp_path):

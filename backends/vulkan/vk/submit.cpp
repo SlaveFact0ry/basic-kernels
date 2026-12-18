@@ -10,7 +10,9 @@
 
 namespace bk::vk {
 
-Submitter::Submitter(const Context& context) : context_(context) {
+Submitter::Submitter(const Context& context) : Submitter(context, context.queue()) {}
+
+Submitter::Submitter(const Context& context, const ::vk::raii::Queue& queue) : context_(context), queue_(queue) {
   ::vk::CommandPoolCreateInfo info{};
   info.queueFamilyIndex = context.queue_family();
   pool_ = ::vk::raii::CommandPool(context.device(), info);
@@ -56,7 +58,7 @@ Submission Submitter::submit(Cmd& cmd) {
   ::vk::SubmitInfo info{};
   info.commandBufferCount = 1;
   info.pCommandBuffers = &buffer;
-  context_.queue().submit(info, *fence);
+  queue_.submit(info, *fence);
   entry.fence = std::move(fence);
   return Submission{entry.id};
 }
@@ -81,6 +83,13 @@ void Submitter::wait(Submission submission) {
     return;
   }
   throw Error("wait for a submission that was already waited for, or that is not of this queue");
+}
+
+bool Submitter::finished(Submission submission) const {
+  for (const Entry& entry : entries_) {
+    if (entry.id == submission.id) return *entry.fence && entry.fence.getStatus() == ::vk::Result::eSuccess;
+  }
+  return true;
 }
 
 size_t Submitter::recording() const {

@@ -39,6 +39,33 @@ std::string json_number(double value) {
 
 std::string json_optional(const std::optional<double>& value) { return value ? json_number(*value) : "null"; }
 
+std::string json_count(const std::optional<unsigned>& value) { return value ? std::to_string(*value) : "null"; }
+
+std::string json_sample(const std::optional<PowerSample>& sample) {
+  if (!sample) return "null";
+  return "{\"pstate\": " + (sample->pstate ? std::to_string(*sample->pstate) : std::string("null")) +
+         ", \"mem_clock_mhz\": " + std::to_string(sample->mem_clock_mhz) +
+         ", \"core_clock_mhz\": " + std::to_string(sample->core_clock_mhz) + "}";
+}
+
+// timing.json's "power_state" and "comparable" (bk/power_state.h), each member on a line of its own.
+std::string json_power(const PowerRecord& power) {
+  return ",\n  \"power_state\": {"
+         "\n    \"reason\": " +
+         (power.reason.empty() ? std::string("null") : json_string(power.reason)) +
+         ",\n    \"max_mem_clock_mhz\": " + json_count(power.max_mem_clock_mhz) +
+         ",\n    \"max_core_clock_mhz\": " + json_count(power.max_core_clock_mhz) +
+         ",\n    \"min_mem_clock_ratio\": " + json_number(power.min_mem_clock_ratio) +
+         ",\n    \"samples\": " + std::to_string(power.samples) +
+         ",\n    \"counted\": " + std::to_string(power.counted) + ",\n    \"before\": " + json_sample(power.before) +
+         ",\n    \"after\": " + json_sample(power.after) +
+         ",\n    \"mem_clock_mhz_min\": " + json_count(power.mem_clock_mhz_min) +
+         ",\n    \"mem_clock_mhz_max\": " + json_count(power.mem_clock_mhz_max) +
+         ",\n    \"lead_in_ms\": " + json_number(power.lead_in_ms) +
+         ",\n    \"settle_ms\": " + json_number(power.settle_ms) +
+         "\n  },\n  \"comparable\": " + (power.comparable ? "true" : "false");
+}
+
 }  // namespace
 
 void write_timing_json(const std::filesystem::path& path, const Timing& timing) {
@@ -68,6 +95,7 @@ void write_timing_json(const std::filesystem::path& path, const Timing& timing) 
                            ",\n  \"iters_ms\": " + iters +                                   //
                            ",\n  \"median_ms\": " + json_optional(timing.median_ms) +        //
                            ",\n  \"host_wall_ms\": " + json_optional(timing.host_wall_ms) +  //
+                           (timing.power ? json_power(*timing.power) : std::string()) +      //
                            spec + "\n}\n";
   write_file(path, {text});
 }

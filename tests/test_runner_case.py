@@ -589,6 +589,59 @@ TIMING_FAILURES = {
     "median-not-a-number": (KERNEL, "cuda", "write_timing(**{**CUDA, 'median_ms': '2.5'})",
                             "\"median_ms\" is '2.5', the median of \"iters_ms\" is 2.5"),
     "host-wall-null": (KERNEL, "cuda", "write_timing(**{**CUDA, 'host_wall_ms': None})", "\"host_wall_ms\" is None"),
+    "power-state-missing": (KERNEL, "cuda", "write_timing(**CUDA, drop=('power_state',))", "missing 'power_state'"),
+    "comparable-missing": (KERNEL, "cuda", "write_timing(**CUDA, drop=('comparable',))", "missing 'comparable'"),
+    "power-state-on-an-untimed-run": (PASSTHROUGH, "cuda", "write_timing(backend='cuda', power_state=None)",
+                                      "unknown 'power_state'"),
+    "power-state-of-the-fake-runner": (KERNEL, "fake", "write_timing(**{**CUDA, 'backend': 'fake', 'timer': 'none', "
+                                       "'iters_ms': [], 'median_ms': None, 'host_wall_ms': None})",
+                                       "unknown 'power_state'"),
+    "power-state-not-an-object": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': None})",
+                                  '"power_state" is None, not an object'),
+    "power-state-extra-key": (KERNEL, "cuda", "write_timing(**power(source='nvml'))", "not an object of exactly"),
+    "comparable-not-recomputed": (KERNEL, "cuda", "write_timing(**power(after=P3, mem_clock_mhz_min=5001))",
+                                  '"comparable" is True; recomputed from "power_state" it is False'),
+    "comparable-from-before-and-after-only": (KERNEL, "cuda", "write_timing(**power(mem_clock_mhz_min=5001))",
+                                              "the lowest memory clock 5001"),
+    "comparable-false-for-the-reference-state": (KERNEL, "cuda", "write_timing(**CUDA | {'comparable': False})",
+                                                 "recomputed from \"power_state\" it is True"),
+    "comparable-on-another-card": (KERNEL, "cuda", "write_timing(**power(max_mem_clock_mhz=12000))",
+                                   "recomputed from \"power_state\" it is False"),
+    "comparable-not-a-bool": (KERNEL, "cuda", "write_timing(**CUDA | {'comparable': 1})", '"comparable" is 1'),
+    "comparable-with-a-reason": (KERNEL, "cuda", "write_timing(**power(reason='a sample failed'))",
+                                 "recomputed from \"power_state\" it is False"),
+    "ratio-not-the-harness-s": (KERNEL, "cuda", "write_timing(**power(min_mem_clock_ratio=0.5))",
+                                '"min_mem_clock_ratio" is 0.5, not 0.97'),
+    "samples-not-iters-plus-1": (KERNEL, "cuda", "write_timing(**power(samples=4))", '"samples" is 4: 5 (--iters + 1)'),
+    "sample-without-pstate": (KERNEL, "cuda", "write_timing(**power(before={'mem_clock_mhz': 9501, "
+                                              "'core_clock_mhz': 1695}))", '"before" is {'),
+    "pstate-out-of-range": (KERNEL, "cuda", "write_timing(**power(after={**P2, 'pstate': 16}))",
+                            '"after" "pstate" is 16, not null or 0 to 15'),
+    "pstate-a-bool": (KERNEL, "cuda", "write_timing(**power(after={**P2, 'pstate': True}))", '"pstate" is True'),
+    "clock-not-an-int": (KERNEL, "cuda", "write_timing(**power(before={**P2, 'mem_clock_mhz': 9501.0}))",
+                         "has a clock that is not an int > 0"),
+    "lead-in-negative": (KERNEL, "cuda", "write_timing(**power(lead_in_ms=-1.5))",
+                         '"lead_in_ms" is -1.5, not a number >= 0'),
+    "lead-in-null": (KERNEL, "cuda", "write_timing(**power(lead_in_ms=None))", '"lead_in_ms" is None'),
+    "max-clock-zero": (KERNEL, "cuda", "write_timing(**power(max_mem_clock_mhz=0))",
+                       '"max_mem_clock_mhz" is 0, not null or an int > 0'),
+    "min-above-max": (KERNEL, "cuda", "write_timing(**power(mem_clock_mhz_min=9751, mem_clock_mhz_max=9501))",
+                      'is above "mem_clock_mhz_max"'),
+    "null-without-a-reason": (KERNEL, "cuda", "write_timing(**power(max_mem_clock_mhz=None))",
+                              'has a null maximum clock but no "reason"'),
+    "after-null-without-a-reason": (KERNEL, "cuda", "write_timing(**power(after=None))",
+                                    '"after" is null but there is no "reason"'),
+    "counted-none-without-a-reason": (KERNEL, "cuda", "write_timing(**power(counted=0, mem_clock_mhz_min=None, "
+                                                      "mem_clock_mhz_max=None))", '"counted" is 0'),
+    "counted-above-samples": (KERNEL, "cuda", "write_timing(**power(counted=6))", '"counted" is 6'),
+    "min-without-a-counted-sample": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**UNREAD, "
+                                                     "'samples': 1, 'before': P2, 'mem_clock_mhz_min': 9501, "
+                                                     "'mem_clock_mhz_max': 9501}, 'comparable': False})",
+                                     "are set exactly when a sample counts"),
+    "settle-negative": (KERNEL, "cuda", "write_timing(**power(settle_ms=-1))", '"settle_ms" is -1'),
+    "samples-two-more": (KERNEL, "cuda", "write_timing(**power(samples=7))", '"samples" is 7'),
+    "reason-empty": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**UNREAD, 'reason': ''}, "
+                                     "'comparable': False})", '"reason" is \'\', not null or a text'),
     "vk-without-spec": (KERNEL, "vk", "write_timing(**VK)", "missing 'spec'"),
     "vk-spec-not-an-object": (KERNEL, "vk", "write_timing(**VK, spec=[64])", "\"spec\" is [64]"),
     "vk-spec-flat": (KERNEL, "vk", "write_timing(**VK, spec={'0': 64})",
@@ -608,10 +661,29 @@ TIMING_FAILURES = {
                                    "a passthrough run creates no pipeline"),
 }
 DEVICE_TIMINGS = '''
+P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695}
+P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780}
+P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210}
+POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
+         "samples": 5, "counted": 5, "before": P2, "after": P2, "mem_clock_mhz_min": 9501, "mem_clock_mhz_max": 9501,
+         "lead_in_ms": 0.0, "settle_ms": 0.0}
 CUDA = {"backend": "cuda", "timer": "cudaEvent", "iters_ms": [1.0, 2.0, 4.0, 3.0], "median_ms": 2.5,
-        "host_wall_ms": 2.75}
+        "host_wall_ms": 2.75, "power_state": POWER, "comparable": True}
 VK = {**CUDA, "backend": "vk", "timer": "vk_timestamp"}
+UNREAD = {**POWER, "reason": "NVML (libnvidia-ml.so.1, part of the NVIDIA driver) cannot be loaded",
+          "max_mem_clock_mhz": None, "max_core_clock_mhz": None, "samples": 0, "counted": 0, "before": None,
+          "after": None, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None}
+def power(**changes):
+    return {**CUDA, "power_state": {**POWER, **changes}}
 '''
+
+
+def test_the_harness_ratio_is_the_runners(conftest_module):
+    """The harness recomputes "comparable" with MIN_MEM_CLOCK_RATIO, the runners' kMinMemClockRatio
+    (common/include/bk/power_state.h): one value."""
+    header = (Path(__file__).resolve().parent.parent / "common" / "include" / "bk" / "power_state.h").read_text()
+    (value,) = re.findall(r"inline constexpr double kMinMemClockRatio = ([0-9.]+);", header)
+    assert float(value) == conftest_module.MIN_MEM_CLOCK_RATIO
 
 
 @pytest.mark.parametrize("line, backend, timing, says", TIMING_FAILURES.values(), ids=TIMING_FAILURES.keys())
@@ -624,7 +696,18 @@ def test_a_timing_json_out_of_the_schema_fails(throwaway, line, backend, timing,
     ("cuda", "write_timing(**CUDA)"),
     ("vk", "write_timing(**VK, spec={'op00_saxpy_naive': {'0': 64}, 'other': {'1': -2, '2': 0.5, '3': True}})"),
     ("vk", "write_timing(**VK, spec={})"),
-], ids=["cuda", "vk", "vk-no-pipeline"])
+    ("vk", "write_timing(**{**VK, **power(before=P3, after=P2, mem_clock_mhz_min=5001), 'backend': 'vk', "
+           "'timer': 'vk_timestamp', 'comparable': False}, spec={})"),
+    ("cuda", "write_timing(**{**CUDA, 'power_state': UNREAD, 'comparable': False})"),
+    ("cuda", "write_timing(**power(before={**P2, 'pstate': None}))"),
+    # a run that started on an idle card: NVML's first reading does not count; a short run: one more sample after it
+    ("cuda", "write_timing(**power(before=P8, counted=4))"),
+    ("cuda", "write_timing(**power(before=P8, after=P8, samples=6, counted=1, settle_ms=412.5))"),
+    # another card: comparable follows its own maximum (6800 of 7000 MHz)
+    ("cuda", "write_timing(**power(max_mem_clock_mhz=7000, before={**P2, 'mem_clock_mhz': 6800}, "
+             "after={**P2, 'mem_clock_mhz': 6800}, mem_clock_mhz_min=6800, mem_clock_mhz_max=6800))"),
+], ids=["cuda", "vk", "vk-no-pipeline", "vk-not-comparable", "cuda-state-not-read", "cuda-pstate-unknown",
+        "cuda-idle-first-reading", "cuda-short-run-settled", "cuda-another-card"])
 def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
     """A kernel's timing.json with its backend's timer: no timing.json problem. The run passes where
     tests/tolerances.py has the backend's key (cuda), and fails on "no tolerance" alone where it has none yet (vk)."""

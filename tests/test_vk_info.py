@@ -8,10 +8,10 @@ session that does not request vk collects them without error. When vk is request
 test of this module stands for it and the others are deselected (tests/conftest.py, one_stand_in_per_module).
 
 - `bk_vk info`, with the switch unset: exit 0, nothing on stderr, and on stdout "key: value" lines, each key of KEYS
-  exactly once and nothing else, each value of its form (KEYS); vendor_id 0x10de (NVIDIA), driver_version the one
-  nvidia-smi gives, instance_version the version of the loader bk_vk was linked with (linked_loader: a loader that
-  LD_LIBRARY_PATH or the search path put in its place fails this), validation off, and no line of the validation
-  layer.
+  and then of POWER_KEYS exactly once and nothing else, each value of its form; vendor_id 0x10de (NVIDIA),
+  driver_version the one nvidia-smi gives, instance_version the version of the loader bk_vk was linked with
+  (linked_loader: a loader that LD_LIBRARY_PATH or the search path put in its place fails this), validation off, and
+  no line of the validation layer.
 - With BK_VK_VALIDATION=1: the same, with validation on and the layer's versions (LAYER_KEYS), and no validation
   message (stderr empty). Any other value of the switch is a one-line error, exit 1.
 - The switch is on when set: <build>/checks/bk_vk_validation_check (backends/vulkan/checks/validation_hazard.cpp)
@@ -47,7 +47,8 @@ MEMORY_TYPE = r"\d+:heap\d+:(none|[a-z0-9_]+(\|[a-z0-9_]+)*)"
 # versions, the subgroup sizes and operations, the float32 atomic adds, the timestamp period and valid bits, the
 # workgroup and shared memory limits, the memory types with their heaps and property flags), then the runner's own:
 # the compute queue it uses, whether robustBufferAccess and VK_KHR_shader_clock's device clock are enabled, the Vulkan
-# loader's version (the instance version: which loader the dynamic linker found) and the validation switch.
+# loader's version (the instance version: which loader the dynamic linker found) and the validation switch; then, with
+# validation, LAYER_KEYS, and last POWER_KEYS, the card's current pstate and maximum memory and SM clocks.
 KEYS = {
     "device_name": r"\S.*",
     "vendor_id": r"0x[0-9a-f]+",
@@ -72,6 +73,10 @@ KEYS = {
     "validation": r"on|off",
 }
 LAYER_KEYS = {"validation_layer_spec_version": VERSION, "validation_layer_implementation_version": NUMBER}
+# Last, the card's state through NVML (common/include/bk/power_state.h), "unavailable (<reason>)" when it is not
+# read; tests/test_runner_cli.py compares the maxima with nvidia-smi's.
+POWER_KEYS = {"pstate": r"\d+|unknown|unavailable \(.+\)", "max_mem_clock_mhz": r"\d+|unavailable \(.+\)",
+              "max_core_clock_mhz": r"\d+|unavailable \(.+\)"}
 NVIDIA = "0x10de"
 HAZARD = "SYNC-HAZARD-READ_AFTER_WRITE"
 MESSAGE = re.compile(r"\[validation (warning|error)\] ")  # a validation message's line (vk/context.h)
@@ -121,7 +126,7 @@ def assert_info(done, validation):
     form, and the values that must hold on this machine."""
     assert done.returncode == 0 and done.stderr == "", describe(done)
     info = parse_info(done.stdout)
-    wanted = {**KEYS, **(LAYER_KEYS if validation else {})}
+    wanted = {**KEYS, **(LAYER_KEYS if validation else {}), **POWER_KEYS}
     assert list(info) == list(wanted), f"keys {list(info)}, not {list(wanted)}"
     wrong = {key: value for key, value in info.items() if not re.fullmatch(wanted[key], value)}
     assert not wrong, f"values not of their form: {wrong}"

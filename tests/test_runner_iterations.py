@@ -254,6 +254,31 @@ def line_of(row):
     return " ".join((row.op, row.variant, row.kind, row.precision, row.determinism))
 
 
+NVML_REFRESH_MS = 1000  # common/include/bk/power_state.h, kNvmlRefresh
+
+
+def test_a_short_run_counts_only_the_sample_after_it(listed, tmp_path):
+    """NVML's reading can still show the card's state from before the run for about a second
+    (common/include/bk/power_state.h, kNvmlRefresh): op00_saxpy naive with --warmup 0 --iters 2 takes a few
+    milliseconds after its state reader opened, so none of its 3 timed samples counts, and the runner reads one more
+    once it can, after the last launch (settle_ms > 0): 4 samples, 1 counted. A bk_vk run whose lead-in took that
+    long or more counts every sample instead, with no sample after it."""
+    found = listed()
+    command = iteration_command(found, tmp_path)
+    if command is None:
+        return
+    saxpy_naive(found)
+    out = tmp_path / "out"
+    done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), out, "--warmup", "0", "--iters", "2")
+    assert done.returncode == 0, describe(done)
+    power = timing_of(out)["power_state"]
+    assert power["reason"] is None, power
+    if power["lead_in_ms"] >= NVML_REFRESH_MS:
+        assert (power["samples"], power["counted"], power["settle_ms"]) == (3, 3, 0), power
+    else:
+        assert (power["samples"], power["counted"]) == (4, 1) and 0 < power["settle_ms"] <= NVML_REFRESH_MS, power
+
+
 def test_the_restore_is_needed_for_saxpy_to_pass(listed, harness, tmp_path):
     """saxpy updates y in place, so without the restore a run's second iteration starts from the first one's y. That
     fails the comparison: y after two saxpy steps is outside the tolerance (and the expected y is not the input y,
@@ -949,9 +974,10 @@ def test_the_checks_after_each_launch_are_outside_the_timer(listed, tmp_path, va
     """On a case of LARGE zeros (x, and out not in place), each launch of an empty kernel is followed by the checks:
     every guard, and a download of out (LARGE elements, 64 MiB) compared with the first launch's (empty_launch,
     deterministic) or folded into its envelope (empty_launch_nondet). The time per launch, from the process wall
-    times of runs of 2 and 2 + EXTRA_LAUNCHES launches (the shorter of two runs each), is dominated by them; the
-    median device time and the median host wall-clock time, which the runner takes around the launch alone, are at
-    most EMPTY_FRACTION of it."""
+    times of runs of 2 and 2 + EXTRA_LAUNCHES launches (the shorter of two runs each, less the lead-in and the wait
+    for a sample of the card's state that timing.json records), is dominated by them; the median device time and
+    the median host wall-clock time, which the runner takes around the launch alone, are at most EMPTY_FRACTION of
+    it."""
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
@@ -965,9 +991,13 @@ def test_the_checks_after_each_launch_are_outside_the_timer(listed, tmp_path, va
                 out = work_dir / f"{iters}-{attempt}"
                 started = time.monotonic()
                 done = run(check_command(found), RELU, variant, case, out, "--warmup", "0", "--iters", str(iters))
-                seconds[iters] = min(seconds[iters], time.monotonic() - started)
+                elapsed = time.monotonic() - started
                 assert done.returncode == 0, describe(done)
                 timing = timing_of(out)
+                # The lead-in before the first timed launch (bk_vk) and the wait after the last for a sample of the
+                # card's state (a short run), of varying length: not a launch's
+                power = timing["power_state"]
+                seconds[iters] = min(seconds[iters], elapsed - (power["lead_in_ms"] + power["settle_ms"]) / 1000)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     per_launch_ms = (seconds[2 + EXTRA_LAUNCHES] - seconds[2]) / EXTRA_LAUNCHES * 1000

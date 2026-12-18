@@ -19,7 +19,8 @@ the second time with no CUDA device visible (CUDA_VISIBLE_DEVICES empty) and the
 libnvidia-*; libGLX_nvidia, the NVIDIA Vulkan driver), so neither CUDA nor Vulkan reached the GPU. A Tenstorrent
 device opened through a library the runner already links is not seen by this check. Its mirror,
 test_the_direct_kinds_use_the_device, runs passthrough and zeros on a real case (tests/test_fake_runner.py's copy of
-cases/op02_softmax_ce/model_b100): a hardware runner must use its device for them.
+cases/op02_softmax_ce/model_b100): a hardware runner must use its device for them. `info` of bk_cuda and bk_vk uses
+the device as well (test_info_gives_the_cards_state: the card's pstate and maximum clocks).
 """
 
 import json
@@ -251,6 +252,32 @@ def test_list_stubs_and_errors_use_no_device(listed, tmp_path):
 # driver is libGLX_nvidia.
 DEVICES = {"cuda": {"hide": {"CUDA_VISIBLE_DEVICES": ""}, "says": "cudaErrorNoDevice", "loads": "libcuda.so"},
            "vk": {"hide": {"VK_ICD_FILENAMES": os.devnull}, "says": "no Vulkan device", "loads": "libGLX_nvidia.so"}}
+
+
+POWER_INFO_KEYS = ("pstate", "max_mem_clock_mhz", "max_core_clock_mhz")  # common/include/bk/power_state.h
+
+
+def test_info_gives_the_cards_state(listed, tmp_path):
+    """`info` of bk_cuda and bk_vk ends with the card's current pstate and maximum memory and SM clocks, read through
+    NVML: each key once, a number, and the maxima those nvidia-smi reads for the card (a read-only query; the
+    runners print no identifier of the card). The fake runner has no card and prints none of them. Like the direct
+    kinds, it uses the device: the runner opens it after the session's device check."""
+    found = listed()
+    done = run(found, tmp_path, ["info"])
+    assert done.returncode == 0, describe(done)
+    pairs = [line.split(": ", 1) for line in done.stdout.splitlines()]
+    info = {key: value for key, value in pairs if key in POWER_INFO_KEYS}
+    if found.backend not in ("cuda", "vk"):
+        assert info == {}, info
+        return
+    assert [key for key, _ in pairs if key in POWER_INFO_KEYS] == list(POWER_INFO_KEYS), done.stdout
+    assert all(re.fullmatch(r"\d+", value) for value in info.values()), info
+    smi = subprocess.run(["nvidia-smi", "--query-gpu=clocks.max.memory,clocks.max.sm", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert smi.returncode == 0, smi.stderr
+    maxima = [line.replace(" ", "").split(",") for line in smi.stdout.splitlines()]
+    assert [info["max_mem_clock_mhz"], info["max_core_clock_mhz"]] in maxima, (info, smi.stdout)
+    assert 0 <= int(info["pstate"]) <= 15
 
 
 @pytest.mark.parametrize("variant", ["passthrough", "zeros"])

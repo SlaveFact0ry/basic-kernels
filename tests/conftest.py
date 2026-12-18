@@ -160,7 +160,8 @@ of this harness, which the outcomes above judge and which the runners and other 
   specialization constants that the run's pipelines were created with (bk_vk's --spec), an object whose keys are
   shader names and whose values are objects of decimal specialization constant ids (0 to 4294967295) to a number or
   true or false, {} for a run of a kind other than kernel (no pipeline); backend, op and variant those of the run,
-  case the case directory's name; warmup
+  case the case directory's name; for bk_cuda and bk_vk with a device timer, "power_state" and "comparable"
+  (power_problems; absent from every run that times nothing, and from every other runner's); warmup
   the --warmup given, an int; timer: for a kernel the backend's device timer (DEVICE_TIMERS), for every other
   kind "none". With "none", iters_ms is [], median_ms and host_wall_ms are null; with a device timer, iters_ms
   holds --iters finite times >= 0, median_ms is their median (within MEDIAN_TOLERANCE_MS), host_wall_ms a
@@ -262,6 +263,14 @@ ENVELOPES = {"min": "the minimum over every launch", "max": "the maximum over ev
 TIMING_KEYS = ("backend", "op", "variant", "case", "timer", "warmup", "iters_ms", "median_ms", "host_wall_ms")
 DEVICE_TIMERS = {"cuda": "cudaEvent", "vk": "vk_timestamp", "tt": "tt_device_profiler"}  # CONTEXT §7's timers
 SPEC_BACKENDS = ("vk",)  # timing.json has "spec", {"<shader>": {"<id>": value}} (spec_problems), for bk_vk only
+# timing.json of a timed bk_cuda or bk_vk run: the card's state (common/include/bk/power_state.h), and whether every
+# sample's memory clock was at least MIN_MEM_CLOCK_RATIO of the card's maximum. It qualifies the times only: no
+# comparison of outputs and no verdict of the tests here depends on "comparable".
+POWER_STATE_BACKENDS = ("cuda", "vk")
+POWER_KEYS = ("reason", "max_mem_clock_mhz", "max_core_clock_mhz", "min_mem_clock_ratio", "samples", "counted",
+              "before", "after", "mem_clock_mhz_min", "mem_clock_mhz_max", "lead_in_ms", "settle_ms")
+SAMPLE_KEYS = ("pstate", "mem_clock_mhz", "core_clock_mhz")
+MIN_MEM_CLOCK_RATIO = 0.97  # bk/power_state.h's kMinMemClockRatio (PROVISIONAL there, with its basis)
 SPEC_ID = re.compile(r"0|[1-9][0-9]{0,9}")  # a specialization constant id in decimal (at most 2**32 - 1, spec_problems)
 OUTPUT_DIRECTORIES = {"tt": ("tt_profiler",)}  # TT_METAL_PROFILER_DIR=<out_dir>/tt_profiler
 # median_ms against the median of iters_ms: both are printed by the runner, so they may differ in the last digit
@@ -948,7 +957,9 @@ def timing_problems(text, rc, case, warmup, iters):
         return [f"timing.json is not JSON: {error}"]
     if not isinstance(timing, dict):
         return [f"timing.json is a JSON {type(timing).__name__}, not an object"]
-    keys = TIMING_KEYS + (("spec",) if rc.backend in SPEC_BACKENDS else ())
+    timed = rc.backend in POWER_STATE_BACKENDS and timing.get("timer", "none") != "none"
+    keys = TIMING_KEYS + (("power_state", "comparable") if timed else ()) + (
+        ("spec",) if rc.backend in SPEC_BACKENDS else ())
     missing = [key for key in keys if key not in timing]
     unknown = [key for key in timing if key not in keys]
     if missing or unknown:
@@ -981,6 +992,77 @@ def timing_problems(text, rc, case, warmup, iters):
             problems.append(f'timing.json "host_wall_ms" is {timing["host_wall_ms"]!r}, not a finite number >= 0')
     if rc.backend in SPEC_BACKENDS:
         problems += spec_problems(timing["spec"], rc.row.kind)
+    if timed:
+        problems += power_problems(timing["power_state"], timing["comparable"], iters)
+    return problems
+
+
+def _is_count(value):
+    """An int, not a bool."""
+    return type(value) is int
+
+
+def power_problems(power, comparable, iters):
+    """The ways timing.json's "power_state" and "comparable" break their schema (common/include/bk/power_state.h):
+    exactly POWER_KEYS; reason null or a text; the card's maximum clocks positive ints or null; the ratio
+    MIN_MEM_CLOCK_RATIO; samples an int, --iters + 1 (before the first timed launch and after each) or one more (after
+    a run too short for any of them to count) when reason is null; counted an int from 0 to samples, at least 1 when
+    reason is null; before and after exactly SAMPLE_KEYS (pstate 0 to 15 or null, clocks positive ints), set when
+    reason is null; the lowest and highest memory clock of the samples that count, null exactly when none counts;
+    lead_in_ms and settle_ms numbers >= 0; and "comparable" true exactly when reason is null, a sample counts and the
+    lowest memory clock is at least the ratio times the maximum, recomputed here."""
+    if not isinstance(power, dict) or sorted(power) != sorted(POWER_KEYS):
+        return [f'timing.json "power_state" is {power!r}, not an object of exactly {", ".join(POWER_KEYS)}']
+    problems = []
+    reason = power["reason"]
+    if not (reason is None or (isinstance(reason, str) and reason)):
+        problems.append(f'timing.json "power_state" "reason" is {reason!r}, not null or a text')
+    for key in ("max_mem_clock_mhz", "max_core_clock_mhz", "mem_clock_mhz_min", "mem_clock_mhz_max"):
+        if not (power[key] is None or (_is_count(power[key]) and power[key] > 0)):
+            problems.append(f'timing.json "power_state" "{key}" is {power[key]!r}, not null or an int > 0')
+    if power["min_mem_clock_ratio"] != MIN_MEM_CLOCK_RATIO or not _is_number(power["min_mem_clock_ratio"]):
+        problems.append(f'timing.json "power_state" "min_mem_clock_ratio" is {power["min_mem_clock_ratio"]!r}, not '
+                        f"{MIN_MEM_CLOCK_RATIO} (bk/power_state.h)")
+    for key in ("lead_in_ms", "settle_ms"):
+        if not (_is_number(power[key]) and power[key] >= 0):
+            problems.append(f'timing.json "power_state" "{key}" is {power[key]!r}, not a number >= 0')
+    samples, counted = power["samples"], power["counted"]
+    if not (_is_count(samples) and 0 <= samples <= iters + 2 and (reason is not None or samples in (iters + 1,
+                                                                                                     iters + 2))):
+        problems.append(f'timing.json "power_state" "samples" is {samples!r}: {iters + 1} (--iters + 1) or {iters + 2} '
+                        "when every sample was read, fewer only with a reason")
+    elif not (_is_count(counted) and 0 <= counted <= samples and (reason is not None or counted >= 1)):
+        problems.append(f'timing.json "power_state" "counted" is {counted!r}: from 0 to "samples", at least 1 '
+                        "without a reason")
+    for key in ("before", "after"):
+        sample = power[key]
+        if sample is None:
+            if reason is None:
+                problems.append(f'timing.json "power_state" "{key}" is null but there is no "reason"')
+            continue
+        if not isinstance(sample, dict) or sorted(sample) != sorted(SAMPLE_KEYS):
+            problems.append(f'timing.json "power_state" "{key}" is {sample!r}, not null or an object of exactly '
+                            f'{", ".join(SAMPLE_KEYS)}')
+        elif not (sample["pstate"] is None or (_is_count(sample["pstate"]) and 0 <= sample["pstate"] <= 15)):
+            problems.append(f'timing.json "power_state" "{key}" "pstate" is {sample["pstate"]!r}, not null or 0 to 15')
+        elif not all(_is_count(sample[name]) and sample[name] > 0 for name in ("mem_clock_mhz", "core_clock_mhz")):
+            problems.append(f'timing.json "power_state" "{key}" has a clock that is not an int > 0: {sample!r}')
+    if problems:
+        return problems
+    low, high = power["mem_clock_mhz_min"], power["mem_clock_mhz_max"]
+    if reason is None and None in (power["max_mem_clock_mhz"], power["max_core_clock_mhz"]):
+        problems.append('timing.json "power_state" has a null maximum clock but no "reason"')
+    if (low is None) != (counted == 0) or (high is None) != (counted == 0):
+        problems.append('timing.json "power_state": "mem_clock_mhz_min" and "mem_clock_mhz_max" are set exactly when a '
+                        f'sample counts ("counted" {counted})')
+    elif low is not None and low > high:
+        problems.append(f'timing.json "power_state": "mem_clock_mhz_min" {low} is above "mem_clock_mhz_max" {high}')
+    expected = (reason is None and counted >= 1 and low is not None and power["max_mem_clock_mhz"] is not None
+                and low >= MIN_MEM_CLOCK_RATIO * power["max_mem_clock_mhz"])
+    if not isinstance(comparable, bool) or comparable != expected:
+        problems.append(f'timing.json "comparable" is {comparable!r}; recomputed from "power_state" it is {expected} '
+                        f'(a sample that counts, and the lowest memory clock {low} of those at least '
+                        f'{MIN_MEM_CLOCK_RATIO} of the maximum {power["max_mem_clock_mhz"]})')
     return problems
 
 
