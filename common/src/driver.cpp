@@ -122,6 +122,9 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   if (args.selftest == Selftest::DropBarrier) {
     throw Error("--selftest drop-barrier is not implemented in this runner yet");
   }
+  if (!args.spec.empty()) {  // the command line accepts it from bk_vk only, whose pipelines are to apply it
+    throw Error("--spec is not implemented in this runner yet");
+  }
   // A kernel runs on the iteration path; passthrough and zeros, which have no op body, run directly, except under
   // --selftest skip-op, which takes every kind through the iteration path without its body.
   const bool iterated = found->kind == Kind::Kernel || args.selftest == Selftest::SkipOp;
@@ -158,6 +161,7 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   timing.variant = found->variant;
   timing.case_name = case_.name();
   timing.warmup = args.warmup;
+  if (runner.spec) timing.spec.emplace();  // bk_vk: no pipeline yet, so no specialization constant applied
   RunOutputs outputs;
   if (iterated) {
     std::optional<RunOutputs> written = iterate(backend, case_, *found, inputs, args, runner, timing);

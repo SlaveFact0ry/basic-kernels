@@ -31,7 +31,10 @@ variables (for example `TT_METAL_HOME` for the `tt` preset), never from committe
 compiles the shaders with `glslc` from the LunarG Vulkan SDK: set `VULKAN_SDK` to the SDK directory for the
 machine's architecture (the one whose `bin/` holds `glslc`), or pass `-DVulkan_GLSLC_EXECUTABLE=<path of glslc>`.
 After a build, `ctest --preset cuda` runs the CUDA runner's start-up checks of its registry, and
-`ctest --preset vulkan` checks the compiled SPIR-V modules; neither uses a GPU.
+`ctest --preset vulkan` those of the Vulkan runner and checks the compiled SPIR-V modules; neither uses a GPU.
+`bk_vk` uses the system's Vulkan headers and loader (`bk_vk info` prints the loader's version); with
+`BK_VK_VALIDATION=1` it loads the Vulkan validation layer with synchronisation validation, and any validation message
+ends the run with exit 1.
 
 ## CPU-only checks
 

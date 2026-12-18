@@ -45,6 +45,15 @@ void write_timing_json(const std::filesystem::path& path, const Timing& timing) 
   std::string iters = "[";
   for (size_t i = 0; i < timing.iters_ms.size(); ++i) iters += (i > 0 ? ", " : "") + json_number(timing.iters_ms[i]);
   iters += "]";
+  std::string spec;
+  if (timing.spec) {
+    spec = ",\n  \"spec\": {";
+    for (size_t i = 0; i < timing.spec->size(); ++i) {
+      const auto& [id, value] = (*timing.spec)[i];
+      spec += (i > 0 ? ", " : "") + json_string(std::to_string(id)) + ": " + value;
+    }
+    spec += "}";
+  }
   const std::string text = "{\n  \"backend\": " + json_string(timing.backend) +              //
                            ",\n  \"op\": " + json_string(timing.op) +                        //
                            ",\n  \"variant\": " + json_string(timing.variant) +              //
@@ -54,7 +63,7 @@ void write_timing_json(const std::filesystem::path& path, const Timing& timing) 
                            ",\n  \"iters_ms\": " + iters +                                   //
                            ",\n  \"median_ms\": " + json_optional(timing.median_ms) +        //
                            ",\n  \"host_wall_ms\": " + json_optional(timing.host_wall_ms) +  //
-                           "\n}\n";
+                           spec + "\n}\n";
   write_file(path, {text});
 }
 

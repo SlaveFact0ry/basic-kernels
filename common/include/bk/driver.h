@@ -23,7 +23,7 @@ struct Runner {
   std::string_view backend;       // "cuda", "vk" or "tt": the runner is bk_<backend> (CONTEXT §7)
   unsigned ops_bit;               // the backend's bit in ops.def: kCuda, kVk or kTt (bk/registry.h)
   std::string_view device_timer;  // timing.json's "timer" of a kernel run: "cudaEvent", ... (CONTEXT §7)
-  bool spec = false;              // accepts --spec (bk_vk only)
+  bool spec = false;              // accepts --spec and writes "spec" in timing.json (bk_vk only)
   bool drop_barrier = false;      // accepts --selftest drop-barrier (bk_vk only)
 };
 

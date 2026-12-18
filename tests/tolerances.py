@@ -229,6 +229,19 @@ PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # first such kernel revisits this under the revision rule above. Every launch of such a kernel is judged by this
     # table, through the minimum and maximum over its launches that the runner writes (tests/conftest.py).
     ("cuda", "fp32", "nondet"): FP32,
+    # bk_vk's deterministic float32 kernels. As for bk_cuda's key: the owner accepted FP32 as the provisional table
+    # of float32 kernels whatever their order of summation, so this key names the same table object and none of its
+    # values is Vulkan's own. An entry that a Vulkan kernel shows to need another value is changed under the revision
+    # rule above, with its own basis; a key whose values differ from FP32 needs a derivation of its own that
+    # tests/test_tolerances.py covers.
+    ("vk", "fp32", "det"): FP32,
+    # bk_vk's nondeterministic float32 kernels (registered .deterministic = false: atomics, whose order of additions
+    # can change between runs). The same table object and the same basis as bk_cuda's nondet key: FP32's must-pass
+    # computations include several summation orders, the orders an atomic kernel actually takes have not been
+    # measured, so the first such kernel revisits this under the revision rule above. Every launch of such a kernel is
+    # judged by this table, through the minimum and maximum over its launches that the runner writes
+    # (tests/conftest.py).
+    ("vk", "fp32", "nondet"): FP32,
 }
 
 # Per-variant overrides: {runner key: {(op, variant, output): Override(tol, reason)}}, a limit in place of the

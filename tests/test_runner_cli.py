@@ -242,7 +242,11 @@ def test_list_stubs_and_errors_use_no_device(listed, tmp_path):
 
 # How a hardware runner's device is hidden from it, the error it then gives, and the driver library that a run on the
 # device loads. A hardware backend without an entry fails test_the_direct_kinds_use_the_device: its stage adds one.
-DEVICES = {"cuda": {"hide": {"CUDA_VISIBLE_DEVICES": ""}, "says": "cudaErrorNoDevice", "loads": "libcuda.so"}}
+# vk: the Vulkan loader reads only the driver manifests VK_ICD_FILENAMES names (the system's loader 1.3.204 ignores the
+# newer name, VK_DRIVER_FILES), and /dev/null names none, so the loader has no driver and no device; the NVIDIA Vulkan
+# driver is libGLX_nvidia.
+DEVICES = {"cuda": {"hide": {"CUDA_VISIBLE_DEVICES": ""}, "says": "cudaErrorNoDevice", "loads": "libcuda.so"},
+           "vk": {"hide": {"VK_ICD_FILENAMES": os.devnull}, "says": "no Vulkan device", "loads": "libGLX_nvidia.so"}}
 
 
 @pytest.mark.parametrize("variant", ["passthrough", "zeros"])

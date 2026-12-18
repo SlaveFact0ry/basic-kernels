@@ -1,9 +1,11 @@
 // timing.json, the last file of a run (CONTEXT §7): written after every output, so that it marks a complete run.
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace bk {
@@ -22,6 +24,10 @@ struct Timing {
   std::vector<double> iters_ms;
   std::optional<double> median_ms;
   std::optional<double> host_wall_ms;
+  // bk_vk only (--spec): the specialization constants that the run's pipelines were created with, each id with its
+  // value as JSON text (a number, true or false), written last as the object "spec"; empty, {}, for a run that
+  // created no pipeline. Unset for the other runners, whose timing.json has no "spec".
+  std::optional<std::vector<std::pair<uint32_t, std::string>>> spec;
 };
 
 // Writes timing as JSON to path; a time that is not finite is an Error.

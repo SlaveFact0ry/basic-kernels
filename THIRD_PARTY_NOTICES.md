@@ -54,8 +54,10 @@ SOFTWARE.
 - Source: https://github.com/Pseudo-Lab/Cross-Platform-AI
 - Commit: `410ca1d9c50b0369eda2bf3dc8ed5ec5c7367051`
 - License file: `LICENSE`
-- Used in: `backends/vulkan/vk/`, a host wrapper restructured from `examples/13-multiple-dispatches/main.cpp`;
-  the header of each derived file lists the source and the modifications.
+- Used in: `backends/vulkan/vk/`, a host wrapper restructured from `examples/13-multiple-dispatches/main.cpp`,
+  whose multiple-dispatch parts follow the code blocks of `examples/13-multiple-dispatches/README.md` (the README
+  carries no license of its own and is used under the repository's MIT License below); the header of each derived
+  file lists the sources and the modifications.
 
 ```text
 MIT License
