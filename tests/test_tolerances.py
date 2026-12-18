@@ -2,14 +2,15 @@
 table covering every output of OPS, the candidate test on the dumped cases, the values being the rule's for the
 pinned must-pass measurements or widened under the revision rule, and the overrides being valid and tested.
 
-The candidate test (test_candidates_under_the_table): at every fp32 key's values, on every case in cases/
-(seed 0), every must-pass computation of tests/fp32_candidates.py (a correct float32 computation) passes
-compare() on every output, and every computation tagged must fail in the case's label (a plausible wrong one)
-fails it on some output. The tags were set by distances to the fp64 file; these tests judge each op
-against its prescribed file (the entry's Tol.ref: fp64 for BatchNorm, fp32 otherwise). A must-fail computation
-that the values do not catch is not fixed by changing a value: it is pinned in UNCAUGHT with its ratio and
-reason, and its test is a strict xfail (an XFAIL line in the summary; if it starts to be caught, XPASS fails the
-run, so the list stays exact). Computations "not detectable" or "correct, other" are not parametrised;
+The candidate test (test_candidates_under_the_table): at the values of every distinct table of the fp32 keys
+(once per table object, under its first key, the ids naming every key that shares it: tests/tolerances.py,
+tables()), on every case in cases/ (seed 0), every must-pass computation of tests/fp32_candidates.py (a correct
+float32 computation) passes compare() on every output, and every computation tagged must fail in the case's label
+(a plausible wrong one) fails it on some output. The tags were set by distances to the fp64 file; these tests
+judge each op against its prescribed file (the entry's Tol.ref: fp64 for BatchNorm, fp32 otherwise). A must-fail
+computation that the values do not catch is not fixed by changing a value: it is pinned in UNCAUGHT with its
+ratio and reason, and its test is a strict xfail (an XFAIL line in the summary; if it starts to be caught, XPASS
+fails the run, so the list stays exact). Computations "not detectable" or "correct, other" are not parametrised;
 `python -m tests.fp32_candidates --tolerances` reports their ratios.
 
 Overrides (tests/tolerances.py, OVERRIDES, and its rule there): an override is the owner's instrument for a
@@ -77,16 +78,21 @@ from tests import fp32_candidates as fc
 from tests import test_harness_negative as negative
 from tests import tolerances
 from tests.compare import Refs, Tol, compare
-from tests.tolerances import EQUAL, EXACT, PROVISIONAL, Override, OverrideInForce, isclose, lookup, override_problems
+from tests.tolerances import (EQUAL, EXACT, PROVISIONAL, Override, OverrideInForce, isclose, lookup, override_problems,
+                              table_id, tables)
 
 VALUES_FILE = Path(__file__).with_name("fp32_candidates_tolerances.md")
 REPOSITORY = Path(__file__).resolve().parents[1]  # notes/ references are relative to it
 COMMAND = "uv run python -m tests.fp32_candidates --tolerances --seed 0 --seed 1 --seed 2 --seed 3 --seed 4"
 FP32_KEYS = [key for key in PROVISIONAL if key[1] == "fp32"]
+# The distinct tables of the fp32 keys (tolerances.tables()), each as the keys that name it: the candidate test runs
+# once per table, under its first key, its ids naming every key of the table.
+FP32_TABLES = [keys for keys, _ in tables() if keys[0][1] == "fp32"]
 KEY = ("fake", "fp32", "det")  # the key of the unit tests' fabricated overrides
 CASES = case_files.dumped_cases()
 
-# Must-fail computations the values do not catch: {(key, op, case label, computation): (ratio, reason)}. Empty:
+# Must-fail computations the values do not catch: {(key, op, case label, computation): (ratio, reason)}, key the
+# first key of its table (FP32_TABLES). Empty:
 # at seeds 0 to 4 every must-fail computation fails (VALUES_FILE, "Must-fail computations not caught").
 UNCAUGHT = {}
 
@@ -136,12 +142,12 @@ def test_lookup_has_no_default():
     assert lookup("cuda", "fp32", "det", "op00_saxpy", "y") is lookup("fake", "fp32", "det", "op00_saxpy", "y")
 
 
-@pytest.mark.parametrize("key", list(PROVISIONAL), ids="/".join)
-def test_table_covers_every_op_output(key):
-    """Every (op, output) of OPS has an entry, and no entry names an op or output that OPS does not have.
-    Entries are isclose bounds (EXACT, bitwise, is for passthrough only) against the file the rule judges
-    the op by: fp64 for BatchNorm, fp32 otherwise."""
-    table = PROVISIONAL[key]
+@pytest.mark.parametrize("keys", [keys for keys, _ in tables()], ids=table_id)
+def test_table_covers_every_op_output(keys):
+    """In every distinct table (tolerances.tables(), with all the keys that name it): every (op, output) of OPS has an
+    entry, and no entry names an op or output that OPS does not have. Entries are isclose bounds (EXACT, bitwise,
+    is for passthrough only) against the file the rule judges the op by: fp64 for BatchNorm, fp32 otherwise."""
+    table = PROVISIONAL[keys[0]]
     assert set(table) == _op_outputs()
     for (op, output), tol in table.items():
         assert isinstance(tol, Tol) and isinstance(tol.bound, type(isclose(0.0, 0.0))), (op, output, tol)
@@ -301,7 +307,8 @@ def _results(case):
                 outputs = fc.run(case.op, candidate, spec, inputs)
             per_output = {}
             for name, actual in outputs.items():
-                verdicts = {key: compare(actual, refs[name], lookup(*key, case.op, name)) for key in FP32_KEYS}
+                verdicts = {keys[0]: compare(actual, refs[name], lookup(*keys[0], case.op, name))
+                            for keys in FP32_TABLES}
                 measured = None
                 if candidate.role == "must pass":
                     e = getattr(refs[name], ref).astype(np.float64)
@@ -326,8 +333,11 @@ def _verdicts(case, computation, key, variant):
 
 
 def _entry_id(key, variant):
-    """A parameter id's first part: the key's table (variant None), or variant's overrides under the key."""
-    return "/".join(key) if variant is None else f"{'/'.join(key)}/override-{variant}"
+    """A parameter id's first part: the key's table, named by all its keys (variant None), or variant's overrides
+    under the key."""
+    if variant is None:
+        return table_id(next(keys for keys, _ in tables() if key in keys))
+    return f"{'/'.join(key)}/override-{variant}"
 
 
 def _override_entries():
@@ -337,11 +347,12 @@ def _override_entries():
 
 
 def _candidate_params():
-    """Under every fp32 key's table (variant None), one parameter per computation the candidate test checks in a
-    case: must pass, and tagged must fail there. Under every (key, op, variant) with an override, one per
-    must-pass computation on every case of the op (what the override admits: test_what_an_override_admits)."""
+    """Under every distinct table of the fp32 keys (variant None), under its first key, one parameter per
+    computation the candidate test checks in a case: must pass, and tagged must fail there. Under every (key, op,
+    variant) with an override, one per must-pass computation on every case of the op (what the override admits:
+    test_what_an_override_admits)."""
     params = []
-    for key in FP32_KEYS:
+    for key in (keys[0] for keys in FP32_TABLES):
         for case in CASES:
             label = fc.label_of(case.name)
             for candidate in _computations(case.op, label):
@@ -700,7 +711,9 @@ def test_every_key_has_a_derivation_the_tests_cover():
     """Every key of PROVISIONAL is one whose values the revision test checks against a derivation and the
     candidate test checks against computations: today the fp32 keys, each naming FP32. A key outside that set (a
     Tenstorrent key with a table of its own, a key of another precision) would pass only the structural tests, so
-    it fails here until its stage adds what covers it."""
+    it fails here until its stage adds what covers it. The candidate test runs once per distinct table
+    (FP32_TABLES), so every fp32 key must be among the keys of one of them."""
+    assert sorted(key for keys in FP32_TABLES for key in keys) == sorted(FP32_KEYS), "an fp32 key without its table"
     uncovered = _uncovered(PROVISIONAL)
     assert not uncovered, (
         f"PROVISIONAL keys {uncovered} have no derivation that tests/test_tolerances.py covers (it covers the fp32 "

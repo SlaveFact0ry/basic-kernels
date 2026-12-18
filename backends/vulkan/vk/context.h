@@ -14,9 +14,9 @@
 // (ValidationLog); the device is chosen by vendor ID 0x10DE, discrete type, API version 1.3 and a compute queue
 // family with timestamps, a compute-only family preferred (the original takes the first device with Vulkan 1.3 and
 // any compute family); the logical device enables shaderFloat16, 16-bit storage, subgroup size control and, when
-// supported, VK_EXT_shader_atomic_float (the original enables no feature); memory types can be preferred, not only
-// required; NVIDIA's shader disk cache is off unless the user sets it up (context.cpp); the device facts of
-// `bk_vk info` are new.
+// supported, VK_EXT_shader_atomic_float and VK_KHR_shader_clock's device clock (the original enables no feature);
+// memory types can be preferred, not only required; NVIDIA's shader disk cache is off unless the user sets it up
+// (context.cpp); the device facts of `bk_vk info` are new.
 #pragma once
 
 #include <atomic>
@@ -42,11 +42,16 @@ class ValidationLog {
 
   size_t count() const { return count_; }
 
-  // Throws bk::Error when a message was reported: any validation message ends the run with exit 1.
-  void check() const;
+  // Throws bk::Error when a message was reported: any validation message ends the run with exit 1. The error is
+  // then the run's, and reported() true, so that it is printed once.
+  void check();
+
+  // Whether check() has thrown for the messages counted so far.
+  bool reported() const { return reported_ == count_; }
 
  private:
   std::atomic<size_t> count_{0};
+  size_t reported_ = 0;  // the count when check() last threw
 };
 
 // BK_VK_VALIDATION: "1" turns validation on; unset, empty or "0" leaves it off (the layer is not loaded); any other
@@ -71,6 +76,8 @@ class Context {
   uint32_t queue_family() const { return queue_family_; }
   const ::vk::PhysicalDeviceLimits& limits() const { return properties_.limits; }
   uint32_t timestamp_valid_bits() const { return timestamp_valid_bits_; }
+  uint32_t subgroup_size_min() const { return subgroup_size_min_; }
+  uint32_t subgroup_size_max() const { return subgroup_size_max_; }
 
   // The index of a memory type that `allowed` (a resource's memoryTypeBits) admits and that has every flag of
   // `required`; among those, the first that also has every flag of `preferred`, else the first. bk::Error if none.
@@ -103,6 +110,7 @@ class Context {
   bool atomic_float_ = false;  // VK_EXT_shader_atomic_float supported, so enabled
   ::vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT atomic_float_features_;
   bool robust_buffer_access_ = false;  // as enabled in the logical device
+  bool shader_device_clock_ = false;   // VK_KHR_shader_clock's shaderDeviceClock, enabled when supported
   ::vk::raii::Device device_ = nullptr;
   ::vk::raii::Queue queue_ = nullptr;
 };

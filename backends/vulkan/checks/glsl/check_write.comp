@@ -1,0 +1,16 @@
+// A check shader: target[first + k] = 0 for k < count (a write out of range when first + k is outside target).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) buffer Target { uint target[]; };
+
+layout(push_constant) uniform Push {
+  int first;
+  uint count;
+};
+
+void main() {
+  const uint k = gl_GlobalInvocationID.x;
+  if (k < count) target[first + int(k)] = 0u;
+}

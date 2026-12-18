@@ -31,28 +31,33 @@ struct Device {
 };
 
 // A buffer the op is handed, with guard regions (bk/guard.h) before and after its payload in one VkBuffer:
-// kGuardBytes, the payload, kGuardBytes. payload() is the payload's range (offset kGuardBytes, a multiple of
-// minStorageBufferOffsetAlignment, which Vulkan bounds by 256), from whose start a shader indexes through a
-// storage-buffer descriptor of that range. When created, the payload is zero-filled and each guard filled with word,
-// in one command buffer.
+// kGuardBytes, the payload, kGuardBytes. When created, the payload is zero-filled and each guard filled with word, in
+// one command buffer. payload() is the payload's range (offset kGuardBytes, a multiple of
+// minStorageBufferOffsetAlignment, which Vulkan bounds by 256): what transfers read and write. binding() is what a
+// descriptor binds: from the payload's start to the end of the guard after it, so that a shader indexes from the
+// payload's start and an access just past its end lands in that guard.
 //
-// What the guards can catch. bk_vk enables no robustness feature (robustBufferAccess is off, `bk_vk info`), so for
-// Vulkan a shader's access outside its descriptor's range is undefined behaviour; with robustBufferAccess on, Vulkan
-// would bound it by the range (a load returns 0 or some value of the buffer's memory, a store is dropped or lands
-// somewhere in that memory). This driver bounds such accesses either way. Measured on the RTX 3090 with driver 580,
-// with the feature off and on, a descriptor of a payload of 1024 elements, device-local memory: a store one element,
-// 100 elements or past the guard outside the range, after its end or before its start, is dropped, and such a load
-// returns 0. So the guards see nothing of what a shader does through a descriptor of the payload's range: an
-// out-of-range store leaves every buffer as it was, and an out-of-range load reads 0, not the NaN marker, which only
-// the comparison of the outputs can notice. What they catch is a transfer, of the runner or of a host file
-// (Cmd::fill, Cmd::copy, a raw command), that reaches past the payload; and on a driver that does not bound a
-// shader's accesses, one just outside the range lands in a guard, as on CUDA. Not caught on any driver, as on CUDA:
-// an access farther than the guard, a write of the marker's own bits, a write into an input's payload.
+// What the guards catch, and what they do not. bk_vk enables no robustness feature (robustBufferAccess is off,
+// `bk_vk info`), so for Vulkan a shader's access outside its descriptor's range is undefined behaviour. This driver
+// bounds such accesses anyway: measured with NVIDIA driver 580.196.11, robustBufferAccess off and on, a store
+// outside a descriptor's range is dropped and a load returns 0. With the binding above:
+// - a load past the payload's end, up to the guard's 4096 elements, reads the NaN marker, so the output is not finite
+//   and the comparison fails it; a store there changes the marker, and the check of the guards after the launch ends
+//   the run with exit 1 (the common core's message);
+// - an access before the payload's start, beyond the guard after it, or whose index wraps around, falls outside the
+//   descriptor's range: on this driver a store is dropped and a load reads 0, which no guard sees (a load of 0 may
+//   still fail the comparison); by the specification it is undefined. Not caught on any driver, as on CUDA: a write
+//   of the marker's own bits, a write into an input's payload;
+// - a transfer of the runner or of a host file (Cmd::fill, Cmd::copy, a raw command) that reaches past the payload,
+//   before or after it, changes a guard and is caught.
+// A shader's runtime array therefore has length() = the tensor's elements + 4096: an element count must come from
+// push constants (as op00_saxpy's n does), never from length().
 class GuardedBuffer {
  public:
   GuardedBuffer(Device& device, size_t bytes, uint32_t word, std::string role, std::string name);
 
   BufferRange payload() const { return buffer_.range(kGuardBytes, bytes_); }
+  BufferRange binding() const { return buffer_.range(kGuardBytes, bytes_ + kGuardBytes); }
   size_t bytes() const { return bytes_; }
 
   void upload(const std::vector<std::byte>& host);    // host.size() must be bytes()

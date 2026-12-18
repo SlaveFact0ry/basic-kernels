@@ -1,0 +1,20 @@
+// A check shader: one invocation that keeps the device busy for `ns` units of the device's realtime clock
+// (GL_EXT_shader_realtime_clock, Vulkan's VK_KHR_shader_clock), nanoseconds on NVIDIA as CUDA's %globaltimer. The
+// clock is read as two 32-bit halves, so that no 64-bit integer type is needed.
+#version 450
+#extension GL_EXT_shader_realtime_clock : require
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Push {
+  uint ns;
+};
+
+void main() {
+  const uvec2 start = clockRealtime2x32EXT();
+  for (;;) {
+    const uvec2 now = clockRealtime2x32EXT();
+    const uint borrow = now.x < start.x ? 1u : 0u;
+    if (now.y - start.y - borrow != 0u || now.x - start.x >= ns) break;
+  }
+}

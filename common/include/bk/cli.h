@@ -40,7 +40,7 @@ struct RunArgs {
   std::filesystem::path out_dir;
   int warmup = 10;                // at least 0
   int iters = 100;                // at least 1
-  std::vector<std::string> spec;  // each <id>=<value> as given, in order (bk_vk)
+  std::vector<std::string> spec;  // each <id>=<value> as given, in order (bk_vk): a decimal id, once each, and a value
   Selftest selftest = Selftest::None;
 };
 

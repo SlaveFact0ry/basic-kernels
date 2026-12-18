@@ -255,6 +255,28 @@ OVERRIDES: dict[tuple[str, str, str], dict[tuple[str, str, str], Override]] = {}
 # --- end PROVISIONAL ---------------------------------------------------------------------------------------
 
 
+def tables(provisional=None) -> list[tuple[tuple[tuple[str, str, str], ...], dict]]:
+    """The distinct tables of provisional (default PROVISIONAL), each once, with every key that names it: [(keys,
+    table)], the tables in the order of their first key, the keys in provisional's order. Tables are told apart by
+    identity: several keys name one table object (FP32 today), and the tests that judge a table's values
+    (tests/test_harness_negative.py, the candidate tests of tests/test_tolerances.py) run once per table, under its
+    first key, so that a key with a table of its own is tested on its own and no key is left out."""
+    provisional = PROVISIONAL if provisional is None else provisional
+    groups: list[tuple[list, dict]] = []
+    for key, table in provisional.items():
+        group = next((keys for keys, known in groups if known is table), None)
+        if group is None:
+            groups.append(([key], table))
+        else:
+            group.append(key)
+    return [(tuple(keys), table) for keys, table in groups]
+
+
+def table_id(keys) -> str:
+    """A parameter id naming every key of one table: "fake/fp32/det+cuda/fp32/det+..."."""
+    return "+".join("/".join(key) for key in keys)
+
+
 def lookup(backend: str, precision: str, determinism: str, op: str, output: str, *, variant: str | None = None
            ) -> Tol:
     """The limit of op's output for a runner's key: OVERRIDES[key][(op, variant, output)].tol when variant has an

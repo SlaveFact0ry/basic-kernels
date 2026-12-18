@@ -34,7 +34,12 @@ After a build, `ctest --preset cuda` runs the CUDA runner's start-up checks of i
 `ctest --preset vulkan` those of the Vulkan runner and checks the compiled SPIR-V modules; neither uses a GPU.
 `bk_vk` uses the system's Vulkan headers and loader (`bk_vk info` prints the loader's version); with
 `BK_VK_VALIDATION=1` it loads the Vulkan validation layer with synchronisation validation, and any validation message
-ends the run with exit 1.
+ends the run with exit 1. `bk_vk run ... --spec <id>=<value>` sets a specialization constant of the run's shaders
+(an id no shader declares is an error); `timing.json` records the values used under `spec`. A shader's storage
+buffers are bound from the tensor's first element to the end of the guard region after it
+(`backends/vulkan/op.h`): an access just past the end is caught, an access before the start is not (with NVIDIA
+driver 580.196.11 it is dropped), and `length()` of a runtime array counts the guard too, so element counts come
+from push constants.
 
 ## CPU-only checks
 

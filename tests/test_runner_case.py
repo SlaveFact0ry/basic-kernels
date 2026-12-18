@@ -449,6 +449,21 @@ TIMING_FAILURES = {
     "host-wall-null": (KERNEL, "cuda", "write_timing(**{**CUDA, 'host_wall_ms': None})", "\"host_wall_ms\" is None"),
     "vk-without-spec": (KERNEL, "vk", "write_timing(**VK)", "missing 'spec'"),
     "vk-spec-not-an-object": (KERNEL, "vk", "write_timing(**VK, spec=[64])", "\"spec\" is [64]"),
+    "vk-spec-flat": (KERNEL, "vk", "write_timing(**VK, spec={'0': 64})",
+                     "the value of shader '0' is 64, not an object of ids"),
+    "vk-spec-flat-name": (KERNEL, "vk", "write_timing(**VK, spec={'x': 5})", "the value of shader 'x' is 5"),
+    "vk-spec-not-a-shader-name": (KERNEL, "vk", "write_timing(**VK, spec={'a-b': {}})", "'a-b' is not a shader name"),
+    "vk-spec-id-not-decimal": (KERNEL, "vk", "write_timing(**VK, spec={'s': {'x': 64}})",
+                               "has the id 'x', not a decimal"),
+    "vk-spec-id-leading-zero": (KERNEL, "vk", "write_timing(**VK, spec={'s': {'01': 64}})", "has the id '01'"),
+    "vk-spec-id-too-large": (KERNEL, "vk", "write_timing(**VK, spec={'s': {'4294967296': 64}})",
+                             "has the id '4294967296'"),
+    "vk-spec-value-a-string": (KERNEL, "vk", "write_timing(**VK, spec={'s': {'0': '64'}})",
+                               "id '0' is '64', not a number"),
+    "vk-spec-value-null": (KERNEL, "vk", "write_timing(**VK, spec={'s': {'0': None}})", "id '0' is None"),
+    "vk-spec-value-a-list": (KERNEL, "vk", "write_timing(**VK, spec={'s': {'0': [1]}})", "id '0' is [1]"),
+    "vk-spec-of-a-built-in-kind": (PASSTHROUGH, "vk", "write_timing(backend='vk', spec={'s': {'0': 1}})",
+                                   "a passthrough run creates no pipeline"),
 }
 DEVICE_TIMINGS = '''
 CUDA = {"backend": "cuda", "timer": "cudaEvent", "iters_ms": [1.0, 2.0, 4.0, 3.0], "median_ms": 2.5,
@@ -463,8 +478,11 @@ def test_a_timing_json_out_of_the_schema_fails(throwaway, line, backend, timing,
     assert says in failure(judge, rc)
 
 
-@pytest.mark.parametrize("backend, timing", [("cuda", "write_timing(**CUDA)"),
-                                             ("vk", "write_timing(**VK, spec={'0': 64})")])
+@pytest.mark.parametrize("backend, timing", [
+    ("cuda", "write_timing(**CUDA)"),
+    ("vk", "write_timing(**VK, spec={'op00_saxpy_naive': {'0': 64}, 'other': {'1': -2, '2': 0.5, '3': True}})"),
+    ("vk", "write_timing(**VK, spec={})"),
+], ids=["cuda", "vk", "vk-no-pipeline"])
 def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
     """A kernel's timing.json with its backend's timer: no timing.json problem. The run passes where
     tests/tolerances.py has the backend's key (cuda), and fails on "no tolerance" alone where it has none yet (vk)."""

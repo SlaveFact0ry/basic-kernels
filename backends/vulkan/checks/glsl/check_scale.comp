@@ -1,0 +1,17 @@
+// A check shader: ax[i] = a * x[i] for i < n, the first pass of op00_saxpy in two dispatches.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1, std430) buffer Ax { float ax[]; };
+
+layout(push_constant) uniform Push {
+  uint n;
+  float a;
+};
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  if (i < n) ax[i] = a * x[i];
+}

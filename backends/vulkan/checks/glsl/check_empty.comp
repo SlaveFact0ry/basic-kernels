@@ -1,0 +1,7 @@
+// A check shader of bk_vk_iteration_checks (backends/vulkan/checks/iteration_variants.cpp): does nothing, so that a
+// dispatch of it costs only the dispatch.
+#version 450
+
+layout(local_size_x = 1) in;
+
+void main() {}

@@ -246,7 +246,7 @@ class CudaBackend final : public Backend {
   }
 
   std::unique_ptr<Iterations> open_iterations(const Case& case_, const Variant& variant,
-                                              const std::vector<HostTensor>& inputs) override {
+                                              const std::vector<HostTensor>& inputs, const RunArgs&) override {
     return std::make_unique<CudaIterations>(case_, variant, inputs);
   }
 };

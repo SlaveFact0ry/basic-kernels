@@ -198,12 +198,16 @@ def test_usage_and_registry_errors_exit_1(listed, tmp_path, args):
 
 
 @pytest.mark.parametrize("option", OTHER_RUNNERS_OPTIONS, ids=OTHER_RUNNERS_OPTIONS.keys())
-def test_an_option_of_another_runner_exits_1(listed, tmp_path, option):
+def test_an_option_of_another_runner_exits_1(listed, tmp_path, earlier_output, option):
+    """A runner that does not accept the option refuses it as a usage error, also with a stub; the runner that
+    accepts it takes it, and a stub stays a stub (exit 2 with the sentinel, nothing read or written)."""
     found = listed()
     args, backends = OTHER_RUNNERS_OPTIONS[option]
+    done = run(found, tmp_path, [*RUN, *args])
     if found.backend in backends:
-        pytest.skip(f"{program(found)} accepts {' '.join(args)}")
-    assert_error(found, tmp_path, run(found, tmp_path, [*RUN, *args]))
+        assert_stub(found, tmp_path, done, earlier_output)
+    else:
+        assert_error(found, tmp_path, done, earlier_output)
 
 
 def bad_cases(found, tmp_path):

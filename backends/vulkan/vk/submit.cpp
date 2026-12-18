@@ -2,6 +2,7 @@
 // modifications in submit.h.
 #include "vk/submit.h"
 
+#include <chrono>
 #include <string>
 
 #include "bk/error.h"
@@ -43,7 +44,15 @@ Submission Submitter::submit(Cmd& cmd) {
   if (*entry.fence) throw Error("a command buffer submitted twice");
   cmd.buffer_.end();
   const ::vk::CommandBuffer buffer = cmd.raw();
-  ::vk::raii::Fence fence(context_.device(), ::vk::FenceCreateInfo{});
+  // A fence waited for before, reset, else a new one: creating a fence costs about 0.4 ms on this driver.
+  ::vk::raii::Fence fence = nullptr;
+  if (free_fences_.empty()) {
+    fence = ::vk::raii::Fence(context_.device(), ::vk::FenceCreateInfo{});
+  } else {
+    fence = std::move(free_fences_.back());
+    free_fences_.pop_back();
+    context_.device().resetFences(*fence);
+  }
   ::vk::SubmitInfo info{};
   info.commandBufferCount = 1;
   info.pCommandBuffers = &buffer;
@@ -56,11 +65,19 @@ void Submitter::wait(Submission submission) {
   for (auto entry = entries_.begin(); entry != entries_.end(); ++entry) {
     if (entry->id != submission.id) continue;
     if (!*entry->fence) throw Error("wait for a command buffer that was not submitted");
-    const ::vk::Result result = context_.device().waitForFences(*entry->fence, VK_TRUE, UINT64_MAX);
+    // Polled first, so that the host sees a short submission's completion within microseconds (a blocking
+    // vkWaitForFences returns about 0.25 ms late on this driver), then waited for blocking once kPoll has passed.
+    const auto start = std::chrono::steady_clock::now();
+    ::vk::Result result = entry->fence.getStatus();
+    while (result == ::vk::Result::eNotReady && std::chrono::steady_clock::now() - start < kPoll) {
+      result = entry->fence.getStatus();
+    }
+    if (result == ::vk::Result::eNotReady) result = context_.device().waitForFences(*entry->fence, VK_TRUE, UINT64_MAX);
     if (result != ::vk::Result::eSuccess) {
       throw Error("vkWaitForFences returned " + ::vk::to_string(result) + " for a submission");
     }
-    entries_.erase(entry);  // its command buffer and fence freed
+    free_fences_.push_back(std::move(entry->fence));
+    entries_.erase(entry);  // its command buffer freed, its fence kept for a later submission
     return;
   }
   throw Error("wait for a submission that was already waited for, or that is not of this queue");

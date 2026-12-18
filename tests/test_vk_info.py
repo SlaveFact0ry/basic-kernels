@@ -9,7 +9,9 @@ test of this module stands for it and the others are deselected (tests/conftest.
 
 - `bk_vk info`, with the switch unset: exit 0, nothing on stderr, and on stdout "key: value" lines, each key of KEYS
   exactly once and nothing else, each value of its form (KEYS); vendor_id 0x10de (NVIDIA), driver_version the one
-  nvidia-smi gives, validation off, and no line of the validation layer.
+  nvidia-smi gives, instance_version the version of the loader bk_vk was linked with (linked_loader: a loader that
+  LD_LIBRARY_PATH or the search path put in its place fails this), validation off, and no line of the validation
+  layer.
 - With BK_VK_VALIDATION=1: the same, with validation on and the layer's versions (LAYER_KEYS), and no validation
   message (stderr empty). Any other value of the switch is a one-line error, exit 1.
 - The switch is on when set: <build>/checks/bk_vk_validation_check (backends/vulkan/checks/validation_hazard.cpp)
@@ -24,6 +26,7 @@ test of this module stands for it and the others are deselected (tests/conftest.
 import os
 import re
 import subprocess
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -43,8 +46,8 @@ MEMORY_TYPE = r"\d+:heap\d+:(none|[a-z0-9_]+(\|[a-z0-9_]+)*)"
 # Every key `bk_vk info` prints, with the form of its value: CONTEXT §7's items (the device name, the driver and API
 # versions, the subgroup sizes and operations, the float32 atomic adds, the timestamp period and valid bits, the
 # workgroup and shared memory limits, the memory types with their heaps and property flags), then the runner's own:
-# the compute queue it uses, whether robustBufferAccess is enabled, the Vulkan loader's version (the instance
-# version: which loader the dynamic linker found) and the validation switch.
+# the compute queue it uses, whether robustBufferAccess and VK_KHR_shader_clock's device clock are enabled, the Vulkan
+# loader's version (the instance version: which loader the dynamic linker found) and the validation switch.
 KEYS = {
     "device_name": r"\S.*",
     "vendor_id": r"0x[0-9a-f]+",
@@ -64,6 +67,7 @@ KEYS = {
     "compute_queue_family": NUMBER,
     "compute_queue_flags": NAMES,
     "robust_buffer_access": BOOLEAN,
+    "shader_device_clock": BOOLEAN,
     "instance_version": VERSION,
     "validation": r"on|off",
 }
@@ -132,9 +136,47 @@ def assert_info(done, validation):
     return info
 
 
+def loader_version(cache_text):
+    """(the version, the real file) of the loader in a build's CMakeCache.txt text: Vulkan_LIBRARY, the library that
+    cmake/BkShaders.cmake pins and bk_vk links, resolved to its real file, libvulkan.so.<version>; the version None
+    when the cache names no loader or its file name carries no version."""
+    match = re.search(r"^Vulkan_LIBRARY:FILEPATH=(.+)$", cache_text, re.M)
+    if not match:
+        return None, None
+    real = Path(match.group(1)).resolve()
+    version = re.fullmatch(r"libvulkan\.so\.(\d+\.\d+\.\d+)", real.name)
+    return (version.group(1) if version else None), real
+
+
+def linked_loader(found):
+    """The loader bk_vk was linked with, from its build directory's CMakeCache.txt (loader_version). Not ldd's
+    answer: ldd follows LD_LIBRARY_PATH as the run does, so it would agree with a loader put in the linked one's
+    place; the build records the one it linked."""
+    cache = found.runner.parent.parent / "CMakeCache.txt"
+    assert cache.is_file(), f"{cache} is missing: the runner is not in a CMake build directory"
+    version, real = loader_version(cache.read_text())
+    assert version, f"{cache}: Vulkan_LIBRARY is no libvulkan.so.<version> file ({real})"
+    return version, real
+
+
+def test_loader_version_reads_the_real_file_name(tmp_path):
+    (tmp_path / "libvulkan.so.1.2.3").write_bytes(b"")
+    (tmp_path / "libvulkan.so.1").symlink_to("libvulkan.so.1.2.3")
+    (tmp_path / "libvulkan.so").symlink_to("libvulkan.so.1")
+    text = f"A:STRING=x\nVulkan_LIBRARY:FILEPATH={tmp_path / 'libvulkan.so'}\nB:BOOL=ON\n"
+    assert loader_version(text) == ("1.2.3", tmp_path / "libvulkan.so.1.2.3")
+    assert loader_version("A:STRING=x\n") == (None, None)
+    (tmp_path / "other").symlink_to("libvulkan.so.1")
+    assert loader_version(f"Vulkan_LIBRARY:FILEPATH={tmp_path / 'other'}\n")[0] == "1.2.3"
+
+
 def test_info_prints_every_key_once_in_its_form(listed, registry_backend):
     found = vk_found(listed, registry_backend)
     info = assert_info(run(found.command, "info"), validation=False)
+    version, real = linked_loader(found)
+    assert info["instance_version"] == version, (
+        f"the Vulkan loader that ran is {info['instance_version']}, not the one bk_vk was linked with, {real}: is "
+        "LD_LIBRARY_PATH, or the dynamic linker's search path, giving another libvulkan.so.1?")
     smi = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"], capture_output=True,
                          text=True, timeout=30, stdin=subprocess.DEVNULL)
     assert smi.returncode == 0, smi.stderr

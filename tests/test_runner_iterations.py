@@ -55,6 +55,14 @@ that it lists no kernel and refuses --selftest (iteration_command).
 - Several operations in one launch: a cudaMemsetAsync zero-fill then a kernel that accumulates into the output passes,
   and the same kernel without the zero-fill fails as not finite (the poison); op00_saxpy as two kernels through a
   scratch buffer passes.
+
+bk_vk runs the same tests with the same variant names (backends/vulkan/checks/iteration_variants.cpp, its shaders in
+checks/glsl/): a launch is a call of the host file's run, prepare is its priming run (one call before the
+iterations), a "launch the device refuses" a workgroup size the device does not allow, the zero-fill a Cmd::fill and a
+barrier before the dispatch. What has no Vulkan meaning is skipped for bk_vk with the reason (NOT_ON_VK): a typed
+access to a tensor, a prepare that --selftest skip-op still runs, and an access before the start of a tensor, which
+lies outside the shader's descriptor range (backends/vulkan/run_buffers.h). bk_vk's own rules of a run are tested in
+tests/test_vk_runner.py.
 """
 
 import json
@@ -76,6 +84,24 @@ from tests.test_runner_case import outcome
 from tests.tolerances import lookup
 
 TIMEOUT = 120  # seconds; a run here takes about one
+
+# The tests, or the variants of a test, without a meaning for bk_vk, each with the reason; skipped for it.
+NOT_ON_VK = {
+    "wrong_type": "a Vulkan host file has no typed access to a tensor: its element type reaches a shader through the "
+                  "descriptor alone",
+    "prepare_under_skip_op": "bk_vk has no prepare apart from the op body: its one-time setup is the priming run, a "
+                             "run of the op body, which --selftest skip-op leaves out",
+    "write_before_start_1": "before the start of a tensor is outside its shader descriptor's range: on this driver a "
+                            "store there is dropped and a load reads 0, which no guard sees, and by the Vulkan "
+                            "specification it is undefined (backends/vulkan/run_buffers.h)",
+}
+NOT_ON_VK["write_before_start_block"] = NOT_ON_VK["read_before_start"] = NOT_ON_VK["write_before_start_1"]
+
+
+def skip_on_vk(found, key):
+    """Skip for bk_vk when key has no Vulkan meaning (NOT_ON_VK)."""
+    if found.backend == "vk" and key in NOT_ON_VK:
+        pytest.skip(f"bk_vk: {NOT_ON_VK[key]}")
 SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"
 POISON = 0xFF  # every byte of an output that is not in place, at the start of every iteration
 SPIN_MS = 2.0  # the device time of the check variant spin_2ms (backends/cuda/checks/iteration_variants.cu)
@@ -347,6 +373,7 @@ def test_skip_op_runs_the_prepare_of_a_kernel(listed, tmp_path):
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_on_vk(found, "prepare_under_skip_op")
     done = run(check_command(found), RELU, "prepare_not_implemented", case_dir(RELU, "relu2_b100"), tmp_path / "out",
                "--selftest", "skip-op")
     assert done.returncode == 2, describe(done)
@@ -517,6 +544,13 @@ HOST_FUNCTION_ERRORS = {
     "wrong_type": "tensor 'x' is float32, not int32",
     "unknown_tensor_in_prepare": "the case has no input 'no_such_tensor' (its inputs: 'x')",
 }
+# bk_vk's: a workgroup size the device does not allow (refused when the pipeline is created), a scratch buffer
+# created after the priming run.
+VK_HOST_FUNCTION_ERRORS = {
+    **HOST_FUNCTION_ERRORS,
+    "too_many_threads": "pipeline 'check_saxpy': workgroup size 2048 x 1 x 1 is not one the device allows",
+    "alloc_in_launch": "alloc 'scratch' after the priming run",
+}
 
 
 @pytest.mark.parametrize("variant", HOST_FUNCTION_ERRORS)
@@ -524,11 +558,13 @@ def test_an_error_in_a_host_function_exits_1_with_one_line(listed, tmp_path, var
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_on_vk(found, variant)
     done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), tmp_path / "out")
     lines = done.stderr.splitlines()
     assert done.returncode == 1 and len(lines) == 1, describe(done)
     assert lines[0].startswith(f"bk_{found.backend}: error: {RELU} {variant}: "), describe(done)
-    assert HOST_FUNCTION_ERRORS[variant] in lines[0], describe(done)
+    errors = VK_HOST_FUNCTION_ERRORS if found.backend == "vk" else HOST_FUNCTION_ERRORS
+    assert errors[variant] in lines[0], describe(done)
     assert not (tmp_path / "out").exists()
 
 
@@ -697,6 +733,7 @@ def test_a_write_out_of_range_ends_the_run_by_the_guard(listed, tmp_path, varian
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_on_vk(found, variant)
     out = tmp_path / "out"
     done = run(check_command(found), RELU, variant, positive_relu_case(tmp_path / "cases"), out, "--warmup", "1",
                "--iters", "1")
@@ -716,6 +753,7 @@ def test_a_read_out_of_range_fails_the_comparison_as_not_finite(listed, harness,
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_on_vk(found, variant)
     result, message = kernel_outcome(found, harness, tmp_path, RELU, variant, positive_relu_case(tmp_path / "cases"))
     assert result == "failed" and f"reason 'nonfinite_actual': 1 of {POSITIVE} elements over" in message, message
     assert f"worst at ({index},): actual nan" in message, message

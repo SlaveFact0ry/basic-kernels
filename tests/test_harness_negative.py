@@ -1,7 +1,9 @@
 """Wrong answers that compare() must reject (CONTEXT §8).
 
 For every output of every case in cases/ (tests/case_files.py), five corruptions of its fp32 expected output,
-each judged with every PROVISIONAL key's entry for that output (tests/tolerances.py, lookup) and with EXACT:
+each judged with the entry for that output of every distinct table of PROVISIONAL (tests/tolerances.py: tables()
+gives each table object once, with the keys that name it; the entry is looked up under its first key and the
+parameter id names them all) and with EXACT:
 
 - element: one element moved up by 10 times its bound; by 1 ulp (np.nextafter) under EXACT or where the
   bound is 0 (EQUAL, or an atol of 0 at e = 0);
@@ -23,7 +25,9 @@ EXACT). For element and nan the corrupted element must also be the only one over
 A corruption that cannot be built is not parametrised (decided by the repository owner): NOT_APPLICABLE names
 each such (op, output, corruption) with the reason (one-element outputs, outputs without a non-square view),
 and a test asserts that it lists exactly those. The tests collected are therefore (case outputs x 5 - not
-applicable) x (PROVISIONAL keys + 1), with the case outputs of the spec at the dump's batch sizes. Without
+applicable) x (distinct PROVISIONAL tables + 1), with the case outputs of the spec at the dump's batch sizes.
+test_every_key_is_judged_through_its_table holds that every key of PROVISIONAL is among the keys of the table it
+names, so that a key with a table of its own (Tenstorrent's) gets these tests by itself. Without
 cases, or with any case missing or extra (tests/case_files.py, dump_problems), a test here fails (CONTEXT §1.5).
 """
 
@@ -34,11 +38,11 @@ import pytest
 
 from tests import case_files
 from tests.compare import Refs, Tol, compare
-from tests.tolerances import EXACT, PROVISIONAL, isclose, lookup
+from tests.tolerances import EXACT, PROVISIONAL, isclose, lookup, table_id, tables
 
 F32 = np.float32
 CORRUPTIONS = ("element", "transpose", "roll", "nan", "zeros")
-ENTRIES = [("/".join(key), key) for key in PROVISIONAL] + [("EXACT", None)]
+ENTRIES = [(table_id(keys), keys[0]) for keys, _ in tables()] + [("EXACT", None)]  # one per table, and EXACT
 
 # Corruptions that cannot be built, per (op, output, corruption), with the reason (module docstring). The
 # combinations listed are not parametrised; test_not_applicable_lists_exactly_what_cannot_be_built pins the list.
@@ -156,14 +160,28 @@ def test_not_applicable_lists_exactly_what_cannot_be_built():
                     assert not buildable(case.manifest["expected"][output]["shape"], corruption)
 
 
+def test_every_key_is_judged_through_its_table():
+    """Every key of PROVISIONAL is among the keys of exactly one entry above, and that entry's table is the one the
+    key names: no key escapes the tests, whichever table it names. tables() keeps a table of its own (even one
+    with FP32's values copied) apart from FP32."""
+    for key, table in PROVISIONAL.items():
+        holding = [keys for keys, known in tables() if key in keys]
+        assert len(holding) == 1 and PROVISIONAL[holding[0][0]] is table, key
+    assert {table_id(keys) for keys, _ in tables()} == {entry for entry, key in ENTRIES if key is not None}
+    fp32 = PROVISIONAL[("fake", "fp32", "det")]
+    fabricated = {("fake", "fp32", "det"): fp32, ("tt", "bf16", "det"): dict(fp32), ("vk", "fp32", "det"): fp32}
+    assert [(keys, table is fp32) for keys, table in tables(fabricated)] == [
+        ((("fake", "fp32", "det"), ("vk", "fp32", "det")), True), ((("tt", "bf16", "det"),), False)]
+
+
 def test_parameter_count_follows_the_formula():
-    """(case outputs x 5 - not applicable combinations) x (PROVISIONAL keys + 1), the outputs counted from the
-    spec's cases at the dump's batch sizes, so that a case missing from the directory lowers the count of
+    """(case outputs x 5 - not applicable combinations) x (distinct PROVISIONAL tables + 1), the outputs counted
+    from the spec's cases at the dump's batch sizes, so that a case missing from the directory lowers the count of
     parameters and not the formula."""
     assert CASES, case_files.missing_message()
     outputs = [(op, output) for (op, _), case in case_files.spec_cases().items() for output in case.expected]
     left_out = sum((op, output, corruption) in NOT_APPLICABLE for op, output in outputs for corruption in CORRUPTIONS)
-    assert len(PARAMS) == (len(outputs) * len(CORRUPTIONS) - left_out) * (len(PROVISIONAL) + 1)
+    assert len(PARAMS) == (len(outputs) * len(CORRUPTIONS) - left_out) * (len(tables()) + 1)
 
 
 def test_transpose_view():

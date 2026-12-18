@@ -1,23 +1,134 @@
-// What a per-op Vulkan host file (host/<op>_<variant>.cpp) includes: the entry a kernel variant registers and the
-// macro that registers it.
+// What a per-op Vulkan host file (host/<op>_<variant>.cpp) includes: the context its run function is given, the
+// command recording it uses (vk/cmd.h), the entry a kernel variant registers and the macro that registers it. The host
+// file says how to run the op (pipelines and their settings, descriptor sets, how the dispatches are split, where the
+// barriers go, where a submission ends); the runner does everything else (the device, buffers and their guard
+// regions, transfers, restoring and poisoning between iterations, the timer, the checks after every launch).
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <initializer_list>
+#include <string>
 #include <string_view>
+#include <utility>
 
 #include "bk/div_up.h"
 #include "bk/registry.h"
 #include "bk/status.h"
+#include "bk/tensor.h"
+#include "vk/buffer.h"
+#include "vk/cmd.h"
+#include "vk/pipeline.h"
+#include "vk/submit.h"
 
 namespace bk::vk {
 
-// What a host file's run function is given: the case's tensors on the device, its params, the pipelines and
-// descriptor sets of its shaders, and the command buffers it begins, submits and waits for. Declared here for the
-// registration; the runner defines it with its iteration path, which bk_vk does not have yet: running a kernel
-// variant exits 1, "not implemented in this runner yet".
-class OpCtx;
+// A tensor of the case on the device (an input, an output, or a scratch buffer of alloc): its manifest name, element
+// type, shape, and its buffer, which has guard regions of 4096 elements before and after it (run_buffers.h).
+//
+// A descriptor set binds binding(): from the tensor's first element to the end of the guard after it. So:
+// - a shader's runtime array over a tensor has length() = numel() + 4096: take the element count from push
+//   constants (as op00_saxpy's n), never from length();
+// - a load up to 4096 elements past the end reads NaN (the comparison fails the output); a store there ends the run
+//   with exit 1 when the runner checks the guards after the launch;
+// - an access before the first element, or farther past the end, falls outside the descriptor's range: on this
+//   driver (NVIDIA 580.196.11; measured) a store is dropped and a load reads 0, which no check sees; by the Vulkan
+//   specification it is undefined.
+class Tensor {
+ public:
+  Tensor(std::string name, Dtype dtype, Shape shape, BufferRange range, BufferRange binding)
+      : name_(std::move(name)), dtype_(dtype), shape_(std::move(shape)), range_(range), binding_(binding) {}
 
-// The host function of a kernel variant: records, submits and waits for the op body of one iteration. Returns
-// NotImplemented to end the run like a stub (exit 2).
+  const std::string& name() const { return name_; }
+  Dtype dtype() const { return dtype_; }
+  const Shape& shape() const { return shape_; }
+  int64_t numel() const { return element_count(shape_); }
+  size_t bytes() const { return static_cast<size_t>(numel()) * kElementBytes; }
+
+  // The tensor's elements: what a transfer of the host file reads or writes (Cmd::fill, Cmd::copy).
+  const BufferRange& range() const { return range_; }
+
+  // What a descriptor set binds (OpCtx::descriptor_set): the elements and the guard after them.
+  const BufferRange& binding() const { return binding_; }
+
+ private:
+  std::string name_;
+  Dtype dtype_;
+  Shape shape_;
+  BufferRange range_, binding_;
+};
+
+// What a host file's run function is given. A name that the case does not have, a param that is missing or of another
+// type, a pipeline or descriptor set asked for again with other settings, and alloc of a new name after the priming
+// run are errors: the runner exits 1 with the reason.
+class OpCtx {
+ public:
+  // An input by its manifest name. An in-place tensor (a name in the manifest's inputs and expected, CONTEXT §6) is
+  // an input and an output: in() and out() give the same buffer. A shader can store into any buffer it binds, an
+  // input's included, and nothing detects a store into an input's elements: an input that is not in place is not
+  // restored between launches, so every later launch reads the changed values.
+  virtual const Tensor& in(std::string_view name) const = 0;
+
+  // An output by its manifest name, float32. At the start of every iteration an in-place output holds its input's
+  // values and every other output holds 0xFF bytes (a float32 NaN): the op writes all of its outputs, and any
+  // initialisation they need (zero-filling before an accumulation: Cmd::fill, then a barrier) is part of the op,
+  // inside the timer. After every launch the runner downloads every output, outside the timer: a variant registered
+  // .deterministic = true must give the same bits in every launch as in the first (exit 1 otherwise; a run of one
+  // launch, --warmup 0 --iters 1, has nothing to compare); for one registered false the runner writes, next to the
+  // last launch's output, its minimum and maximum over all launches, which the tests judge as well.
+  virtual Tensor& out(std::string_view name) = 0;
+
+  // A param of the manifest as float32 (an integer or a real number within its range) or as int64 (an integer).
+  virtual float param_f32(std::string_view name) const = 0;
+  virtual int64_t param_i64(std::string_view name) const = 0;
+
+  // A scratch device buffer of `bytes` bytes (a multiple of 4) under name, as a float32 tensor of bytes / 4
+  // elements, zero-filled when created and then left as the op leaves it (no restore, no poison), with guard regions
+  // as a case's tensor. Created in the priming run only (its first call there), so that no allocation is timed;
+  // later runs get the same buffer by the same name and size.
+  virtual Tensor& alloc(std::string_view name, size_t bytes) = 0;
+
+  // The pipeline of shaders/<shader>.comp with info (vk/pipeline.h: bindings, push constants, specialization
+  // constants as host settings, which --spec overrides), created at the first call, in the priming run; later calls
+  // with the same shader give it again (other settings are an error).
+  virtual const Pipeline& pipeline(std::string_view shader, const PipelineInfo& info) = 0;
+
+  // The descriptor set `name` of pipeline, binding the tensors in order to bindings 0, 1, ... (their binding()),
+  // created and written at the first call; later calls with the same name give it again (another pipeline or other
+  // tensors are an error).
+  virtual const DescriptorSet& descriptor_set(std::string_view name, const Pipeline& pipeline,
+                                              std::initializer_list<std::reference_wrapper<const Tensor>> tensors) = 0;
+
+  // A command buffer to record into, then to submit, then to wait for; as often and in the order the op needs.
+  virtual Cmd& begin() = 0;
+  virtual Submission submit(Cmd& cmd) = 0;
+  virtual void wait(Submission submission) = 0;
+
+ protected:
+  ~OpCtx() = default;
+};
+
+// The host function of a kernel variant: records, submits and waits for the op body of one iteration.
+//
+// When it runs. Once before the iterations, outside the timer and not counted as warm-up (the priming run: the first
+// calls of pipeline, descriptor_set and alloc create their objects there, so that --warmup 0 times no creation), then
+// once per iteration, warm-up and timed. Under --selftest skip-op, a check of the harness that leaves the op body out,
+// it is never called. NotImplemented ends the run like a stub (exit 2).
+//
+// What is timed. Every command buffer begun with c.begin() starts with a timestamp and ends, at c.submit(), with
+// another (vk/timer.h); an iteration's device time is the sum of these intervals over its submissions. So every
+// command recorded between begin and submit is timed, in the order recorded: several dispatches, fills and copies,
+// with the barriers between them (a zero-fill, a barrier, then an accumulating dispatch; two dispatches with a
+// barrier between). The time between two submissions (the host waiting, recording, submitting) is not; two
+// submissions that run at once on the device are counted both. The host wall-clock time (host_wall_ms) is that of the
+// whole call, from just before it to its return, waits included.
+//
+// The rules. Every submission must be waited for before run returns, and every command buffer begun must be
+// submitted: exit 1 otherwise (the runner reads the timestamps after run returns). At most 64 command buffers per
+// call (the query pool's size): exit 1 for one more. Allocation (alloc, pipeline, descriptor_set) belongs in the
+// priming run. Barriers between the op's own commands are the host file's: the runner orders only its restore and
+// poison (and its transfers) before the op's first command and after its last.
 using Run = Status (*)(OpCtx&);
 
 // The registration that BK_REGISTER_VK defines.

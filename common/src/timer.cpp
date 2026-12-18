@@ -49,8 +49,13 @@ void write_timing_json(const std::filesystem::path& path, const Timing& timing) 
   if (timing.spec) {
     spec = ",\n  \"spec\": {";
     for (size_t i = 0; i < timing.spec->size(); ++i) {
-      const auto& [id, value] = (*timing.spec)[i];
-      spec += (i > 0 ? ", " : "") + json_string(std::to_string(id)) + ": " + value;
+      const ShaderSpec& shader = (*timing.spec)[i];
+      spec += (i > 0 ? ", " : "") + json_string(shader.shader) + ": {";
+      for (size_t j = 0; j < shader.values.size(); ++j) {
+        spec +=
+            (j > 0 ? ", " : "") + json_string(std::to_string(shader.values[j].first)) + ": " + shader.values[j].second;
+      }
+      spec += "}";
     }
     spec += "}";
   }

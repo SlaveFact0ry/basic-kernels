@@ -122,7 +122,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL report_message(VkDebugUtilsMessageSeverityFlagBit
 // The messenger's settings: warnings and errors of the validation and performance types, the types in which the
 // validation layer reports problems. Not the general type, which is the loader's own (on this machine, at every
 // instance creation, "Failed to CreateInstance in ICD 4. Skipping ICD." for Mesa's virtio driver, which has no
-// device to drive; reported as an error to a messenger chained into vkCreateInstance, and to nothing otherwise).
+// device to drive: a warning of the general type, reported to a messenger chained into vkCreateInstance and to
+// nothing otherwise).
 ::vk::DebugUtilsMessengerCreateInfoEXT messenger_info(ValidationLog& log) {
   ::vk::DebugUtilsMessengerCreateInfoEXT info{};
   info.messageSeverity =
@@ -165,8 +166,9 @@ void ValidationLog::report(std::string_view severity, std::string_view id, std::
   ++count_;
 }
 
-void ValidationLog::check() const {
+void ValidationLog::check() {
   if (count_ > 0) {
+    reported_ = count_;
     throw Error(std::to_string(count_) + " validation message" + (count_ == 1 ? "" : "s") +
                 " above (BK_VK_VALIDATION=1): any validation message ends the run with exit 1");
   }
@@ -307,7 +309,9 @@ void Context::pick_physical_device() {
 }
 
 void Context::create_device() {
-  // CONTEXT §7's features: each required, except VK_EXT_shader_atomic_float, enabled when the device has it.
+  // CONTEXT §7's features: each required, except VK_EXT_shader_atomic_float, enabled when the device has it. And
+  // VK_KHR_shader_clock's device clock when the device has it: a shader can read the device's clock (the check
+  // runner's shaders that keep the device busy for a time do), and a shader that does not is not affected.
   const auto supported =
       physical_device_.getFeatures2<::vk::PhysicalDeviceFeatures2, ::vk::PhysicalDeviceVulkan11Features,
                                     ::vk::PhysicalDeviceVulkan12Features, ::vk::PhysicalDeviceVulkan13Features>();
@@ -327,9 +331,17 @@ void Context::create_device() {
   if (!missing.empty()) {
     throw Error(std::string(properties_.deviceName.data()) + " lacks the Vulkan features bk_vk enables: " + missing);
   }
+  bool shader_clock = false;
   for (const ::vk::ExtensionProperties& extension : physical_device_.enumerateDeviceExtensionProperties()) {
     atomic_float_ =
         atomic_float_ || std::strcmp(extension.extensionName, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME) == 0;
+    shader_clock = shader_clock || std::strcmp(extension.extensionName, VK_KHR_SHADER_CLOCK_EXTENSION_NAME) == 0;
+  }
+  if (shader_clock) {
+    shader_device_clock_ =
+        physical_device_.getFeatures2<::vk::PhysicalDeviceFeatures2, ::vk::PhysicalDeviceShaderClockFeaturesKHR>()
+            .get<::vk::PhysicalDeviceShaderClockFeaturesKHR>()
+            .shaderDeviceClock;
   }
   if (atomic_float_) {
     atomic_float_features_ =
@@ -340,7 +352,7 @@ void Context::create_device() {
 
   ::vk::StructureChain<::vk::DeviceCreateInfo, ::vk::PhysicalDeviceFeatures2, ::vk::PhysicalDeviceVulkan11Features,
                        ::vk::PhysicalDeviceVulkan12Features, ::vk::PhysicalDeviceVulkan13Features,
-                       ::vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT>
+                       ::vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT, ::vk::PhysicalDeviceShaderClockFeaturesKHR>
       chain;
   // The Vulkan 1.0 features (robustBufferAccess among them) stay off: run_buffers.h says what that means for an
   // access out of a buffer's range.
@@ -361,6 +373,12 @@ void Context::create_device() {
     extensions.push_back(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
   } else {
     chain.unlink<::vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT>();
+  }
+  if (shader_device_clock_) {
+    chain.get<::vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderDeviceClock = VK_TRUE;
+    extensions.push_back(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+  } else {
+    chain.unlink<::vk::PhysicalDeviceShaderClockFeaturesKHR>();
   }
 
   const float priority = 1.0f;
@@ -422,6 +440,7 @@ void Context::info(std::ostream& out) const {
       << "compute_queue_family: " << queue_family_ << "\n"
       << "compute_queue_flags: " << queue_flag_names(queue_flags_) << "\n"
       << "robust_buffer_access: " << boolean(robust_buffer_access_) << "\n"
+      << "shader_device_clock: " << boolean(shader_device_clock_) << "\n"
       << "instance_version: " << version_text(instance_version_) << "\n"
       << "validation: " << (validation_ ? "on" : "off") << "\n";
   if (layer_) {

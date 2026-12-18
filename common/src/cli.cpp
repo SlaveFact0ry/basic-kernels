@@ -1,7 +1,9 @@
 #include "bk/cli.h"
 
+#include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cstdint>
 #include <optional>
 
 namespace bk {
@@ -31,6 +33,24 @@ int parse_int(std::string_view option, std::string_view text, int minimum) {
                      std::to_string(value));
   }
   return static_cast<int>(value);
+}
+
+// The specialization constant id of a --spec value "<id>=<value>": the decimal id (0 to 2**32 - 1) before the "=",
+// with a value after it; a UsageError for any other shape. The value's type is the shader's, checked when the
+// pipeline is created (bk_vk).
+uint32_t spec_id(std::string_view item) {
+  const size_t equals = item.find('=');
+  const std::string_view id = item.substr(0, equals);
+  uint64_t value = 0;
+  const auto [last, error] = std::from_chars(id.data(), id.data() + id.size(), value);
+  if (equals == std::string_view::npos || equals + 1 == item.size() || id.empty() ||
+      id.find_first_not_of("0123456789") != std::string_view::npos || error != std::errc() ||
+      last != id.data() + id.size() || value > UINT32_MAX) {
+    throw UsageError("--spec " + quote(item) +
+                     ": not <id>=<value>, with the id of a specialization constant in decimal (0 to 4294967295) and "
+                     "a value");
+  }
+  return static_cast<uint32_t>(value);
 }
 
 // "a", "a and b", "a, b and c".
@@ -114,6 +134,14 @@ std::optional<RunArgs> parse_run(const std::vector<std::string_view>& args, cons
   if (options.iters) run.iters = parse_int("--iters", *options.iters, 1);
   if (!options.spec.empty()) {
     if (!rules.spec) throw UsageError("--spec is accepted only by bk_vk");
+    std::vector<uint32_t> ids;
+    for (const std::string_view item : options.spec) {
+      const uint32_t id = spec_id(item);
+      if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
+        throw UsageError("--spec " + std::to_string(id) + " is given more than once");
+      }
+      ids.push_back(id);
+    }
     run.spec.assign(options.spec.begin(), options.spec.end());
   }
   if (options.selftest) {

@@ -8,6 +8,22 @@
 
 namespace bk::vk {
 
+void Cmd::bind(const Pipeline& pipeline, const DescriptorSet& set) {
+  if (&set.pipeline() != &pipeline) {
+    throw Error("bind: the descriptor set is one of pipeline " + quote(set.pipeline().shader()) + ", not of " +
+                quote(pipeline.shader()));
+  }
+  bind(pipeline.get(), pipeline.layout(), set.get());
+}
+
+void Cmd::push(const Pipeline& pipeline, const void* values, size_t bytes) {
+  if (bytes > pipeline.info().push_bytes) {
+    throw Error("push of " + std::to_string(bytes) + " bytes to pipeline " + quote(pipeline.shader()) +
+                ", whose push constants are " + std::to_string(pipeline.info().push_bytes) + " bytes (.push_bytes)");
+  }
+  push(pipeline.layout(), 0, static_cast<uint32_t>(bytes), values);
+}
+
 void Cmd::bind(::vk::Pipeline pipeline, ::vk::PipelineLayout layout, ::vk::DescriptorSet set) {
   buffer_.bindPipeline(::vk::PipelineBindPoint::eCompute, pipeline);
   buffer_.bindDescriptorSets(::vk::PipelineBindPoint::eCompute, layout, 0, set, {});
@@ -66,6 +82,20 @@ void Cmd::copy(const BufferRange& from, const BufferRange& to) {
   region.dstOffset = to.offset;
   region.size = from.bytes;
   buffer_.copyBuffer(from.buffer, to.buffer, region);
+}
+
+void barrier_before_transfers(Cmd& cmd) {
+  cmd.barrier(::vk::PipelineStageFlagBits::eComputeShader | ::vk::PipelineStageFlagBits::eTransfer,
+              ::vk::AccessFlagBits::eShaderWrite | ::vk::AccessFlagBits::eTransferWrite,
+              ::vk::PipelineStageFlagBits::eTransfer,
+              ::vk::AccessFlagBits::eTransferRead | ::vk::AccessFlagBits::eTransferWrite);
+}
+
+void barrier_after_transfers(Cmd& cmd) {
+  cmd.barrier(::vk::PipelineStageFlagBits::eTransfer, ::vk::AccessFlagBits::eTransferWrite,
+              ::vk::PipelineStageFlagBits::eComputeShader | ::vk::PipelineStageFlagBits::eTransfer,
+              ::vk::AccessFlagBits::eShaderRead | ::vk::AccessFlagBits::eShaderWrite |
+                  ::vk::AccessFlagBits::eTransferRead | ::vk::AccessFlagBits::eTransferWrite);
 }
 
 }  // namespace bk::vk

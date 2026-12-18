@@ -3,17 +3,20 @@
 //
 // Derived from Cross-Platform-AI (https://github.com/Pseudo-Lab/Cross-Platform-AI), commit
 // 410ca1d9c50b0369eda2bf3dc8ed5ec5c7367051, MIT License (THIRD_PARTY_NOTICES.md): createCommandPool,
-// allocateCommandBuffer, createFence and submitAndWait of examples/13-multiple-dispatches/main.cpp, and the
-// begin -> record -> submit -> fence wait sequence of its README's code blocks. Modifications: a command buffer and a
-// fence per submission, allocated at begin and submit and freed once waited for, instead of one of each recorded
-// once and resubmitted; begin, submit and wait are separate calls, and the submissions not yet waited for are
-// counted; a failed fence wait is an exception (the original waits for the device to be idle and returns false).
+// allocateCommandBuffer, createFence and submitAndWait of examples/13-multiple-dispatches/main.cpp (begin, record,
+// submit, wait for the fence). Modifications: a command buffer and a fence per submission, the command buffer
+// allocated at begin and freed once waited for, the fence taken at submit from those waited for before (or created)
+// and kept, instead of one of each recorded once and resubmitted; begin, submit and wait are separate calls, and the
+// submissions not yet waited for are counted; the wait polls the fence before it blocks; a failed fence wait is an
+// exception (the original waits for the device to be idle and returns false).
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <list>
 #include <utility>
+#include <vector>
 
 #include "vk/cmd.h"
 #include "vk/vulkan.h"
@@ -45,8 +48,9 @@ class Submitter {
   // Ends the recording of cmd, begun by begin(), and submits it to the compute queue with a fence of its own.
   Submission submit(Cmd& cmd);
 
-  // Waits until the device has finished the submission, then frees its command buffer and its fence. A submission
-  // that was already waited for, or that is not this Submitter's, is a bk::Error.
+  // Waits until the device has finished the submission, then frees its command buffer and keeps its fence for a later
+  // submission. The fence is polled for up to kPoll (500 us), then waited for blocking. A submission that was already
+  // waited for, or that is not this Submitter's, is a bk::Error.
   void wait(Submission submission);
 
   // The command buffers begun and not submitted, and the submissions not waited for.
@@ -77,9 +81,14 @@ class Submitter {
   Entry& entry_of(const Cmd& cmd);
   void discard(const Cmd& cmd);  // an entry that was not submitted
 
+  // Long enough for a short submission to be seen within microseconds (saxpy on 4 Mi elements takes 0.12 ms), short
+  // enough that a long one does not keep a core busy: after it, the wait blocks.
+  static constexpr std::chrono::microseconds kPoll{500};
+
   const Context& context_;
   ::vk::raii::CommandPool pool_ = nullptr;
-  std::list<Entry> entries_;  // a list: an entry stays where it is while others come and go
+  std::vector<::vk::raii::Fence> free_fences_;  // signalled once, waited for, not yet reset
+  std::list<Entry> entries_;                    // a list: an entry stays where it is while others come and go
   uint64_t next_id_ = 1;
 };
 

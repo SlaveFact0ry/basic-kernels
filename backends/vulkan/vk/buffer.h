@@ -4,9 +4,9 @@
 // Derived from Cross-Platform-AI (https://github.com/Pseudo-Lab/Cross-Platform-AI), commit
 // 410ca1d9c50b0369eda2bf3dc8ed5ec5c7367051, MIT License (THIRD_PARTY_NOTICES.md): the BufferResource struct, the
 // createBuffer and writeBuffer functions and the staging pattern (upload copy, transfer -> compute barrier,
-// compute -> transfer barrier, download copy, transfer -> host barrier) of examples/13-multiple-dispatches/main.cpp,
-// as chapter 12's README introduces it. Modifications: a class with factory functions for the two kinds of buffer
-// instead of one function with usage and memory flags; a staging buffer stays mapped for its lifetime instead of
+// compute -> transfer barrier, download copy, transfer -> host barrier) of examples/13-multiple-dispatches/main.cpp.
+// Modifications: a class with factory functions for the two kinds of buffer instead of one function with usage and
+// memory flags; a staging buffer stays mapped for its lifetime instead of
 // being mapped per write, and prefers host-cached memory; buffer ranges (offset and size) instead of whole buffers;
 // the transfers are separate command buffers of their own (Transfers), each beginning with a barrier from every
 // earlier compute-shader and transfer write, instead of steps of the op's one command buffer; fill is new.
@@ -14,12 +14,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 
 #include "vk/vulkan.h"
 
 namespace bk::vk {
 
+class Cmd;
 class Context;
 class Submitter;
 
@@ -65,13 +67,17 @@ class Buffer {
 
 // The runner's own transfers between host memory and device buffers: each one command buffer, submitted and waited
 // for before the call returns, through one staging buffer that grows to the largest transfer and is reused. Each
-// command buffer begins with a barrier from every compute-shader and transfer write recorded or submitted before it
-// to its own transfer reads and writes: a download after a dispatch (the compute -> transfer barrier the original
-// records before its download copy), an upload or a fill after an earlier transfer to the same range. A download
-// ends with a transfer -> host barrier, so that the host reads what it copied.
+// command buffer begins with barrier_before_transfers (vk/cmd.h: every compute-shader and transfer write submitted
+// before it is visible to its transfers; the compute -> transfer barrier the original records before its download
+// copy) and ends with barrier_after_transfers (its transfer writes visible to the dispatches and transfers submitted
+// later; the original's transfer -> compute barrier after its upload copies), a download with a transfer -> host
+// barrier instead, so that the host reads what it copied.
 class Transfers {
  public:
   Transfers(const Context& context, Submitter& submitter);
+
+  // One command buffer of the runner's own transfers, which record records between the two barriers.
+  void commands(const std::function<void(Cmd&)>& record);
 
   void upload(const void* host, const BufferRange& to);  // to.bytes bytes from host into the range
   void download(const BufferRange& from, void* host);    // from.bytes bytes of the range into host

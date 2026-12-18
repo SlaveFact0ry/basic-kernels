@@ -1,0 +1,8 @@
+// A check shader: buffer[0] += 1, one invocation.
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer Buffer { float buffer_[]; };
+
+void main() { buffer_[0] += 1.0; }

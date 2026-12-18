@@ -156,8 +156,11 @@ of this harness, which the outcomes above judge and which the runners and other 
   e.g. atomics; CONTEXT §8). tests/test_registry.py checks the list against ref/case_spec.py's OPS.
 - A run that is not implemented exits 2 with SENTINEL, `BK_NOT_IMPLEMENTED op=<op> variant=<v>`, as the last
   line of stderr, and writes no timing.json.
-- timing.json (timing_problems): exactly CONTEXT §7's keys, and "spec" (an object, the specialization constants
-  of --spec) for bk_vk only; backend, op and variant those of the run, case the case directory's name; warmup
+- timing.json (timing_problems): exactly CONTEXT §7's keys, and "spec" for bk_vk only (spec_problems): the
+  specialization constants that the run's pipelines were created with (bk_vk's --spec), an object whose keys are
+  shader names and whose values are objects of decimal specialization constant ids (0 to 4294967295) to a number or
+  true or false, {} for a run of a kind other than kernel (no pipeline); backend, op and variant those of the run,
+  case the case directory's name; warmup
   the --warmup given, an int; timer: for a kernel the backend's device timer (DEVICE_TIMERS), for every other
   kind "none". With "none", iters_ms is [], median_ms and host_wall_ms are null; with a device timer, iters_ms
   holds --iters finite times >= 0, median_ms is their median (within MEDIAN_TOLERANCE_MS), host_wall_ms a
@@ -258,7 +261,8 @@ TIMING_FILE = "timing.json"
 ENVELOPES = {"min": "the minimum over every launch", "max": "the maximum over every launch"}  # <name>.<key>.npy
 TIMING_KEYS = ("backend", "op", "variant", "case", "timer", "warmup", "iters_ms", "median_ms", "host_wall_ms")
 DEVICE_TIMERS = {"cuda": "cudaEvent", "vk": "vk_timestamp", "tt": "tt_device_profiler"}  # CONTEXT §7's timers
-SPEC_BACKENDS = ("vk",)  # timing.json has "spec" (its specialization constants, --spec) for bk_vk only
+SPEC_BACKENDS = ("vk",)  # timing.json has "spec", {"<shader>": {"<id>": value}} (spec_problems), for bk_vk only
+SPEC_ID = re.compile(r"0|[1-9][0-9]{0,9}")  # a specialization constant id in decimal (at most 2**32 - 1, spec_problems)
 OUTPUT_DIRECTORIES = {"tt": ("tt_profiler",)}  # TT_METAL_PROFILER_DIR=<out_dir>/tt_profiler
 # median_ms against the median of iters_ms: both are printed by the runner, so they may differ in the last digit
 # printed. 1e-6 ms is 1 ns, below the CUDA event resolution (about 0.5 us).
@@ -965,8 +969,33 @@ def timing_problems(text, rc, case, warmup, iters):
                             f"{statistics.median(times)!r}")
         if not (_is_number(timing["host_wall_ms"]) and timing["host_wall_ms"] >= 0):
             problems.append(f'timing.json "host_wall_ms" is {timing["host_wall_ms"]!r}, not a finite number >= 0')
-    if rc.backend in SPEC_BACKENDS and not isinstance(timing["spec"], dict):
-        problems.append(f'timing.json "spec" is {timing["spec"]!r}, not an object')
+    if rc.backend in SPEC_BACKENDS:
+        problems += spec_problems(timing["spec"], rc.row.kind)
+    return problems
+
+
+def spec_problems(spec, kind):
+    """The ways timing.json's "spec" breaks its schema (the runner contract above): an object of shader names to
+    objects of decimal ids to numbers or booleans, empty for a kind other than kernel, whose runs create no
+    pipeline."""
+    if not isinstance(spec, dict):
+        return [f'timing.json "spec" is {spec!r}, not an object']
+    if kind != "kernel" and spec:
+        return [f'timing.json "spec" is {spec!r}: a {kind} run creates no pipeline, so it is {{}}']
+    problems = []
+    for shader, values in spec.items():
+        if not NAME.fullmatch(shader):
+            problems.append(f'timing.json "spec": {shader!r} is not a shader name (letters, digits and _)')
+        if not isinstance(values, dict):
+            problems.append(f'timing.json "spec": the value of shader {shader!r} is {values!r}, not an object of ids')
+            continue
+        for key, value in values.items():
+            if not (SPEC_ID.fullmatch(key) and int(key) < 2**32):
+                problems.append(f'timing.json "spec": shader {shader!r} has the id {key!r}, not a decimal '
+                                "specialization constant id")
+            if not (isinstance(value, bool) or _is_number(value)):
+                problems.append(f'timing.json "spec": shader {shader!r} id {key!r} is {value!r}, not a number, true or '
+                                "false")
     return problems
 
 

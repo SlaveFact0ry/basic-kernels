@@ -8,15 +8,18 @@
 // copyBuffer, pipelineBarrier with buffer memory barriers) and, from the code blocks of
 // examples/13-multiple-dispatches/README.md, the compute -> compute barrier between two dispatches
 // (intermediateBarrier) and the binding of another descriptor set before the second dispatch. Modifications: one
-// function per command instead of one fixed sequence; the compute -> compute barrier also orders a write after an
-// earlier write (shader write -> shader read and write), and has a form for every buffer (a global memory barrier)
-// besides the README's buffer range; push constants of any size; fill (vkCmdFillBuffer) and raw access are new.
+// function per command instead of one fixed sequence; bind and push take a Pipeline and a DescriptorSet (vk/pipeline.h)
+// and check that they belong together and that the push constants fit; the compute -> compute barrier also orders a
+// write after an earlier write (shader write -> shader read and write), and has a form for every buffer (a global
+// memory barrier) besides the README's buffer range; push constants of any size; fill (vkCmdFillBuffer), raw access
+// and the barriers around the runner's transfers are new.
 #pragma once
 
 #include <cstdint>
 #include <type_traits>
 
 #include "vk/buffer.h"
+#include "vk/pipeline.h"
 #include "vk/vulkan.h"
 
 namespace bk::vk {
@@ -25,17 +28,20 @@ class Cmd {
  public:
   explicit Cmd(::vk::raii::CommandBuffer buffer) : buffer_(std::move(buffer)) {}
 
-  // Binds a compute pipeline and a descriptor set at set 0 of its layout. Another set bound later replaces it for
-  // the dispatches recorded after (the README's second dispatch: same pipeline, the second set).
+  // Binds a compute pipeline and a descriptor set of it at set 0. Another set bound later replaces it for the
+  // dispatches recorded after (the README's second dispatch: same pipeline, the second set). The set must be one of
+  // the pipeline's (OpCtx::descriptor_set with it).
+  void bind(const Pipeline& pipeline, const DescriptorSet& set);
   void bind(::vk::Pipeline pipeline, ::vk::PipelineLayout layout, ::vk::DescriptorSet set);
 
   // Sets `bytes` bytes of push constants at `offset` for the compute stage, from values. The values are copied into
   // the command buffer when this is called.
   void push(::vk::PipelineLayout layout, uint32_t offset, uint32_t bytes, const void* values);
+  // values as the pipeline's push constants, from offset 0: sizeof(T) at most its .push_bytes.
   template <typename T>
-  void push(::vk::PipelineLayout layout, const T& values) {
+  void push(const Pipeline& pipeline, const T& values) {
     static_assert(std::is_trivially_copyable_v<T>, "push constants are copied byte for byte");
-    push(layout, 0, sizeof(T), &values);
+    push(pipeline, &values, sizeof(T));
   }
 
   // A dispatch of x * y * z workgroups of the bound pipeline.
@@ -65,8 +71,19 @@ class Cmd {
 
  private:
   friend class Submitter;  // ends the recording
+  friend class Timer;      // writes the timestamps
+
+  void push(const Pipeline& pipeline, const void* values, size_t bytes);
 
   ::vk::raii::CommandBuffer buffer_;
+  uint32_t timer_slot_ = ~0u;  // the Timer's queries of this command buffer
 };
+
+// The barriers around the runner's own transfers (vk/buffer.h Transfers, and the restore and the poison between
+// iterations): before them, every compute-shader and transfer write recorded or submitted earlier is made visible to
+// the transfer reads and writes; after them, their transfer writes to the compute-shader and transfer reads and
+// writes recorded or submitted later (the op's dispatches, the next transfer).
+void barrier_before_transfers(Cmd& cmd);
+void barrier_after_transfers(Cmd& cmd);
 
 }  // namespace bk::vk

@@ -1,0 +1,31 @@
+// A check shader: y = a * x + y, fused (one rounding) or not (two roundings, as NumPy computes the fp32 expected
+// output), both within op00_saxpy's tolerance; then y[bad] plus offset when bad >= 0. With bounded 0 every invocation
+// of the rounded-up dispatch computes, also past n. The workgroup size is specialisation constant 0.
+#version 450
+
+layout(local_size_x_id = 0) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1, std430) buffer Y { float y[]; };
+
+layout(push_constant) uniform Push {
+  uint n;
+  float a;
+  uint fused;
+  int bad;
+  float offset;
+  uint bounded;
+};
+
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  if (bounded != 0u && i >= n) return;
+  precise float result;
+  if (fused != 0u) {
+    result = fma(a, x[i], y[i]);
+  } else {
+    precise float product = a * x[i];
+    result = product + y[i];
+  }
+  y[i] = int(i) == bad ? result + offset : result;
+}

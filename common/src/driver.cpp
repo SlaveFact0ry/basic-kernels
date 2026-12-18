@@ -77,7 +77,7 @@ double median(std::vector<double> values) {
 std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Variant& variant,
                                   const std::vector<HostTensor>& inputs, const RunArgs& args, const Runner& runner,
                                   Timing& timing) {
-  const std::unique_ptr<Iterations> device = backend.open_iterations(case_, variant, inputs);
+  const std::unique_ptr<Iterations> device = backend.open_iterations(case_, variant, inputs, args);
   if (device->prepare() == Status::NotImplemented) return std::nullopt;
   const bool skip_op = args.selftest == Selftest::SkipOp;
   LaunchChecks checks(case_, variant);
@@ -103,6 +103,8 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
     timing.median_ms = median(timing.iters_ms);
     timing.host_wall_ms = median(wall_ms);
   }
+  device->close();
+  if (runner.spec) timing.spec = device->specialization();
   return checks.take();
 }
 
@@ -119,15 +121,20 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
     print_not_implemented(*found);
     return 2;
   }
-  if (args.selftest == Selftest::DropBarrier) {
-    throw Error("--selftest drop-barrier is not implemented in this runner yet");
-  }
-  if (!args.spec.empty()) {  // the command line accepts it from bk_vk only, whose pipelines are to apply it
-    throw Error("--spec is not implemented in this runner yet");
-  }
   // A kernel runs on the iteration path; passthrough and zeros, which have no op body, run directly, except under
   // --selftest skip-op, which takes every kind through the iteration path without its body.
   const bool iterated = found->kind == Kind::Kernel || args.selftest == Selftest::SkipOp;
+  // --selftest drop-barrier and --spec (bk_vk only) concern the op body's command buffers and pipelines: a kernel's.
+  if (args.selftest == Selftest::DropBarrier && found->kind != Kind::Kernel) {
+    throw Error(
+        "--selftest drop-barrier records the restore into the op body's first command buffer, and a variant "
+        "of kind " +
+        std::string(kind_name(found->kind)) + " has no op body");
+  }
+  if (!args.spec.empty() && !iterated) {
+    throw Error("--spec sets specialization constants of the pipelines of a kernel's shaders, and a run of kind " +
+                std::string(kind_name(found->kind)) + " creates no pipeline");
+  }
   if (!iterated && found->kind != Kind::Passthrough && found->kind != Kind::Zeros) {
     throw Error(found->op + " " + found->variant + ": running a variant of kind " +
                 std::string(kind_name(found->kind)) + " is not implemented in this runner yet");
@@ -161,7 +168,7 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   timing.variant = found->variant;
   timing.case_name = case_.name();
   timing.warmup = args.warmup;
-  if (runner.spec) timing.spec.emplace();  // bk_vk: no pipeline yet, so no specialization constant applied
+  if (runner.spec) timing.spec.emplace();  // bk_vk: {} unless the run created pipelines (iterate)
   RunOutputs outputs;
   if (iterated) {
     std::optional<RunOutputs> written = iterate(backend, case_, *found, inputs, args, runner, timing);

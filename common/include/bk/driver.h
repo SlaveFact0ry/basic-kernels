@@ -11,10 +11,12 @@
 #include <vector>
 
 #include "bk/case.h"
+#include "bk/cli.h"
 #include "bk/guard.h"
 #include "bk/registry.h"
 #include "bk/status.h"
 #include "bk/tensor.h"
+#include "bk/timer.h"
 
 namespace bk {
 
@@ -36,13 +38,15 @@ struct Runner {
 // run from 0 in the order they are created, and hands the op the payload's address. The driver calls prepare once,
 // then for every iteration, warm-up and timed, reset and (unless --selftest skip-op leaves the op body out) body,
 // device_ms, guards and download of every output (the checks after each launch, outside the timer); a skip-op run
-// calls guards and download once, after its last reset.
+// calls guards and download once, after its last reset. After the last of them the driver calls close, then
+// specialization, before it writes any output.
 class Iterations {
  public:
   virtual ~Iterations() = default;
 
-  // The one-time setup of the op, outside the timer (CUDA: the host file's prepare). NotImplemented ends the run
-  // with exit 2.
+  // The one-time setup of the op, outside the timer (CUDA: the host file's prepare; Vulkan: the priming run, one
+  // run of the host file, which creates its pipelines and descriptor sets: an op body, so that --selftest skip-op
+  // leaves it out). NotImplemented ends the run with exit 2.
   virtual Status prepare() = 0;
 
   // Before every iteration, outside the timer: every in-place tensor restored from the copy of its input, every
@@ -66,6 +70,15 @@ class Iterations {
   // Output `index` (of case_.expected()) as the device holds it now, float32: bytes is resized to the output's size
   // and overwritten, so that its memory is reused from one launch to the next.
   virtual void download(size_t index, std::vector<std::byte>& bytes) = 0;
+
+  // Closes the device once the last launch is checked, before the outputs are written, so that what only closing
+  // shows can still end the run with exit 1 (bk_vk: a validation message of the device's destruction). The calls
+  // above are not made after it. By default nothing: destruction closes the device.
+  virtual void close() {}
+
+  // The specialization constants of the pipelines the run created, for timing.json's "spec" (bk_vk); valid after
+  // close.
+  virtual std::vector<ShaderSpec> specialization() const { return {}; }
 };
 
 // The device side of a runner. Each call opens the device and closes it again before it returns (open_iterations:
@@ -88,11 +101,12 @@ class Backend {
   virtual std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
                                              const std::vector<HostTensor>& expected) = 0;
 
-  // A run on the iteration path (Iterations) of variant, with the inputs in the order of case_.inputs(). The op
-  // body is the kernel's (variant.registration); a variant of another kind comes here only under --selftest
-  // skip-op, which leaves the body out, and has none.
+  // A run on the iteration path (Iterations) of variant, with the inputs in the order of case_.inputs(), for the
+  // command line args (its --selftest and, for bk_vk, its --spec). The op body is the kernel's
+  // (variant.registration); a variant of another kind comes here only under --selftest skip-op, which leaves the
+  // body out, and has none.
   virtual std::unique_ptr<Iterations> open_iterations(const Case& case_, const Variant& variant,
-                                                      const std::vector<HostTensor>& inputs) = 0;
+                                                      const std::vector<HostTensor>& inputs, const RunArgs& args) = 0;
 };
 
 // Runs the command line of CONTEXT §7 and returns the exit code: 0 success; 2 not implemented (a stub, or a

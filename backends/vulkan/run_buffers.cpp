@@ -17,7 +17,7 @@ GuardedBuffer::GuardedBuffer(Device& device, size_t bytes, uint32_t word, std::s
       name_(std::move(name)) {
   // Zero-filled when allocated, so that a byte nothing writes reads 0 and not what an earlier allocation left; the
   // three fills write disjoint ranges, so they need no barrier between them.
-  device.submitter.run([this](Cmd& cmd) {
+  device.transfers.commands([this](Cmd& cmd) {
     cmd.fill(buffer_.range(0, kGuardBytes), word_);
     cmd.fill(payload(), 0);
     cmd.fill(buffer_.range(kGuardBytes + bytes_, kGuardBytes), word_);

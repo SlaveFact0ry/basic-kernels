@@ -11,19 +11,6 @@
 #include "vk/submit.h"
 
 namespace bk::vk {
-namespace {
-
-// The barrier at the start of each of the runner's transfers: every compute-shader write and every transfer write
-// before it is made visible to the transfer reads and writes after it (and every compute-shader read before it is
-// ordered before them).
-void after_device_work(Cmd& cmd) {
-  cmd.barrier(::vk::PipelineStageFlagBits::eComputeShader | ::vk::PipelineStageFlagBits::eTransfer,
-              ::vk::AccessFlagBits::eShaderWrite | ::vk::AccessFlagBits::eTransferWrite,
-              ::vk::PipelineStageFlagBits::eTransfer,
-              ::vk::AccessFlagBits::eTransferRead | ::vk::AccessFlagBits::eTransferWrite);
-}
-
-}  // namespace
 
 Buffer::Buffer(const Context& context, ::vk::DeviceSize bytes, ::vk::BufferUsageFlags usage,
                ::vk::MemoryPropertyFlags required, ::vk::MemoryPropertyFlags preferred, bool map)
@@ -75,21 +62,26 @@ const Buffer& Transfers::staging(::vk::DeviceSize bytes) {
   return *staging_;
 }
 
+void Transfers::commands(const std::function<void(Cmd&)>& record) {
+  submitter_.run([&record](Cmd& cmd) {
+    barrier_before_transfers(cmd);
+    record(cmd);
+    barrier_after_transfers(cmd);
+  });
+}
+
 void Transfers::upload(const void* host, const BufferRange& to) {
   if (to.bytes == 0) return;
   const Buffer& staging = this->staging(to.bytes);
   std::memcpy(staging.mapped(), host, to.bytes);  // host-coherent, and visible to the queue once submitted
-  submitter_.run([&](Cmd& cmd) {
-    after_device_work(cmd);
-    cmd.copy(staging.range(0, to.bytes), to);
-  });
+  commands([&](Cmd& cmd) { cmd.copy(staging.range(0, to.bytes), to); });
 }
 
 void Transfers::download(const BufferRange& from, void* host) {
   if (from.bytes == 0) return;
   const Buffer& staging = this->staging(from.bytes);
   submitter_.run([&](Cmd& cmd) {
-    after_device_work(cmd);
+    barrier_before_transfers(cmd);
     cmd.copy(from, staging.range(0, from.bytes));
     cmd.barrier(::vk::PipelineStageFlagBits::eTransfer, ::vk::AccessFlagBits::eTransferWrite,
                 ::vk::PipelineStageFlagBits::eHost, ::vk::AccessFlagBits::eHostRead);
@@ -99,10 +91,7 @@ void Transfers::download(const BufferRange& from, void* host) {
 
 void Transfers::fill(const BufferRange& to, uint32_t word) {
   if (to.bytes == 0) return;
-  submitter_.run([&](Cmd& cmd) {
-    after_device_work(cmd);
-    cmd.fill(to, word);
-  });
+  commands([&](Cmd& cmd) { cmd.fill(to, word); });
 }
 
 }  // namespace bk::vk
