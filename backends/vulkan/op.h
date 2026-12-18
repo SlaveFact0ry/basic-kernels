@@ -126,23 +126,27 @@ class OpCtx {
 // submissions that run at once on the device are counted both. The host wall-clock time (host_wall_ms) is that of the
 // whole call, from just before it to its return, waits included.
 //
-// What else runs on the card. Between the launches of a timed run the runner keeps the card busy with work of its own
+// What else runs on the card, in measurement mode only (--measure; off by default, and off in every correctness run of
+// the tests). Between the launches of a timed run the runner keeps the card busy with work of its own
 // (backends/vulkan/busy.h): copies of private buffers (vkCmdCopyBuffer), on a second queue, while the host checks the
 // launch; and before the first timed launch a lead-in of the same work, until NVML reports the memory clock of the
 // reference state at least a second after the runner began reading it (up to 6 s; common/include/bk/driver.h). Without
 // it the card sits at a lower state between bk_vk's short submissions and a memory-bound op runs about 1.9 times slower
 // than under CUDA. That work has finished before the runner submits the reset and the op body: none of it is in the
-// timed interval or on the device while the op runs, and it touches no buffer of the op.
+// timed interval or on the device while the op runs, and it touches no buffer of the op. Without --measure the runner
+// submits nothing of the kind, and the launch counts are exactly --warmup and --iters.
 //
-// What timing.json records of the card. "power_state" holds NVML's readings before the first timed launch and after
-// each, the lead-in's outcome and the stretches of that work; "comparable" is true when every one of those readings
-// was taken late enough to show the state since the run began and had at least 0.97 of the card's maximum memory
-// clock. It certifies the memory clock at the timed launches, not the core clock: under the work above the SM clock
-// stayed at 1215-1590 MHz against 1695 MHz in a CUDA process (driver 580.196.11), so a kernel bound by arithmetic
-// rather than by memory can still take a different time than its CUDA counterpart while both are comparable; the
-// core clocks are recorded beside the memory clocks (common/include/bk/power_state.h). Nor does it rule out a short
-// drop: NVML's readings refresh only about every half second, so a drop to a lower state that lasts less than one
-// refresh, between readings or within one, is not seen, and such a run can still be recorded comparable.
+// What timing.json records of the card. "measure" says whether measurement mode was on; "power_state" holds NVML's
+// readings before the first timed launch and after each, and what the mode did (the lead-in's outcome and length, the
+// stretches of that work; "off", 0, 0 without it); "comparable" is true when every one of those readings was taken late
+// enough to show the state since the run began and had at least 0.97 of the card's maximum memory clock, which a run
+// without --measure seldom has (its first readings come within a second of the runner's start). It certifies the memory
+// clock at the timed launches, not the core clock: under the work above the SM clock stayed at 1215-1590 MHz against
+// 1695 MHz in a CUDA process (driver 580.196.11), so a kernel bound by arithmetic rather than by memory can still take
+// a different time than its CUDA counterpart while both are comparable; the core clocks are recorded beside the memory
+// clocks (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only about every
+// half second, so a drop to a lower state that lasts less than one refresh, between readings or within one, is not
+// seen, and such a run can still be recorded comparable.
 //
 // The rules. Every submission must be waited for before run returns, and every command buffer begun must be
 // submitted: exit 1 otherwise (the runner reads the timestamps after run returns). At most 64 command buffers per

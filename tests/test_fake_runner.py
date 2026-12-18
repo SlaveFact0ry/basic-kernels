@@ -253,6 +253,7 @@ USAGE_ERRORS = {
     "warmup-negative": ["run", "{op}", "--variant", "zeros", "--case", "{case}", "--out", "{out}", "--warmup", "-1"],
     "spec": ["run", "{op}", "--variant", "passthrough", "--case", "{case}", "--out", "{out}", "--spec", "0=64"],
     "spec-stub": ["run", "{op}", "--variant", "stub", "--case", "{case}", "--out", "{out}", "--spec", "0=64"],
+    "measure": ["run", "{op}", "--variant", "passthrough", "--case", "{case}", "--out", "{out}", "--measure"],
     "unknown-option": ["run", "{op}", "--variant", "zeros", "--case", "{case}", "--out", "{out}",
                        "--selftest", "skip-op"],
     "abbreviated-option": ["run", "{op}", "--var", "zeros", "--case", "{case}", "--out", "{out}"],

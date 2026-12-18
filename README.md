@@ -50,12 +50,16 @@ clock, the state a CUDA process sits in. It certifies the memory clock, not the 
 arithmetic can still take different times on two comparable backends. Nor does it rule out a short drop: NVML's
 readings refresh only about every half second, so a drop to a lower state that lasts less than one refresh, between
 samples or within one, is not seen, and such a run can still be recorded comparable. It qualifies the times; no test
-verdict depends on it, and `scripts/timer_check.py` shows it, with the core clocks, beside each figure. Between its
-launches, and in a lead-in of up to 6 s before the first timed one, `bk_vk` keeps the card busy with copies of its own
-outside the timed interval, so that the driver tends to hold the higher state, and whether it did is what
-`power_state` and `comparable` record (`backends/vulkan/op.h`); a timed `bk_vk` run therefore takes a few seconds
-longer. `bk_cuda` does nothing of the kind (it would change what it measures), so its runs are comparable only when
-the warm-up lasts more than about a second.
+verdict depends on it.
+
+`bk_cuda run ... --measure` and `bk_vk run ... --measure` turn on measurement mode, which `timing.json` records as
+`measure` with what the mode did in `power_state`: before the first timed launch a lead-in of up to 6 s until a fresh
+sample shows that state (`bk_cuda`: a time-based warm-up, more launches of the op itself; `bk_vk`: copies of its own
+on a second queue, which it also keeps up between its launches), all outside the timed interval, so a measured run
+takes a few seconds longer. Without it (the default, and every correctness run of the tests) the runners do only the
+launches asked for, and since their first samples then come within a second of the start, such runs are mostly not
+comparable. `scripts/timer_check.py` runs in measurement mode and shows the state, with the core clocks, beside each
+figure; given two backends it compares their runs of the same case.
 
 ## CPU-only checks
 

@@ -160,8 +160,9 @@ of this harness, which the outcomes above judge and which the runners and other 
   specialization constants that the run's pipelines were created with (bk_vk's --spec), an object whose keys are
   shader names and whose values are objects of decimal specialization constant ids (0 to 4294967295) to a number or
   true or false, {} for a run of a kind other than kernel (no pipeline); backend, op and variant those of the run,
-  case the case directory's name; for bk_cuda and bk_vk with a device timer, "power_state" and "comparable"
-  (power_problems: comparable certifies that the memory clock at every timed launch was observed and at least 0.97
+  case the case directory's name; for bk_cuda and bk_vk with a device timer, "measure" (whether --measure turned
+  measurement mode on; the harness never passes it), "power_state" and "comparable" (power_problems: comparable
+  certifies that the memory clock at every timed launch was observed and at least 0.97
   of the card's maximum, not the core clock, nor the absence of a short drop: NVML's readings refresh only about
   every half second, so a drop to a lower state that lasts less than one refresh, between samples or within one,
   is not seen, and such a run can still be recorded comparable; absent from every run that times nothing, and from
@@ -275,9 +276,9 @@ SPEC_BACKENDS = ("vk",)  # timing.json has "spec", {"<shader>": {"<id>": value}}
 POWER_STATE_BACKENDS = ("cuda", "vk")
 POWER_KEYS = ("reason", "max_mem_clock_mhz", "max_core_clock_mhz", "min_mem_clock_ratio", "samples", "counted",
               "before", "after", "mem_clock_mhz_min", "mem_clock_mhz_max", "core_clock_mhz_min", "core_clock_mhz_max",
-              "lead_in", "lead_in_ms", "busy_stretches")
+              "lead_in", "lead_in_ms", "busy_stretches", "extra_warmup_launches")
 SAMPLE_KEYS = ("pstate", "mem_clock_mhz", "core_clock_mhz", "counted")
-LEAD_IN = re.compile(r"reached|timed out|unavailable \(.+\)")  # what the lead-in did (common/include/bk/driver.h)
+LEAD_IN = re.compile(r"reached|timed out|unavailable \(.+\)|off")  # what the lead-in did (common/include/bk/driver.h)
 MIN_MEM_CLOCK_RATIO = 0.97  # bk/power_state.h's kMinMemClockRatio (PROVISIONAL there, with its basis)
 SPEC_ID = re.compile(r"0|[1-9][0-9]{0,9}")  # a specialization constant id in decimal (at most 2**32 - 1, spec_problems)
 OUTPUT_DIRECTORIES = {"tt": ("tt_profiler",)}  # TT_METAL_PROFILER_DIR=<out_dir>/tt_profiler
@@ -966,7 +967,7 @@ def timing_problems(text, rc, case, warmup, iters):
     if not isinstance(timing, dict):
         return [f"timing.json is a JSON {type(timing).__name__}, not an object"]
     timed = rc.backend in POWER_STATE_BACKENDS and timing.get("timer", "none") != "none"
-    keys = TIMING_KEYS + (("power_state", "comparable") if timed else ()) + (
+    keys = TIMING_KEYS + (("measure", "power_state", "comparable") if timed else ()) + (
         ("spec",) if rc.backend in SPEC_BACKENDS else ())
     missing = [key for key in keys if key not in timing]
     unknown = [key for key in timing if key not in keys]
@@ -1001,7 +1002,7 @@ def timing_problems(text, rc, case, warmup, iters):
     if rc.backend in SPEC_BACKENDS:
         problems += spec_problems(timing["spec"], rc.row.kind)
     if timed:
-        problems += power_problems(timing["power_state"], timing["comparable"], iters)
+        problems += power_problems(timing["power_state"], timing["comparable"], iters, timing["measure"])
     return problems
 
 
@@ -1010,7 +1011,7 @@ def _is_count(value):
     return type(value) is int
 
 
-def power_problems(power, comparable, iters):
+def power_problems(power, comparable, iters, measure):
     """The ways timing.json's "power_state" and "comparable" break their schema (common/include/bk/power_state.h):
     exactly POWER_KEYS; reason null or a text; the card's maximum clocks and the lowest and highest memory and core
     clocks positive ints or null; the ratio MIN_MEM_CLOCK_RATIO; samples (before the first timed launch and after each)
@@ -1018,7 +1019,9 @@ def power_problems(power, comparable, iters):
     15 or null, clocks positive ints, counted true or false), both set and counted when reason is null, after only
     when every sample was read; the lowest and highest clocks null exactly when no sample counts, and a counted before
     or after between them; lead_in "reached", "timed out" or "unavailable (...)", lead_in_ms a number >= 0,
-    busy_stretches an int >= 0; and "comparable" true exactly when reason is null (every sample read and counted) and
+    busy_stretches and extra_warmup_launches ints >= 0, and with measure (timing.json's "measure", a bool) false the
+    lead-in "off", 0 ms, no stretch and no extra launch, with it true a lead-in that is not "off"; and "comparable"
+    true exactly when reason is null (every sample read and counted) and
     the lowest memory clock is at least the ratio times the maximum, recomputed here. Only the memory clock decides:
     the core clocks are recorded, not certified."""
     if not isinstance(power, dict) or sorted(power) != sorted(POWER_KEYS):
@@ -1040,8 +1043,18 @@ def power_problems(power, comparable, iters):
                         '"unavailable (<why>)"')
     if not (_is_number(power["lead_in_ms"]) and power["lead_in_ms"] >= 0):
         problems.append(f'timing.json "power_state" "lead_in_ms" is {power["lead_in_ms"]!r}, not a number >= 0')
-    if not (_is_count(power["busy_stretches"]) and power["busy_stretches"] >= 0):
-        problems.append(f'timing.json "power_state" "busy_stretches" is {power["busy_stretches"]!r}, not an int >= 0')
+    for key in ("busy_stretches", "extra_warmup_launches"):
+        if not (_is_count(power[key]) and power[key] >= 0):
+            problems.append(f'timing.json "power_state" "{key}" is {power[key]!r}, not an int >= 0')
+    if not isinstance(measure, bool):
+        problems.append(f'timing.json "measure" is {measure!r}, not true or false')
+    elif not measure and (power["lead_in"], power["lead_in_ms"], power["busy_stretches"],
+                          power["extra_warmup_launches"]) != ("off", 0, 0, 0):
+        problems.append('timing.json "measure" is false, but "power_state" records measurement mode\'s work: lead_in '
+                        f'{power["lead_in"]!r}, lead_in_ms {power["lead_in_ms"]!r}, busy_stretches '
+                        f'{power["busy_stretches"]!r}, extra_warmup_launches {power["extra_warmup_launches"]!r}')
+    elif measure and power["lead_in"] == "off":
+        problems.append('timing.json "measure" is true, but "power_state" "lead_in" is "off"')
     samples, counted = power["samples"], power["counted"]
     if not (_is_count(samples) and 0 <= samples <= iters + 1 and _is_count(counted) and 0 <= counted <= samples):
         problems.append(f'timing.json "power_state" "samples" {samples!r} and "counted" {counted!r}: ints, '

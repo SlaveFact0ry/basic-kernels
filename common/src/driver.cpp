@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <new>
@@ -76,20 +77,22 @@ constexpr std::chrono::seconds kLeadInTimeout{6};
 
 // What the lead-in did.
 struct LeadIn {
-  std::string outcome;  // "reached", "timed out", or "unavailable (<why>)"
+  std::string outcome = "off";  // "reached", "timed out", "unavailable (<why>)", or "off" (measurement mode off)
   double ms = 0;
+  int64_t warmup_launches = 0;  // the warm-up launches it added (a backend without work of its own: bk_cuda)
+  bool not_implemented = false;
 };
 
-// The lead-in (driver.h), just before the first timed launch: stretches of the backend's work, each finished before
-// the next
-// begins, until a sample counts (kNvmlRefresh after the reader opened) and has at least kMinMemClockRatio of the
-// card's maximum memory clock, or kLeadInTimeout. Nothing when the state cannot be read or the backend has no such
-// work; then the samples of a short run do not count, and the run is not comparable. bk_cuda has none, measured with
-// driver 580.196.11 on op00_saxpy n1x against the runner without one, 5 runs each from an idle card: an idle wait
-// of up to 1 s moved the median from 0.0143 to 0.0162 ms, and a lead-in of device-to-device copies (cudaMemcpyAsync,
-// about 1 s) to 0.0135-0.0141 ms with the SM clock at 1860-1980 MHz instead of 1695 (n4x stayed at 0.0635): either
-// would change what bk_cuda measures.
-LeadIn lead_in(Iterations& device, PowerReader& power) {
+// The lead-in of measurement mode (driver.h), just before the first timed launch: until a sample counts (kNvmlRefresh
+// after the reader opened) and has at least kMinMemClockRatio of the card's maximum memory clock, or kLeadInTimeout,
+// either a stretch of the backend's own work (bk_vk), each finished before the next begins, or, for a backend
+// without such work (bk_cuda), one more warm-up launch (warmup_launch: the same reset, op body and checks as a
+// requested one, outside the timers; false when the op body is not implemented). Nothing when the state cannot be
+// read. Basis for bk_cuda's, driver 580.196.11, op00_saxpy naive against the runner without a lead-in, alternating,
+// 5 runs each after 20 s idle: medians unchanged (n1x 0.0143, n4x 0.0635 ms, SM clock 1695 MHz), 1606-1649 and
+// 454-460 launches added in 0.94-0.97 s, every timed sample counted. A lead-in of device-to-device copies
+// (cudaMemcpyAsync, about 1 s) instead moved n1x to 0.0135-0.0141 ms with the SM clock at 1860-1980 MHz.
+LeadIn lead_in(Iterations& device, PowerReader& power, const std::function<bool()>& warmup_launch) {
   const auto start = std::chrono::steady_clock::now();
   LeadIn result;
   for (;;) {
@@ -106,11 +109,14 @@ LeadIn lead_in(Iterations& device, PowerReader& power) {
       result.outcome = "timed out";
       break;
     }
-    if (!device.start_busy(true)) {
-      result.outcome = "unavailable (the runner has no work to keep the card busy with)";
+    if (device.start_busy(true)) {
+      device.finish_busy();
+    } else if (warmup_launch()) {
+      ++result.warmup_launches;
+    } else {
+      result.not_implemented = true;
       break;
     }
-    device.finish_busy();
   }
   result.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   return result;
@@ -141,14 +147,24 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
   };
   std::vector<double> wall_ms;
   const int64_t count = int64_t{args.warmup} + args.iters;
+  // Every launch of the run, the warm-up launches the lead-in adds included: the number the checks give a launch.
+  int64_t launches = 0;
+  const auto warmup_launch = [&] {
+    device->finish_busy();
+    device->reset();
+    if (device->body() == Status::NotImplemented) return false;
+    checks.after_launch(*device, ++launches);
+    return true;
+  };
   for (int64_t i = 0; i < count; ++i) {
+    if (args.measure && !skip_op && i == args.warmup) {
+      lead = lead_in(*device, *power, warmup_launch);
+      if (lead.not_implemented) return std::nullopt;
+    }
     device->finish_busy();  // nothing of the work between launches runs at the reset or in the timed interval
     device->reset();
     if (skip_op) continue;
-    if (i == args.warmup) {
-      lead = lead_in(*device, *power);
-      sample();  // before the first timed launch
-    }
+    if (i == args.warmup) sample();  // before the first timed launch
     const auto start = std::chrono::steady_clock::now();
     const Status status = device->body();
     const auto stop = std::chrono::steady_clock::now();
@@ -158,23 +174,25 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
       timing.iters_ms.push_back(device->device_ms());
       wall_ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
     }
-    if (i + 1 < count) device->start_busy(false);  // while the host checks this launch
-    checks.after_launch(*device, i + 1);
+    if (args.measure && i + 1 < count) device->start_busy(false);  // while the host checks this launch
+    checks.after_launch(*device, ++launches);
   }
   device->finish_busy();
   if (skip_op) {
     checks.after_reset(*device);
     checks.check_inputs(*device, inputs, "after the last reset (--selftest skip-op runs no launch)");
   } else {
-    checks.check_inputs(*device, inputs, "after launch " + std::to_string(count) + ", the last");
+    checks.check_inputs(*device, inputs, "after launch " + std::to_string(launches) + ", the last");
     timing.timer = runner.device_timer;
     timing.median_ms = median(timing.iters_ms);
     timing.host_wall_ms = median(wall_ms);
     timing.power = power_record(samples, static_cast<size_t>(args.iters) + 1, power->max_mem_clock_mhz(),
                                 power->max_core_clock_mhz(), power->reason());
+    timing.measure = args.measure;
     timing.power->lead_in = lead.outcome;
     timing.power->lead_in_ms = lead.ms;
     timing.power->busy_stretches = device->busy_stretches();
+    timing.power->extra_warmup_launches = lead.warmup_launches;
   }
   device->close();
   if (runner.spec) timing.spec = device->specialization();
@@ -270,7 +288,8 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
 
 int run_runner(int argc, char** argv, const Runner& runner, Backend& backend) {
   const std::string program = "bk_" + std::string(runner.backend);
-  const CliRules rules{.program = program, .spec = runner.spec, .drop_barrier = runner.drop_barrier};
+  const CliRules rules{
+      .program = program, .spec = runner.spec, .drop_barrier = runner.drop_barrier, .measure = runner.measure};
   const auto error = [&program](std::string_view message) {
     std::cerr << program << ": error: " << one_line(message) << std::endl;
   };

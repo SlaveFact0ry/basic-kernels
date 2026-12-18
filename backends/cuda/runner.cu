@@ -274,5 +274,6 @@ class CudaBackend final : public Backend {
 
 int main(int argc, char** argv) {
   bk::cuda::CudaBackend backend;
-  return bk::run_runner(argc, argv, {.backend = "cuda", .ops_bit = bk::kCuda, .device_timer = "cudaEvent"}, backend);
+  return bk::run_runner(
+      argc, argv, {.backend = "cuda", .ops_bit = bk::kCuda, .device_timer = "cudaEvent", .measure = true}, backend);
 }

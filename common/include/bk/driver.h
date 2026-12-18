@@ -28,6 +28,7 @@ struct Runner {
   std::string_view device_timer;  // timing.json's "timer" of a kernel run: "cudaEvent", ... (CONTEXT §7)
   bool spec = false;              // accepts --spec and writes "spec" in timing.json (bk_vk only)
   bool drop_barrier = false;      // accepts --selftest drop-barrier (bk_vk only)
+  bool measure = false;           // accepts --measure, measurement mode (bk_cuda and bk_vk)
 };
 
 // The device side of one run on the iteration path: a kernel, or any kind but stub under --selftest skip-op. The
@@ -82,13 +83,13 @@ class Iterations {
   // backend cannot tell (the run then records why).
   virtual std::optional<DeviceUuid> device_uuid() = 0;
 
-  // Work of the runner's own on the card, on buffers of its own and outside both timers, so that the card is in the
-  // state it measures in (bk_vk: backends/vulkan/busy.h): the lead-in before the first timed launch (below, lead_in
-  // true) and work between the launches of a timed run. start_busy submits a stretch of it, not waited for, and returns
-  // whether the backend has such work; finish_busy returns once the stretch has finished on the device. The driver
-  // calls finish_busy after each stretch of the lead-in, start_busy after each launch but the last, and finish_busy
-  // before each reset, so that no stretch runs at a reset or in the timed interval; bk_vk's body also refuses to run
-  // while one does. By default there is none (bk_cuda: driver.cpp, lead_in).
+  // Work of the runner's own on the card in measurement mode (--measure, below), on buffers of its own and outside both
+  // timers, so that the card is in the state it measures in (bk_vk: backends/vulkan/busy.h): the lead-in before the
+  // first timed launch (lead_in true) and work between the launches of a timed run. start_busy submits a stretch of
+  // it, not waited for, and returns whether the backend has such work; finish_busy returns once the stretch has
+  // finished on the device. The driver calls start_busy only in measurement mode, finish_busy after each stretch of
+  // the lead-in and before each reset, so that no stretch runs at a reset or in the timed interval; bk_vk's body also
+  // refuses to run while one does. By default there is none (bk_cuda: its lead-in is warm-up launches).
   virtual bool start_busy(bool /*lead_in*/) { return false; }
   virtual void finish_busy() {}
   // The stretches of that work submitted so far, for timing.json (power_state's busy_stretches).
@@ -159,15 +160,22 @@ class Backend {
 // opened, and a run with a sample that does not count is not comparable ("reason": its state at the timed launches
 // was not observed). A lower state shorter than a refresh can go unseen.
 //
-// The lead-in, after the warm-up launches and just before the first timed one, for a state that can be read: stretches
-// of the backend's work (Iterations::start_busy) until a sample counts and has the reference memory clock, or
-// kLeadInTimeout passes, so that every sample of the timed launches counts (placed before the warm-up instead, it left
-// bk_vk's op00_saxpy n4x at P3 in 5 of 7 runs from an idle card; placed here, the state held in every run whose lead-in
-// reached it, 7 of 8, the eighth timing out: driver 580.196.11); a run that times out goes on, and is not comparable
-// unless its samples say otherwise. A backend without such work gets none ("unavailable"): bk_cuda, whose first timed
-// sample is then taken within kNvmlRefresh of the reader's opening unless its warm-up lasts longer, so that a bk_cuda
-// run is not comparable unless --warmup takes more than about a second. "power_state" records the lead-in's outcome and
-// length and the number of stretches the backend submitted.
+// Measurement mode (--measure, bk_cuda and bk_vk; off by default, and never on in the harness's correctness runs):
+// after the requested warm-up launches and just before the first timed one, a lead-in that lasts until a sample counts
+// and has the reference memory clock, or kLeadInTimeout passes, so that every sample of the timed launches counts; a
+// run that times out goes on, and is not comparable unless its samples say otherwise. bk_vk's lead-in is stretches
+// of its own work (Iterations::start_busy), which it also does between the launches of the timed run (placed before
+// the warm-up instead, the lead-in left bk_vk's op00_saxpy n4x at P3 in 5 of 7 runs from an idle card; placed here,
+// the state held in every run whose lead-in reached it, 7 of 8, the eighth timing out: driver 580.196.11). bk_cuda's,
+// a backend without such work, is warm-up launches of the op itself (a time-based warm-up): each with the reset, the
+// op body and the checks of a requested warm-up launch, outside the timers; the checks number every launch of the
+// run in order, requested warm-up, added warm-up and timed, so "launch 1" is the first requested one and the input
+// check names the last launch's number. "measure" in timing.json says whether the mode was on, and "power_state"
+// what it did: the lead-in's outcome and length, the stretches of the backend's own work, and the warm-up launches
+// it added. With the mode off nothing is done before or between the launches (lead-in "off", 0, 0, 0) and the launch
+// counts are exactly --warmup and --iters; the state is still sampled and recorded, and since the first timed sample
+// is then taken within kNvmlRefresh of the reader's opening unless the warm-up lasts longer, such a run is mostly not
+// comparable.
 //
 // The check of the inputs, once per run on the iteration path (a kernel in every mode, and every kind under
 // --selftest skip-op), after the checks of the last launch (of the last reset under skip-op), outside the timers:

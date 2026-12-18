@@ -1,11 +1,12 @@
-// The work bk_vk keeps the card busy with between the launches of a timed run, outside the timed interval, so that the
-// card stays in the state it measures in (common/include/bk/power_state.h). Measured with driver 580.196.11: under
-// bk_vk's own pattern (a short submission, then several milliseconds of downloads and comparisons on the host) the
-// card sits at P3 (memory clock 5001 of 9751 MHz) and a memory-bound kernel takes about 1.9 times as long as at the
-// state a CUDA process sits in; with the gaps covered by this work the memory clock reaches 9501 to 9751 MHz after a
-// lead-in of 3 to 5 s (driver.h) and stays there. The memory clock (not the SM clock: bk/power_state.h) is what it
-// raises. Buffer fills on the op's own queue and an ALU spin did not raise it; copies on a second queue do, a compute
-// shader's or vkCmdCopyBuffer's alike (measured), and the latter needs no shader.
+// The work bk_vk keeps the card busy with in measurement mode (--measure, common/include/bk/driver.h): between the
+// launches of a timed run and in the lead-in before the first, outside the timed interval, so that the card stays in
+// the state it measures in (common/include/bk/power_state.h). Without --measure none of it is submitted. Measured with
+// driver 580.196.11: under bk_vk's own pattern (a short submission, then several milliseconds of downloads and
+// comparisons on the host) the card sits at P3 (memory clock 5001 of 9751 MHz) and a memory-bound kernel takes about
+// 1.9 times as long as at the state a CUDA process sits in; with the gaps covered by this work the memory clock reaches
+// 9501 to 9751 MHz after a lead-in of 3 to 5 s (driver.h) and stays there. The memory clock (not the SM clock:
+// bk/power_state.h) is what it raises. Buffer fills on the op's own queue and an ALU spin did not raise it; copies on a
+// second queue do, a compute shader's or vkCmdCopyBuffer's alike (measured), and the latter needs no shader.
 //
 // The work: vkCmdCopyBuffer between two private buffers of 64 MiB, one way and back, on the second queue of the
 // compute queue's family, so that it runs while the host downloads and compares on the first. Its buffers are the

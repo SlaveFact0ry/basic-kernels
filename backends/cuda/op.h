@@ -114,17 +114,21 @@ class OpCtx {
 // - work on another stream: whether the events enclose it depends on how the stream was made; use c.stream();
 // - cudaGetLastError: the runner checks the launch after it returns, and a call in launch would clear the error.
 //
-// What timing.json records of the card. "power_state" holds NVML's readings before the first timed launch and after
-// each; "comparable" is true when every one of them was taken late enough to show the state since the run began (a
-// second after the runner began reading) and had at least 0.97 of the card's maximum memory clock. bk_cuda does
-// nothing on the card before its launches (a lead-in changed what it measures: common/src/driver.cpp, lead_in), so a
-// run whose warm-up ends within that second is not comparable ("reason": the state at the timed launches was not
-// observed), though a CUDA process sits at the reference state from its start; a --warmup of more than a second's
-// launches makes it so. The flag certifies the memory clock, not the core clock: a kernel bound by arithmetic rather
-// than by memory can still take a different time than its counterpart on another backend while both are comparable
-// (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only about every half
-// second, so a drop to a lower state that lasts less than one refresh, between readings or within one, is not seen,
-// and such a run can still be recorded comparable.
+// What timing.json records of the card. "measure" says whether measurement mode was on (--measure; off by default, and
+// off in every correctness run of the tests); "power_state" holds NVML's readings before the first timed launch and
+// after each; "comparable" is true when every one of them was taken late enough to show the state since the run began
+// (a second after the runner began reading) and had at least 0.97 of the card's maximum memory clock. Without --measure
+// bk_cuda does nothing more than the launches asked for, so a run whose warm-up ends within that second is not
+// comparable ("reason": the state at the timed launches was not observed), though a CUDA process sits at the reference
+// state from its start. With --measure, after the requested warm-up launches, it keeps launching the op (a time-based
+// warm-up: the same reset, launch and checks as a requested warm-up launch, outside the timers, numbered on after them
+// in the checks' messages) until a reading counts and shows the reference memory clock, or 6 s pass; power_state's
+// extra_warmup_launches says how many it added (common/include/bk/driver.h). A launch therefore runs more often than
+// --warmup + --iters in that mode. The flag certifies the memory clock, not the core clock: a kernel bound by
+// arithmetic rather than by memory can still take a different time than its counterpart on another backend while both
+// are comparable (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only
+// about every half second, so a drop to a lower state that lasts less than one refresh, between readings or within one,
+// is not seen, and such a run can still be recorded comparable.
 struct Entry {
   Status (*prepare)(OpCtx&) = nullptr;
   Status (*launch)(OpCtx&) = nullptr;

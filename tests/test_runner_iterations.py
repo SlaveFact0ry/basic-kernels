@@ -52,10 +52,11 @@ that it lists no kernel and refuses --selftest (iteration_command).
   (the comparison never sees the output); one element read one past the end or one before the start of x fails the
   comparison as not finite. op00_saxpy without its bound check passes on n1x (a whole number of blocks) and ends
   with exit 1 on a size that leaves a partial block, by the guard of y.
-- What the runner did on the card (power_state): a bk_vk run of op00_saxpy naive with --warmup 0 --iters 2 has a
-  lead-in that reached the reference state or timed out, never shorter than NVML's refresh window, every timed sample
-  counted, and stretches of busy work; a bk_cuda one has no work of its own, so its samples do not count and it is not
-  comparable. Against that work in the timed interval: with the defaults, spin_2ms's median stays below 2.03 ms and
+- What the runner did on the card ("measure" and power_state), op00_saxpy naive with --warmup 0 --iters 2: without
+  --measure (the default, and every run of Harness.check) nothing is done before or between the launches, the
+  samples do not count and the run is not comparable; with it, a lead-in no shorter than NVML's refresh window (bk_vk:
+  stretches of busy work; bk_cuda: warm-up launches it adds) and every timed sample counted. Against the runner's
+  work in the timed interval, in both modes: with the defaults, spin_2ms's median stays below 2.03 ms and
   empty_launch's below 0.03 ms (TIMED_BOUNDS_MS).
 - The inputs, once after the last launch (after the last reset under skip-op): a kernel that gives the right output
   of op01_relu_fwd (|x| on cases with no negative x) and stores -|x[0]| into its input x, in every launch (also in a
@@ -263,50 +264,78 @@ def line_of(row):
 NVML_REFRESH_MS = 1000  # common/include/bk/power_state.h, kNvmlRefresh
 
 
-def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, tmp_path):
-    """What the runner did on the card, from timing.json's power_state, on op00_saxpy naive with --warmup 0 --iters 2
-    (a few milliseconds of launches). bk_vk: a lead-in that reached the reference memory clock or timed out, lasting
-    until NVML's refresh window since the reader opened has passed (common/include/bk/power_state.h, kNvmlRefresh),
-    so that every one of the 3 timed samples counts, and stretches of busy work (the lead-in's and one between the two launches). bk_cuda: no
-    work of its own ("unavailable"), so its 3 samples, all within the window, do not count, and the run is not
-    comparable: the state at its timed launches was not observed. Neither depends on the state the driver chose."""
+@pytest.mark.parametrize("mode", ["off", "measure"])
+def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, tmp_path, mode):
+    """What the runner did on the card, from timing.json's "measure" and power_state, on op00_saxpy naive with
+    --warmup 0 --iters 2 (a few milliseconds of launches). Measurement mode off (the default, as in every run of the
+    harness): nothing before the timed launches and nothing between them (lead-in "off", no stretch, no extra
+    launch), so the 3 samples, all within NVML's refresh window since the reader opened
+    (common/include/bk/power_state.h, kNvmlRefresh), do not count and the run is not comparable. With --measure: a
+    lead-in that reached the reference memory clock or timed out, lasting until that window has passed, so that every
+    one of the 3 samples counts; bk_vk's lead-in is stretches of its own work, also one between the two launches;
+    bk_cuda's is warm-up launches it adds. Neither depends on the state the driver chose."""
     found = listed()
     command = iteration_command(found, tmp_path)
     if command is None:
         return
     saxpy_naive(found)
     out = tmp_path / "out"
-    done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), out, "--warmup", "0", "--iters", "2")
+    measure = ["--measure"] if mode == "measure" else []
+    done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), out, "--warmup", "0", "--iters", "2", *measure)
     assert done.returncode == 0, describe(done)
     timing = timing_of(out)
     power = timing["power_state"]
-    if found.backend == "vk":
-        # the window runs from the reader's opening, a reset (milliseconds) before the lead-in starts
-        assert power["lead_in"] in ("reached", "timed out") and power["lead_in_ms"] >= NVML_REFRESH_MS - 100, power
-        assert power["busy_stretches"] >= 2 and power["reason"] is None, power
-        assert power["samples"] == power["counted"] == 3 and power["before"]["counted"], power
-    else:
-        assert power["lead_in"].startswith("unavailable (") and power["busy_stretches"] == 0, power
+    assert timing["measure"] is (mode == "measure"), timing
+    if mode == "off":
+        assert (power["lead_in"], power["lead_in_ms"], power["busy_stretches"], power["extra_warmup_launches"]) == (
+            "off", 0, 0, 0), power
         assert (power["samples"], power["counted"], timing["comparable"]) == (3, 0, False), power
         assert power["reason"].startswith("the state at the timed launches was not observed: 3 of 3 samples"), power
+        return
+    # the window runs from the reader's opening, a reset (milliseconds) before the lead-in starts
+    assert power["lead_in"] in ("reached", "timed out") and power["lead_in_ms"] >= NVML_REFRESH_MS - 100, power
+    assert power["samples"] == power["counted"] == 3 and power["before"]["counted"] and power["reason"] is None, power
+    if found.backend == "vk":
+        assert power["busy_stretches"] >= 2 and power["extra_warmup_launches"] == 0, power
+    else:
+        assert power["busy_stretches"] == 0 and power["extra_warmup_launches"] > 0, power
 
 
-# The timed interval from above, against the runner's own work on the card (backends/vulkan/busy.h): with the
-# runner's default --warmup 10 --iters 100, the median of a 2 ms spin and of an empty launch stay below these bounds.
-# Measured with driver 580.196.11: spin_2ms 2.0040 (bk_cuda) and 2.0045-2.0047 ms (bk_vk), empty_launch 0.0031 and
-# 0.0035-0.0036 ms; with bk_vk's busy work left running into the timed interval they were 2.138 and 0.138 ms. The
-# margins: 0.025 ms over a spin, 8 times an empty launch.
+def test_the_harness_runs_without_measurement_mode(listed, harness, tmp_path):
+    """Harness.check, as every correctness run of these tests, never passes --measure: a kernel run it makes records
+    "measure" false, no lead-in, no stretch of busy work and no added warm-up launch."""
+    found = listed()
+    if iteration_command(found, tmp_path) is None:
+        return
+    judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
+    rc = judge.runner_case(found.backend, found.command, line_of(saxpy_naive(found)), case_dir(SAXPY, "n1x"))
+    assert outcome(judge.check, rc) == ("passed", "")
+    assert "--measure" not in judge.record.last_run.command
+    timing = timing_of(judge.out_dir / found.backend / SAXPY / "naive" / "n1x")
+    power = timing["power_state"]
+    assert timing["measure"] is False, timing
+    assert (power["lead_in"], power["busy_stretches"], power["extra_warmup_launches"]) == ("off", 0, 0), power
+
+
+# The timed interval from above, against the runner's own work on the card (backends/vulkan/busy.h, measurement mode)
+# and in a plain run: with the runner's default --warmup 10 --iters 100, the median of a 2 ms spin and of an empty
+# launch stay below these bounds. Measured with driver 580.196.11: spin_2ms 2.0040 (bk_cuda) and 2.0045-2.0047 ms
+# (bk_vk), empty_launch 0.0031 and 0.0035-0.0036 ms; with bk_vk's busy work left running into the timed interval they
+# were 2.145-2.184 and 0.196-0.198 ms. The margins: 0.025 ms over a spin, 8 times an empty launch.
 TIMED_BOUNDS_MS = {"spin_2ms": 2.03, "empty_launch": 0.03}
 
 
+@pytest.mark.parametrize("mode", ["off", "measure"])
 @pytest.mark.parametrize("variant", TIMED_BOUNDS_MS)
-def test_nothing_of_the_runners_own_work_is_in_the_timed_interval(listed, tmp_path, variant):
+def test_nothing_of_the_runners_own_work_is_in_the_timed_interval(listed, tmp_path, variant, mode):
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
     out = tmp_path / "out"
-    done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), out)
+    measure = ["--measure"] if mode == "measure" else []
+    done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), out, *measure)
     assert done.returncode == 0, describe(done)
+    assert timing_of(out)["measure"] is (mode == "measure")
     assert timing_of(out)["median_ms"] <= TIMED_BOUNDS_MS[variant], timing_of(out)
 
 

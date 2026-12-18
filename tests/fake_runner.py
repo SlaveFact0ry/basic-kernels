@@ -65,7 +65,8 @@ files, "<i4" for int32), or of another size than its header implies. These are t
 
 Exit codes (CONTEXT §7): 0 success, every output written; 2 not implemented, with the sentinel as
 the last line of stderr; 1 everything else: a usage error (also --iters < 1, --warmup < 0, an empty op, --variant,
---case or --out (an empty --out would name the current directory), --spec, which only bk_vk accepts, and
+--case or --out (an empty --out would name the current directory), --spec, which only bk_vk accepts, --measure,
+which only bk_cuda and bk_vk accept (the fake runner times nothing, so it has no measurement mode), and
 --selftest, planned for the C++ runners only), a pair that is not
 registered, --out naming the case directory, a manifest or .npy check that fails, an error reading the
 case or writing the outputs, running out of memory. Every error is one line "fake_runner: error:
@@ -179,6 +180,7 @@ def _parsers():
     run.add_argument("--warmup", type=int, default=10)
     run.add_argument("--iters", type=int, default=100)
     run.add_argument("--spec", action="append", metavar="ID=VALUE", help="rejected: only bk_vk accepts it")
+    run.add_argument("--measure", action="store_true", help="rejected: only bk_cuda and bk_vk accept it")
     commands.add_parser("list", allow_abbrev=False, help="print the registered (op, variant) pairs")
     commands.add_parser("info", allow_abbrev=False, help="print key: value facts")
     return parser, run
@@ -437,6 +439,8 @@ def main(argv=None):
             run_parser.error(f"{name} is empty")
     if args.spec is not None:
         run_parser.error("--spec is accepted only by bk_vk")
+    if args.measure:
+        run_parser.error("--measure is accepted only by bk_cuda and bk_vk")
     if args.iters < 1:
         run_parser.error(f"--iters must be at least 1, got {args.iters}")
     if args.warmup < 0:

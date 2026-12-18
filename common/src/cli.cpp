@@ -67,6 +67,7 @@ std::string listing(const std::vector<std::string>& items) {
 struct RunOptions {
   std::optional<std::string_view> op, variant, case_dir, out_dir, warmup, iters, selftest;
   std::vector<std::string_view> spec;
+  bool measure = false;
 };
 
 std::optional<std::string_view>* single_option(RunOptions& options, std::string_view name) {
@@ -92,6 +93,12 @@ std::optional<RunArgs> parse_run(const std::vector<std::string_view>& args, cons
     }
     const size_t equals = arg.starts_with("--") ? arg.find('=') : std::string_view::npos;
     const std::string_view name = arg.substr(0, equals);
+    if (name == "--measure") {  // a flag: no value
+      if (equals != std::string_view::npos) throw UsageError("--measure takes no value");
+      if (options.measure) throw UsageError("--measure is given more than once");
+      options.measure = true;
+      continue;
+    }
     std::optional<std::string_view>* single = single_option(options, name);
     if (single == nullptr && name != "--spec") throw UsageError("unknown option " + quote(name));
     std::string_view value;
@@ -132,6 +139,10 @@ std::optional<RunArgs> parse_run(const std::vector<std::string_view>& args, cons
   run.out_dir = std::filesystem::path(*options.out_dir);
   if (options.warmup) run.warmup = parse_int("--warmup", *options.warmup, 0);
   if (options.iters) run.iters = parse_int("--iters", *options.iters, 1);
+  if (options.measure) {
+    if (!rules.measure) throw UsageError("--measure is accepted only by bk_cuda and bk_vk");
+    run.measure = true;
+  }
   if (!options.spec.empty()) {
     if (!rules.spec) throw UsageError("--spec is accepted only by bk_vk");
     std::vector<uint32_t> ids;
@@ -182,7 +193,8 @@ std::string usage(const CliRules& rules, bool details) {
   const std::string program(rules.program);
   const std::string indent(program.size() + 8, ' ');
   std::string text = "usage: " + program + " run <op> --variant <v> --case <case_dir> --out <out_dir>\n" + indent +
-                     "    [--warmup N] [--iters N]" + (rules.spec ? " [--spec <id>=<value> ...]" : "") +
+                     "    [--warmup N] [--iters N]" + (rules.measure ? " [--measure]" : "") +
+                     (rules.spec ? " [--spec <id>=<value> ...]" : "") +
                      (rules.drop_barrier ? " [--selftest skip-op|drop-barrier]\n" : " [--selftest skip-op]\n") +
                      "       " + program + " list\n" + "       " + program + " info\n";
   if (!details) return text;
@@ -196,6 +208,12 @@ std::string usage(const CliRules& rules, bool details) {
       "options of run:\n"
       "  --warmup N          untimed iterations before the timed ones (default 10, at least 0)\n"
       "  --iters N           timed iterations (default 100, at least 1)\n";
+  if (rules.measure) {
+    text +=
+        "  --measure           measurement mode: before the first timed launch, bring the card to the state it\n"
+        "                      measures in and keep it there (more launches or work of the runner's own, outside\n"
+        "                      the timers); timing.json says it was on\n";
+  }
   if (rules.spec) text += "  --spec ID=VALUE     a specialization constant of the shader (repeatable)\n";
   text += "  --selftest skip-op  check of the harness: the iteration path without the op body\n";
   if (rules.drop_barrier) {

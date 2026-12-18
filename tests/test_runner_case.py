@@ -673,6 +673,20 @@ TIMING_FAILURES = {
                          '"lead_in_ms" is -1.5, not a number >= 0'),
     "busy-stretches-negative": (KERNEL, "cuda", "write_timing(**power(busy_stretches=-1))",
                                 '"busy_stretches" is -1, not an int >= 0'),
+    "extra-launches-not-an-int": (KERNEL, "cuda", "write_timing(**power(extra_warmup_launches=1.5))",
+                                  '"extra_warmup_launches" is 1.5, not an int >= 0'),
+    "measure-missing": (KERNEL, "cuda", "write_timing(**CUDA, drop=('measure',))", "missing 'measure'"),
+    "measure-not-a-bool": (KERNEL, "cuda", "write_timing(**CUDA | {'measure': 1})",
+                           '"measure" is 1, not true or false'),
+    "measure-on-an-untimed-run": (PASSTHROUGH, "cuda", "write_timing(backend='cuda', measure=False)",
+                                  "unknown 'measure'"),
+    "measure-off-with-work-done": (KERNEL, "cuda", "write_timing(**CUDA | {'measure': False})",
+                                   '"measure" is false, but "power_state" records measurement mode\'s work'),
+    "measure-off-with-busy-stretches": (KERNEL, "vk", "write_timing(**{**VK, 'measure': False, 'comparable': False, "
+                                                      "'power_state': {**OFF, 'busy_stretches': 3}}, spec={})",
+                                        "busy_stretches 3"),
+    "measure-on-with-the-lead-in-off": (KERNEL, "cuda", "write_timing(**power(lead_in='off'))",
+                                        '"measure" is true, but "power_state" "lead_in" is "off"'),
     "reason-empty": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**UNREAD, 'reason': ''}, "
                                      "'comparable': False})", '"reason" is \'\', not null or a text'),
     "vk-without-spec": (KERNEL, "vk", "write_timing(**VK)", "missing 'spec'"),
@@ -700,20 +714,24 @@ P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210, "counted": False
 POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
          "samples": 5, "counted": 5, "before": P2, "after": P2, "mem_clock_mhz_min": 9501, "mem_clock_mhz_max": 9501,
          "core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695, "lead_in": "reached", "lead_in_ms": 1203.5,
-         "busy_stretches": 412}
+         "busy_stretches": 0, "extra_warmup_launches": 412}
 CUDA = {"backend": "cuda", "timer": "cudaEvent", "iters_ms": [1.0, 2.0, 4.0, 3.0], "median_ms": 2.5,
-        "host_wall_ms": 2.75, "power_state": POWER, "comparable": True}
+        "host_wall_ms": 2.75, "measure": True, "power_state": POWER, "comparable": True}
 VK = {**CUDA, "backend": "vk", "timer": "vk_timestamp"}
 UNREAD = {**POWER, "reason": "NVML (libnvidia-ml.so.1, part of the NVIDIA driver) cannot be loaded",
           "max_mem_clock_mhz": None, "max_core_clock_mhz": None, "samples": 0, "counted": 0, "before": None,
           "after": None, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None, "core_clock_mhz_min": None,
           "core_clock_mhz_max": None, "lead_in": "unavailable (NVML cannot be loaded)", "lead_in_ms": 0.0,
-          "busy_stretches": 0}
+          "busy_stretches": 0, "extra_warmup_launches": 0}
 # a run on an idle card without a lead-in: its first sample is NVML's stale idle reading
 COLD = {**POWER, "reason": "the state at the timed launches was not observed: 1 of 5 samples were taken within 1000 "
                            "ms of the reader's opening, when NVML can still report the state from before the run",
         "counted": 4, "before": P8, "lead_in": "unavailable (the runner has no work to keep the card busy with)",
-        "lead_in_ms": 0.0, "busy_stretches": 0}
+        "lead_in_ms": 0.0, "busy_stretches": 0, "extra_warmup_launches": 0}
+# measurement mode off (the harness's runs): nothing done before the timed launches, and here none of them counted
+OFF = {**COLD, "reason": "the state at the timed launches was not observed: 5 of 5 samples ...", "counted": 0,
+       "after": P8, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None, "core_clock_mhz_min": None,
+       "core_clock_mhz_max": None, "lead_in": "off"}
 def power(**changes):
     return {**CUDA, "power_state": {**POWER, **changes}}
 '''
@@ -747,8 +765,10 @@ def test_a_timing_json_out_of_the_schema_fails(throwaway, line, backend, timing,
     # another card: comparable follows its own maximum (6800 of 7000 MHz)
     ("cuda", "write_timing(**power(max_mem_clock_mhz=7000, before={**P2, 'mem_clock_mhz': 6800}, "
              "after={**P2, 'mem_clock_mhz': 6800}, mem_clock_mhz_min=6800, mem_clock_mhz_max=6800))"),
+    # measurement mode off, as in every run of the harness: not comparable, nothing done before the timed launches
+    ("cuda", "write_timing(**{**CUDA, 'measure': False, 'power_state': OFF, 'comparable': False})"),
 ], ids=["cuda", "vk", "vk-no-pipeline", "vk-not-comparable", "cuda-state-not-read", "cuda-pstate-unknown",
-        "cuda-first-sample-not-counted", "vk-lead-in-timed-out-but-comparable", "cuda-another-card"])
+        "cuda-first-sample-not-counted", "vk-lead-in-timed-out-but-comparable", "cuda-another-card", "cuda-mode-off"])
 def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
     """A kernel's timing.json with its backend's timer: no timing.json problem. The run passes where
     tests/tolerances.py has the backend's key (cuda), and fails on "no tolerance" alone where it has none yet (vk)."""

@@ -1,7 +1,8 @@
 // The performance state of the card a run computes on: its pstate and its memory and SM clocks, read through NVML
 // (the NVIDIA Management Library, libnvidia-ml.so.1 of the driver), loaded when the run starts. Only reading: no
 // setting of the card is changed. A timed run records a sample before its first timed launch and after each timed
-// launch in timing.json's "power_state".
+// launch in timing.json's "power_state", in every mode; what bk_vk's busy work and bk_cuda's time-based warm-up did
+// is recorded there too, and they run only in measurement mode (--measure, bk/driver.h).
 //
 // What "comparable" certifies: every one of those samples counts (it was taken late enough that NVML's reading is no
 // longer from before the run, kNvmlRefresh) and has a memory clock of at least kMinMemClockRatio of the card's maximum,
@@ -20,6 +21,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -77,9 +79,13 @@ struct PowerRecord {
   std::optional<PowerSample> after;   // the sample after the last timed launch, as read, with whether it counts
   std::optional<unsigned> mem_clock_mhz_min, mem_clock_mhz_max;    // over the samples that count
   std::optional<unsigned> core_clock_mhz_min, core_clock_mhz_max;  // over the samples that count
-  std::string lead_in;     // what the lead-in did (bk/driver.h): "reached", "timed out" or "unavailable (<why>)"
-  double lead_in_ms = 0;   // its length
-  int busy_stretches = 0;  // the stretches of work the backend submitted for the lead-in and between launches
+  // What measurement mode did (bk/driver.h): the lead-in's outcome ("reached", "timed out", "unavailable (<why>)",
+  // or "off" when the mode is off), its length, the stretches of the backend's own work for the lead-in and between
+  // launches (bk_vk), and the warm-up launches the lead-in added (bk_cuda); "off", 0, 0 and 0 with the mode off.
+  std::string lead_in;
+  double lead_in_ms = 0;
+  int busy_stretches = 0;
+  int64_t extra_warmup_launches = 0;
   bool comparable = false;
 };
 

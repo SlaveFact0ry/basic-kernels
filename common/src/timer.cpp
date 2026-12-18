@@ -70,6 +70,7 @@ std::string json_power(const PowerRecord& power) {
   member("lead_in", json_string(power.lead_in));
   member("lead_in_ms", json_number(power.lead_in_ms));
   member("busy_stretches", std::to_string(power.busy_stretches));
+  member("extra_warmup_launches", std::to_string(power.extra_warmup_launches));
   return text + "\n  },\n  \"comparable\": " + (power.comparable ? "true" : "false");
 }
 
@@ -93,17 +94,19 @@ void write_timing_json(const std::filesystem::path& path, const Timing& timing) 
     }
     spec += "}";
   }
-  const std::string text = "{\n  \"backend\": " + json_string(timing.backend) +              //
-                           ",\n  \"op\": " + json_string(timing.op) +                        //
-                           ",\n  \"variant\": " + json_string(timing.variant) +              //
-                           ",\n  \"case\": " + json_string(timing.case_name) +               //
-                           ",\n  \"timer\": " + json_string(timing.timer) +                  //
-                           ",\n  \"warmup\": " + std::to_string(timing.warmup) +             //
-                           ",\n  \"iters_ms\": " + iters +                                   //
-                           ",\n  \"median_ms\": " + json_optional(timing.median_ms) +        //
-                           ",\n  \"host_wall_ms\": " + json_optional(timing.host_wall_ms) +  //
-                           (timing.power ? json_power(*timing.power) : std::string()) +      //
-                           spec + "\n}\n";
+  const std::string text =
+      "{\n  \"backend\": " + json_string(timing.backend) +                                                           //
+      ",\n  \"op\": " + json_string(timing.op) +                                                                     //
+      ",\n  \"variant\": " + json_string(timing.variant) +                                                           //
+      ",\n  \"case\": " + json_string(timing.case_name) +                                                            //
+      ",\n  \"timer\": " + json_string(timing.timer) +                                                               //
+      ",\n  \"warmup\": " + std::to_string(timing.warmup) +                                                          //
+      ",\n  \"iters_ms\": " + iters +                                                                                //
+      ",\n  \"median_ms\": " + json_optional(timing.median_ms) +                                                     //
+      ",\n  \"host_wall_ms\": " + json_optional(timing.host_wall_ms) +                                               //
+      (timing.measure ? std::string(",\n  \"measure\": ") + (*timing.measure ? "true" : "false") : std::string()) +  //
+      (timing.power ? json_power(*timing.power) : std::string()) +                                                   //
+      spec + "\n}\n";
   write_file(path, {text});
 }
 

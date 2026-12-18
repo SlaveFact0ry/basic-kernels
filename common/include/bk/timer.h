@@ -37,8 +37,10 @@ struct Timing {
   // the object "spec", {"<shader>": {"<id>": <value>, ...}, ...}; {} for a run that created no pipeline. Unset for
   // the other runners, whose timing.json has no "spec".
   std::optional<std::vector<ShaderSpec>> spec;
-  // bk_cuda and bk_vk, a timed run only: the card's state before the first timed launch and after each one, written
-  // as "power_state" with "comparable" next to it (bk/power_state.h). Unset for a run that times nothing.
+  // bk_cuda and bk_vk, a timed run only: whether measurement mode was on (--measure, bk/driver.h), written as
+  // "measure", and the card's state before the first timed launch and after each one, written as "power_state" with
+  // "comparable" next to it (bk/power_state.h). Unset for a run that times nothing.
+  std::optional<bool> measure;
   std::optional<PowerRecord> power;
 };
 

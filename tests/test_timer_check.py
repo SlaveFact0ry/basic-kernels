@@ -42,19 +42,20 @@ P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210, "counted": False
 POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
          "samples": 101, "counted": 101, "before": P2, "after": P2, "mem_clock_mhz_min": 9501,
          "mem_clock_mhz_max": 9501, "core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695, "lead_in": "reached",
-         "lead_in_ms": 1203.5, "busy_stretches": 412}
+         "lead_in_ms": 1203.5, "busy_stretches": 412, "extra_warmup_launches": 0}
 P3_RUN = {**POWER, "before": P3, "after": P2, "mem_clock_mhz_min": 5001, "core_clock_mhz_min": 780,
           "lead_in": "timed out", "lead_in_ms": 6001.25}
 P2_LINE = ("comparable true; before P2 9501/1695 MHz, after P2 9501/1695 MHz; over the 101 of 101 samples that count, "
            "memory clock 9501 to 9501 MHz, SM clock 1695 to 1695 MHz; card maximum 9751/2100 MHz, comparable from "
-           "0.97 of the card's maximum memory clock; lead-in reached in 1.2 s, 412 stretches of busy work")
+           "0.97 of the card's maximum memory clock; lead-in reached in 1.2 s, 412 stretches of busy work, 0 warm-up "
+           "launches added")
 
 
 def timing(case, times=None, **changes):
     times = TIMES[case] if times is None else times
     return {"backend": "cuda", "op": "op00_saxpy", "variant": "naive", "case": case, "timer": "cudaEvent",
             "warmup": 10, "iters_ms": times, "median_ms": statistics.median(times), "host_wall_ms": WALL[case],
-            "power_state": POWER, "comparable": True, **changes}
+            "measure": True, "power_state": POWER, "comparable": True, **changes}
 
 
 def test_figures_are_the_ratio_the_wall_difference_and_the_spread():
@@ -90,9 +91,11 @@ def test_the_steps_are_the_finest_difference_and_the_most_frequent_values():
 def test_the_report_prints_each_figure_to_its_digits():
     found = tc.figures({case: timing(case) for case in ("n1x", "n4x")})
     lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
-    assert lines == ["timer check, cuda: op00_saxpy naive, --warmup 10 --iters 100, timer cudaEvent",
+    assert lines == ["timer check, cuda: op00_saxpy naive, --warmup 10 --iters 100 --measure, timer cudaEvent",
                      "  read n1x: a/timing.json", "  read n4x: b/timing.json",
+                     "measurement mode as recorded: n1x true; n4x true",
                      f"card state, n1x: {P2_LINE}", f"card state, n4x: {P2_LINE}",
+                     "pair n1x | n4x, the size ratio's: memory clock 9501 | 9501 MHz, SM clock 1695 | 1695 MHz",
                      "size ratio, median_ms(n4x) / median_ms(n1x): 3.5781",
                      "device-to-wall difference, host_wall_ms - median_ms: n1x 0.0073 ms; n4x 0.0055 ms",
                      "iteration spread, iters_ms min / median / max: n1x 0.0110 / 0.0128 / 0.0500 ms; "
@@ -107,15 +110,15 @@ STATES = {
                     "card state, n4x: comparable false; before P3 5001/780 MHz, after P2 9501/1695 MHz; over the 101 "
                     "of 101 samples that count, memory clock 5001 to 9501 MHz, SM clock 780 to 1695 MHz; card maximum "
                     "9751/2100 MHz, comparable from 0.97 of the card's maximum memory clock; lead-in timed out in "
-                    "6.0 s, 412 stretches of busy work"),
+                    "6.0 s, 412 stretches of busy work, 0 warm-up launches added"),
     "not-observed": (({**POWER, "reason": "the state at the timed launches was not observed: 1 of 101 samples ...",
                        "counted": 100, "before": P8, "lead_in": "unavailable (none)", "lead_in_ms": 0.0,
                        "busy_stretches": 0}, False),
                      "card state, n4x: comparable false; before P8 405/210 MHz (not counted), after P2 9501/1695 "
                      "MHz; over the 100 of 101 samples that count, memory clock 9501 to 9501 MHz, SM clock 1695 to "
                      "1695 MHz; card maximum 9751/2100 MHz, comparable from 0.97 of the card's maximum memory clock; "
-                     "lead-in unavailable (none) in 0.0 s, 0 stretches of busy work; the state at the timed launches "
-                     "was not observed: 1 of 101 samples ..."),
+                     "lead-in unavailable (none) in 0.0 s, 0 stretches of busy work, 0 warm-up launches added; the "
+                     "state at the timed launches was not observed: 1 of 101 samples ..."),
     "flag-as-written": ((POWER, "yes"), f"card state, n4x: {P2_LINE.replace('comparable true', 'comparable \"yes\"')}"),
     "nothing-recorded": (None, 'card state, n4x: no "comparable" recorded (the run wrote no power_state)'),
 }
@@ -127,16 +130,57 @@ def test_a_run_that_is_not_comparable_is_shown_and_its_figures_marked(key):
     size ratio, which it enters, carry the mark; n1x's do not. The figures themselves are unchanged."""
     state, line = STATES[key]
     n4x = timing("n4x", power_state=state[0], comparable=state[1]) if state else {
-        name: value for name, value in timing("n4x").items() if name not in ("power_state", "comparable")}
+        name: value for name, value in timing("n4x").items() if name not in ("power_state", "comparable", "measure")}
     found = tc.figures({"n1x": timing("n1x"), "n4x": n4x})
     lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
-    assert lines[3:5] == [f"card state, n1x: {P2_LINE}", line]
-    assert lines[5] == ("size ratio, median_ms(n4x) / median_ms(n1x): 3.5781 [from runs that are not comparable: "
-                        "n4x]")
-    assert lines[6] == ("device-to-wall difference, host_wall_ms - median_ms: n1x 0.0073 ms; n4x 0.0055 ms "
+    assert lines[4:6] == [f"card state, n1x: {P2_LINE}", line]
+    assert lines[7].startswith("size ratio, median_ms(n4x) / median_ms(n1x): 3.5781 [from runs that are not "
+                               "comparable: n4x]")
+    assert lines[8] == ("device-to-wall difference, host_wall_ms - median_ms: n1x 0.0073 ms; n4x 0.0055 ms "
                         "[not comparable]")
-    assert lines[7].endswith("n4x 0.0420 / 0.0458 / 0.0480 ms [not comparable]") and "0.0500 ms;" in lines[7]
-    assert lines[8].endswith("44.000 us x1 [not comparable]") and "12.500 us x1 |" in lines[8]
+    assert lines[9].endswith("n4x 0.0420 / 0.0458 / 0.0480 ms [not comparable]") and "0.0500 ms;" in lines[9]
+    assert lines[10].endswith("44.000 us x1 [not comparable]") and "12.500 us x1 |" in lines[10]
+
+
+@pytest.mark.parametrize("a, b, difference", [
+    ((1000, 1000), (950, 950), 0.05),      # exactly 5 %, against the larger: not marked
+    ((1000, 1000), (949, 949), 0.051),     # just over 5 %: marked
+    ((1215, 1440), (1215, 1440), 0.15625),  # the same range: its own spread counts
+    ((1695, 1695), (1215, 1440), 0.2832),  # the extremes, not the midpoints
+    ((780, 1695), (1695, 1695), 0.5398),
+], ids=["5.0-percent", "5.1-percent", "same-range", "apart", "range-reaching-it"])
+def test_core_difference_is_the_largest_relative_difference_of_the_ranges(a, b, difference):
+    assert tc.core_difference(a, b) == pytest.approx(difference, abs=1e-4)
+    assert tc.core_difference(b, a) == tc.core_difference(a, b)
+
+
+def test_a_pair_whose_core_clocks_differ_by_more_than_5_percent_is_marked():
+    """CORE_CLOCK_TOLERANCE is the owner's 5 %: 1000 vs 950 MHz passes, 1000 vs 949 MHz is marked, with both ranges
+    and the difference; a run without a counted sample leaves the pair not compared."""
+    def power(low, high):
+        return {**POWER, "core_clock_mhz_min": low, "core_clock_mhz_max": high}
+    assert tc.CORE_CLOCK_TOLERANCE == 0.05
+    assert tc.pair_mark("a", power(1000, 1000), "b", power(950, 950)) == ""
+    assert tc.pair_mark("a", power(1000, 1000), "b", power(949, 949)) == " [core clocks differ: 1000 vs 949 MHz, 5.1%]"
+    assert tc.pair_mark("a", power(1215, 1440), "b", power(1695, 1695)) == (
+        " [core clocks differ: 1215-1440 vs 1695 MHz, 28.3%]")
+    unseen = {**POWER, "counted": 0, "core_clock_mhz_min": None, "core_clock_mhz_max": None}
+    assert tc.pair_mark("n1x", unseen, "n4x", POWER) == " [core clocks not compared: n1x has no counted sample]"
+    assert tc.pair_mark("n1x", None, "n4x", unseen) == (
+        " [core clocks not compared: n1x and n4x have no counted sample]")
+
+
+def test_the_size_ratio_carries_the_pair_mark():
+    """n1x and n4x with core clocks 25.7 % apart: the pair line shows both runs' clocks, and the size ratio, the figure
+    derived from the pair, is marked; the per-run figures are not (both runs are comparable)."""
+    n4x = timing("n4x", power_state={**POWER, "core_clock_mhz_min": 1260, "core_clock_mhz_max": 1260})
+    found = tc.figures({"n1x": timing("n1x"), "n4x": n4x})
+    lines = tc.report("cuda", "cudaEvent", {"n1x": Path("a/timing.json"), "n4x": Path("b/timing.json")}, found)
+    assert lines[6] == ("pair n1x | n4x, the size ratio's: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz "
+                        "[core clocks differ: 1695 vs 1260 MHz, 25.7%]")
+    assert lines[7] == ("size ratio, median_ms(n4x) / median_ms(n1x): 3.5781 [core clocks differ: 1695 vs 1260 MHz, "
+                        "25.7%]")
+    assert "[core clocks" not in " ".join(lines[8:]) and "[not comparable]" not in " ".join(lines)
 
 
 @pytest.mark.parametrize("backend", ["cuda", "vk", "tt"])
@@ -166,50 +210,60 @@ exit 0
 
 # A stand-in bk_cuda: logs its arguments, and for `run` writes timing.json with the times of TIMES and WALL; with
 # BK_STANDIN_BUSY_AFTER_RUN set, it makes the device busy when it ends (another process takes it).
-BK_CUDA = '''\
+BK_RUNNER = '''\
 import json, os, statistics, sys
 from pathlib import Path
 
 with open(os.environ["BK_STANDIN_LOG"], "a") as log:
-    log.write("bk_cuda " + " ".join(sys.argv[1:]) + "\\n")
-options = dict(zip(sys.argv[3::2], sys.argv[4::2]))
+    log.write("bk_{backend} " + " ".join(sys.argv[1:]) + "\\n")
+arguments = [argument for argument in sys.argv[3:] if argument != "--measure"]
+options = dict(zip(arguments[0::2], arguments[1::2]))
 case = Path(options["--case"]).name
 times, wall = {times}[case], {wall}[case]
-timing = {{"backend": "cuda", "op": sys.argv[2], "variant": options["--variant"], "case": case, "timer": "cudaEvent",
-          "warmup": int(options["--warmup"]), "iters_ms": times, "median_ms": statistics.median(times),
-          "host_wall_ms": wall, **{states}[case]}}
+timing = {{"backend": "{backend}", "op": sys.argv[2], "variant": options["--variant"], "case": case,
+          "timer": "{timer}", "warmup": int(options["--warmup"]), "iters_ms": times,
+          "median_ms": statistics.median(times), "host_wall_ms": wall, "measure": "--measure" in sys.argv,
+          **{states}[case]}}
 (Path(options["--out"]) / "timing.json").write_text(json.dumps(timing))
 if os.environ.get("BK_STANDIN_BUSY_AFTER_RUN"):
     Path(os.environ["BK_STANDIN_BUSY"]).touch()
 '''
 
 
-# The stand-in runner's state: n1x comparable, n4x not.
+# The stand-in runners' states: bk_cuda's n1x comparable, n4x not; bk_vk's both comparable, at a lower core clock.
 STAND_IN = {"n1x": {"power_state": POWER, "comparable": True},
             "n4x": {"power_state": P3_RUN, "comparable": False}}
+VK_POWER = {**POWER, "core_clock_mhz_min": 1260, "core_clock_mhz_max": 1260}
+VK_STAND_IN = {case: {"power_state": VK_POWER, "comparable": True} for case in ("n1x", "n4x")}
+VK_TIMES = {case: [time * 2 for time in times] for case, times in TIMES.items()}
 
 
 @pytest.fixture
 def stand_ins(tmp_path):
-    """script(gpu, out) -> (completed process, log lines): timer_check.py cuda with the stand-in nvidia-smi first on
-    PATH (gpu: "free", "busy", or "busy-after-a-run"), --build-dir naming the stand-in bk_cuda, --cases-dir with
-    op00_saxpy's two case directories (empty: the stand-in reads nothing) and --out-dir out (tmp_path/out)."""
-    nvidia_smi, runner = tmp_path / "path" / "nvidia-smi", tmp_path / "build" / "bin" / "bk_cuda"
+    """script(gpu, out, backends) -> (completed process, log lines): timer_check.py BACKENDS (default cuda) with the
+    stand-in nvidia-smi first on PATH (gpu: "free", "busy", or "busy-after-a-run"), --build-dir naming the stand-in
+    bk_cuda and bk_vk, --cases-dir with op00_saxpy's two case directories (empty: the stand-ins read nothing) and
+    --out-dir out (tmp_path/out)."""
+    nvidia_smi = tmp_path / "path" / "nvidia-smi"
+    runners = {"cuda": BK_RUNNER.format(backend="cuda", timer="cudaEvent", times=TIMES, wall=WALL, states=STAND_IN),
+               "vk": BK_RUNNER.format(backend="vk", timer="vk_timestamp", times=VK_TIMES, wall=WALL,
+                                      states=VK_STAND_IN)}
     for path, text in ((nvidia_smi, NVIDIA_SMI),
-                       (runner, f"#!{sys.executable}\n" + BK_CUDA.format(times=TIMES, wall=WALL, states=STAND_IN))):
-        path.parent.mkdir(parents=True)
+                       *((tmp_path / "build" / "bin" / f"bk_{backend}", f"#!{sys.executable}\n" + text)
+                         for backend, text in runners.items())):
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
         path.chmod(0o755)
     for case in ("n1x", "n4x"):
         (tmp_path / "cases" / "op00_saxpy" / case).mkdir(parents=True)
     log, busy = tmp_path / "calls.log", tmp_path / "busy"
 
-    def script(gpu, out=None):
+    def script(gpu, out=None, backends=("cuda",)):
         log.unlink(missing_ok=True)
         busy.unlink(missing_ok=True)
         if gpu == "busy":
             busy.touch()
-        done = subprocess.run([sys.executable, str(SCRIPT), "cuda", f"--build-dir={tmp_path / 'build'}",
+        done = subprocess.run([sys.executable, str(SCRIPT), *backends, f"--build-dir={tmp_path / 'build'}",
                                f"--cases-dir={tmp_path / 'cases'}", f"--out-dir={out or tmp_path / 'out'}"],
                               capture_output=True, text=True, timeout=120,
                               env={**os.environ, "PATH": f"{nvidia_smi.parent}{os.pathsep}{os.environ['PATH']}",
@@ -234,6 +288,7 @@ def test_with_the_device_free_the_check_prints_the_figures_of_the_two_files_it_r
     assert done.returncode == 0, done.stdout + done.stderr
     runs = [call for call in calls if call.startswith("bk_cuda ")]
     assert [call.split()[2] for call in runs] == ["op00_saxpy"] * 2 and all("--variant naive" in call for call in runs)
+    assert all(call.endswith(" --measure") for call in runs), runs  # measurement mode: the script collects times
     # The device check (its three queries) before each run.
     first, second = calls.index(runs[0]), calls.index(runs[1])
     assert first == 3 and second == first + 4 and all(call.startswith("nvidia-smi ") for call in
@@ -243,8 +298,33 @@ def test_with_the_device_free_the_check_prints_the_figures_of_the_two_files_it_r
     found = tc.figures({case: json.loads(path.read_text()) for case, path in files.items()})
     assert done.stdout.splitlines()[3:] == tc.report("cuda", "cudaEvent", files, found)[3:]
     # Shown as the files hold it; not comparable is not a failure (exit 0 above).
-    assert done.stdout.splitlines()[3:5] == [f"card state, n1x: {P2_LINE}", STATES["lower-state"][1]]
+    assert done.stdout.splitlines()[3:6] == ["measurement mode as recorded: n1x true; n4x true",
+                                             f"card state, n1x: {P2_LINE}", STATES["lower-state"][1]]
     assert "[from runs that are not comparable: n4x]" in done.stdout
+
+
+def test_two_backends_are_compared_case_by_case(stand_ins, tmp_path):
+    """cuda vk: both backends' runs, one at a time each after its device check (never two runners at once), each
+    backend's figures as alone, then per case the two medians and their ratio, both runs' comparable as written, and
+    their clocks side by side; vk's core clock (1260 MHz) is more than 5 % from cuda's (1695 MHz in n1x; 780-1695 in
+    n4x, 38.1 % at its low end), so both pairs are marked on their ratio. A mark is no failure: exit 0."""
+    done, calls = stand_ins("free", backends=("cuda", "vk"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    runs = [call.split()[0] for call in calls if call.startswith("bk_")]
+    assert runs == ["bk_cuda", "bk_cuda", "bk_vk", "bk_vk"], calls
+    lines = done.stdout.splitlines()
+    assert lines[0].startswith("timer check, cuda:") and any(line.startswith("timer check, vk:") for line in lines)
+    cross = lines[lines.index("backends compared, cuda | vk: op00_saxpy naive, ratio median_ms(vk) / "
+                              "median_ms(cuda)"):]
+    assert cross[1:] == [
+        "n1x: median_ms 0.0128 | 0.0256, ratio 2.0000 [core clocks differ: 1695 vs 1260 MHz, 25.7%]; comparable "
+        "true | true",
+        "  n1x clocks: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz [core clocks differ: 1695 vs 1260 MHz, "
+        "25.7%]",
+        "n4x: median_ms 0.0458 | 0.0916, ratio 2.0000 [from runs that are not comparable: cuda] [core clocks differ: "
+        "780-1695 vs 1260 MHz, 38.1%]; comparable false | true",
+        "  n4x clocks: memory clock 5001-9501 | 9501 MHz, SM clock 780-1695 | 1260 MHz [core clocks differ: 780-1695 "
+        "vs 1260 MHz, 38.1%]"]
 
 
 def test_a_device_that_turns_busy_stops_the_check_before_the_second_run(stand_ins, tmp_path):

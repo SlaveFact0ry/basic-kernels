@@ -403,10 +403,14 @@ class VkBackend final : public Backend {
 int main(int argc, char** argv) {
   bk::vk::ValidationLog log;  // outlives every device of the command
   bk::vk::VkBackend backend(log);
-  const int code = bk::run_runner(
-      argc, argv,
-      {.backend = "vk", .ops_bit = bk::kVk, .device_timer = "vk_timestamp", .spec = true, .drop_barrier = true},
-      backend);
+  const int code = bk::run_runner(argc, argv,
+                                  {.backend = "vk",
+                                   .ops_bit = bk::kVk,
+                                   .device_timer = "vk_timestamp",
+                                   .spec = true,
+                                   .drop_barrier = true,
+                                   .measure = true},
+                                  backend);
   // Every path that closes a device checks the messages itself, and its error is the run's (printed once). A message
   // that no check saw (a run that ended otherwise, exit 2) still ends the command with exit 1; a run that failed
   // already keeps its error as the last line.

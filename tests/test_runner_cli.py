@@ -9,8 +9,8 @@ a case directory that does not exist and an output directory under tmp_path; a s
 they were.
 
 The usage errors are the contract's, the same for every runner; where runners differ by design the table says so:
---spec and --selftest drop-barrier are accepted by bk_vk only, and --selftest by the C++ runners only (the fake runner
-has no iteration path for it to check).
+--measure by bk_cuda and bk_vk only, --spec and --selftest drop-barrier by bk_vk only, and --selftest by the C++
+runners only (the fake runner has no iteration path for it to check).
 
 No device: test_list_stubs_and_errors_use_no_device runs `list`, a stub, three usage and registry errors, and three
 cases that fail their checks (no manifest, a manifest that is not JSON, an input that is not an .npy file) twice,
@@ -36,6 +36,7 @@ from tests.test_fake_runner import SOFTMAX, copy_case
 TIMEOUT = 60  # seconds; a run here takes well under one
 SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"
 SPEC_BACKENDS = ("vk",)  # accept --spec <id>=<value>
+MEASURE_BACKENDS = ("cuda", "vk")  # accept --measure, measurement mode (common/include/bk/driver.h)
 DROP_BARRIER_BACKENDS = ("vk",)  # accept --selftest drop-barrier
 SELFTEST_BACKENDS = CPP_BACKENDS  # accept --selftest
 UNREGISTERED_OP = "op99_none"
@@ -73,6 +74,7 @@ USAGE_ERRORS = {
 # Options that only some runners accept: an error for every other runner, even with a stub.
 OTHER_RUNNERS_OPTIONS = {
     "spec": (["--spec", "0=64"], SPEC_BACKENDS),
+    "measure": (["--measure"], MEASURE_BACKENDS),
     "selftest-drop-barrier": (["--selftest", "drop-barrier"], DROP_BARRIER_BACKENDS),
 }
 

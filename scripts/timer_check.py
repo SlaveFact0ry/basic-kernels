@@ -16,7 +16,8 @@ Before the figures, one line per run gives the card's state as its timing.json r
 common/include/bk/power_state.h): "comparable" exactly as written, the pstate and the memory/SM clocks before the
 first timed launch and after the last (as read, "(not counted)" when taken too soon to show the state since the run
 began), the lowest and highest memory clock and SM clock over the samples that count, the card's maximum, the
-lead-in before the first launch (its outcome and length) and the stretches of the runner's busy work, and the reason
+lead-in before the first launch (its outcome and length), the stretches of the runner's busy work and the warm-up
+launches it added (what measurement mode did: bk_vk's and bk_cuda's lead-ins respectively), and the reason
 when the state at the timed launches was not observed; or that the run recorded none. "comparable" certifies the
 memory clock only: the SM clocks are shown beside it because a kernel bound by arithmetic can still differ between
 two comparable backends. A figure from a run whose "comparable" is not true is marked "[not comparable]" (the size
@@ -24,9 +25,25 @@ ratio names the runs), never dropped: it may have been measured at a lower memor
 so it is not to be compared with one that was not. This is shown, not judged: the exit status does not depend on
 it.
 
-Usage: uv run python scripts/timer_check.py BACKEND [--build-dir DIR] [--cases-dir DIR] [--out-dir DIR]
+The runs are made in measurement mode (--measure, for bk_cuda and bk_vk: common/include/bk/driver.h), since this
+script collects times; a line gives the mode as each timing.json records it.
 
-    BACKEND      cuda, vk or tt
+Pairs. Where two runs are compared (n1x with n4x in the size ratio; with two backends, each case's two runs), a line
+puts their memory and SM clocks side by side, each as the lowest-highest over the run's samples that count ("no
+counted sample" when none does), and the pair is marked on every figure derived from it when the core clocks differ
+by more than CORE_CLOCK_TOLERANCE (5 %, the owner's figure): "[core clocks differ: A vs B MHz, P%]", where the
+difference is the largest relative difference between a value of one run's range and one of the other's, against
+the larger of the two (core_difference: the ranges' extremes, so an overlap cannot hide a difference, and a run's own
+spread counts), or "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed.
+"comparable" certifies the memory clock only; the core clocks decide this mark only. Marks are shown, not judged.
+
+Given two backends (e.g. `cuda vk`), the script runs both, one after the other (each run after its device check),
+prints each backend's figures as above, and then, per case, the two medians and their ratio (the second backend's
+over the first's), each run's "comparable" as written, the two runs' clocks side by side, and the pair's marks.
+
+Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR] [--cases-dir DIR] [--out-dir DIR]
+
+    BACKEND      cuda, vk or tt; a second, different one compares the two
     --build-dir  the runner is DIR/bin/bk_<backend>; without it $BK_BUILD_DIR/bin/bk_<backend>, else
                  build/<preset>/bin/bk_<backend> (cuda: cuda, vk: vulkan, tt: tt): the tests' rule
                  (tests/conftest.py, runner_path), mirrored in runner_path below
@@ -42,7 +59,8 @@ Usage: uv run python scripts/timer_check.py BACKEND [--build-dir DIR] [--cases-d
 Before each of the two runs, scripts/device_check.py BACKEND (CONTEXT §1.7): when the device is not available, that
 run and the ones after it are not started and the check's output is printed as the reason. (A missing runner or
 case and a refused output directory are reported before the first check, as the tests do: a check that would
-start nothing reads no device.) Each run is the runner's default, --warmup 10 --iters 100.
+start nothing reads no device.) Each run is the runner's default, --warmup 10 --iters 100, with --measure for
+bk_cuda and bk_vk.
 
 Exit status: 0 the figures were printed; 1 they were not: the device is busy or cannot be checked, the runner or a
 case is missing, the output directory is refused, or a run failed (its command, exit code and last stderr lines are
@@ -70,6 +88,11 @@ BUILD_DIR_VARIABLE = "BK_BUILD_DIR"
 CASES_DIR_VARIABLE = "BK_CASES_DIR"
 DEFAULT_OUT = REPOSITORY / "out" / "timer_check"
 MARKER = ".timer_check"  # in <out-dir>/<backend>: the directory was made by this script
+
+MEASURE_BACKENDS = ("cuda", "vk")  # take --measure: the runs are made in measurement mode (common/include/bk/driver.h)
+# The owner's figure: two runs whose core (SM) clocks differ by more than this fraction are not compared as equals;
+# every figure derived from such a pair is marked (core_difference). "comparable" certifies the memory clock only.
+CORE_CLOCK_TOLERANCE = 0.05
 
 OP, VARIANT = "op00_saxpy", "naive"
 CASE_N, CASE_4N = "n1x", "n4x"  # N and 4N elements (ref/case_spec.py, SAXPY_N)
@@ -113,6 +136,7 @@ class Figures:
     frequent: dict  # {case: [(value, count)] of the two most frequent iters_ms values, the larger count first}
     power: dict  # {case: timing.json's "power_state", or None when it has none}
     comparable: dict  # {case: timing.json's "comparable" as written, or ABSENT}
+    measure: dict  # {case: timing.json's "measure" as written, or None when it has none}
 
 
 ABSENT = object()  # a timing.json without "comparable"
@@ -149,7 +173,8 @@ def figures(timings):
         finest_step={case: _finest_step(timing["iters_ms"]) for case, timing in timings.items()},
         frequent={case: _frequent(timing["iters_ms"]) for case, timing in timings.items()},
         power={case: timing.get("power_state") for case, timing in timings.items()},
-        comparable={case: timing.get("comparable", ABSENT) for case, timing in timings.items()})
+        comparable={case: timing.get("comparable", ABSENT) for case, timing in timings.items()},
+        measure={case: timing.get("measure") for case, timing in timings.items()})
 
 
 def _sample(sample):
@@ -170,8 +195,8 @@ def _range(power, kind):
 def state_line(case, power, comparable):
     """The card's state of one run as its timing.json records it, "comparable" exactly as written: the samples before
     the first timed launch and after the last (memory/SM clock), the memory and the SM clock over the samples that
-    count (only the memory clock decides "comparable": bk/power_state.h), the card's maximum, the lead-in, and the
-    reason when there is one."""
+    count (only the memory clock decides "comparable": bk/power_state.h), the card's maximum, what measurement mode
+    did (the lead-in, the stretches of busy work, the warm-up launches added), and the reason when there is one."""
     if comparable is ABSENT:
         return f"card state, {case}: no \"comparable\" recorded (the run wrote no power_state)"
     head = f"card state, {case}: comparable {json.dumps(comparable)}"
@@ -184,7 +209,8 @@ def state_line(case, power, comparable):
             f"SM clock {_range(power, 'core')}; card maximum {power.get('max_mem_clock_mhz')}/"
             f"{power.get('max_core_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of the card's "
             f"maximum memory clock; lead-in {power.get('lead_in')} in {_seconds(power.get('lead_in_ms'))}, "
-            f"{power.get('busy_stretches')} stretches of busy work{reason}")
+            f"{power.get('busy_stretches')} stretches of busy work, {power.get('extra_warmup_launches')} warm-up "
+            f"launches added{reason}")
 
 
 def _seconds(ms):
@@ -194,6 +220,51 @@ def _seconds(ms):
 
 def _not_comparable(found, case):
     return found.comparable[case] is not True
+
+
+def clock_range(power, kind):
+    """(lowest, highest) of the "mem" or "core" clock over the samples that count, or None when none counts (or the
+    run recorded no power_state)."""
+    if not isinstance(power, dict) or power.get(f"{kind}_clock_mhz_min") is None:
+        return None
+    return power[f"{kind}_clock_mhz_min"], power[f"{kind}_clock_mhz_max"]
+
+
+def _range_text(clocks):
+    if clocks is None:
+        return "no counted sample"
+    low, high = clocks
+    return f"{low}" if low == high else f"{low}-{high}"
+
+
+def core_difference(a, b):
+    """How far apart two runs' core clocks are: the largest relative difference between a value of range a and a value
+    of range b, (lowest, highest) each, against the larger of the two values: max(|a_high - b_low| / max(a_high,
+    b_low), |b_high - a_low| / max(b_high, a_low)). It takes the extremes, so a difference cannot hide in the ranges'
+    overlap; the spread within one run counts too (two runs that both range over 1215-1440 MHz differ by 15.6 %)."""
+    return max(abs(a[1] - b[0]) / max(a[1], b[0]), abs(b[1] - a[0]) / max(b[1], a[0]))
+
+
+def pair_mark(label_a, power_a, label_b, power_b):
+    """The mark of a pair of runs compared with each other, "" when it needs none: "[core clocks differ: A vs B MHz,
+    P%]" when core_difference exceeds CORE_CLOCK_TOLERANCE, "[core clocks not compared: X has no counted sample]"
+    when a run's core clock was not observed."""
+    a, b = clock_range(power_a, "core"), clock_range(power_b, "core")
+    missing = [label for label, clocks in ((label_a, a), (label_b, b)) if clocks is None]
+    if missing:
+        return f" [core clocks not compared: {' and '.join(missing)} {'has' if len(missing) == 1 else 'have'} no " \
+               "counted sample]"
+    difference = core_difference(a, b)
+    if difference <= CORE_CLOCK_TOLERANCE:
+        return ""
+    return f" [core clocks differ: {_range_text(a)} vs {_range_text(b)} MHz, {100 * difference:.1f}%]"
+
+
+def pair_line(title, label_a, power_a, label_b, power_b):
+    """The two runs' memory and core clocks side by side (over the samples that count), with the pair's mark."""
+    return (f"{title}: memory clock {_range_text(clock_range(power_a, 'mem'))} | "
+            f"{_range_text(clock_range(power_b, 'mem'))} MHz, SM clock {_range_text(clock_range(power_a, 'core'))} | "
+            f"{_range_text(clock_range(power_b, 'core'))} MHz{pair_mark(label_a, power_a, label_b, power_b)}")
 
 
 def report(backend, timer, paths, found):
@@ -216,9 +287,15 @@ def report(backend, timer, paths, found):
 
     not_comparable = [case for case in found.comparable if _not_comparable(found, case)]
     ratio_mark = f" [from runs that are not comparable: {', '.join(not_comparable)}]" if not_comparable else ""
-    return [f"timer check, {backend}: {OP} {VARIANT}, --warmup {WARMUP} --iters {ITERS}, timer {timer}",
+    ratio_mark += pair_mark(CASE_N, found.power[CASE_N], CASE_4N, found.power[CASE_4N])
+    measure = " --measure" if backend in MEASURE_BACKENDS else ""
+    return [f"timer check, {backend}: {OP} {VARIANT}, --warmup {WARMUP} --iters {ITERS}{measure}, timer {timer}",
             *(f"  read {case}: {path}" for case, path in paths.items()),
+            "measurement mode as recorded: "
+            + "; ".join(f"{case} {json.dumps(found.measure[case])}" for case in found.measure),
             *(state_line(case, found.power[case], found.comparable[case]) for case in found.comparable),
+            pair_line(f"pair {CASE_N} | {CASE_4N}, the size ratio's", CASE_N, found.power[CASE_N], CASE_4N,
+                      found.power[CASE_4N]),
             f"size ratio, median_ms({CASE_4N}) / median_ms({CASE_N}): {found.ratio:.{DIGITS}f}{ratio_mark}",
             "device-to-wall difference, host_wall_ms - median_ms: " + per_case(found.wall_minus_device, ms.format),
             "iteration spread, iters_ms min / median / max: "
@@ -296,11 +373,11 @@ def prepare_own(own):
             shutil.rmtree(path)
 
 
-def run_case(runner, case_dir, out):
-    """One run of OP VARIANT on case_dir into out; CheckError with its command, exit code and stderr tail if it
-    fails. Returns timing.json as a dict."""
+def run_case(runner, case_dir, out, backend):
+    """One run of OP VARIANT on case_dir into out, in measurement mode for MEASURE_BACKENDS; CheckError with its
+    command, exit code and stderr tail if it fails. Returns timing.json as a dict."""
     command = [str(runner), "run", OP, "--variant", VARIANT, "--case", str(case_dir), "--out", str(out),
-               "--warmup", str(WARMUP), "--iters", str(ITERS)]
+               "--warmup", str(WARMUP), "--iters", str(ITERS), *(["--measure"] if backend in MEASURE_BACKENDS else [])]
     try:
         done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                               timeout=RUN_TIMEOUT_S)
@@ -315,9 +392,10 @@ def run_case(runner, case_dir, out):
         raise CheckError(f"{out / 'timing.json'} cannot be read: {error}") from error
 
 
-def check(backend, build_dir, cases, out_dir):
-    """Run both cases and return the lines to print; CheckError when the figures cannot be had. out_dir is --out-dir
-    as given: it is checked before it is resolved, as resolving follows the symbolic links that it refuses."""
+def measure_backend(backend, build_dir, cases, out_dir):
+    """Run both cases of backend; (timer, {case: timing.json path}, {case: timing}). CheckError when they cannot be
+    had. out_dir is --out-dir as given: it is checked before it is resolved, as resolving follows the symbolic links
+    that it refuses."""
     runner = runner_path(backend, build_dir)
     if not runner.is_file():
         raise CheckError(f"runner {runner} is missing (cmake --preset {PRESETS[backend]} && "
@@ -344,23 +422,58 @@ def check(backend, build_dir, cases, out_dir):
             out.mkdir()
         except OSError as error:  # changed since the checks above, or a failure they cannot see (a full disk)
             raise CheckError(f"{own} cannot be written: {error}") from error
-        timings[case] = run_case(runner, case_dir, out)
+        timings[case] = run_case(runner, case_dir, out, backend)
         paths[case] = out / "timing.json"
-    return report(backend, timings[CASE_N].get("timer"), paths, figures(timings))
+    return timings[CASE_N].get("timer"), paths, timings
+
+
+def check(backend, build_dir, cases, out_dir):
+    """Run both cases and return the lines to print; CheckError when the figures cannot be had."""
+    timer, paths, timings = measure_backend(backend, build_dir, cases, out_dir)
+    return report(backend, timer, paths, figures(timings))
+
+
+def cross_report(backends, timings):
+    """The lines that compare two backends' runs of each case ({backend: {case: timing}}, in the order given): the
+    two medians and their ratio (the second's over the first's), each run's "comparable" as written, the two runs'
+    clocks side by side, and the pair's marks, on the ratio, the only figure derived from the pair."""
+    first, second = backends
+    lines = [f"backends compared, {first} | {second}: {OP} {VARIANT}, ratio median_ms({second}) / median_ms({first})"]
+    for case in (CASE_N, CASE_4N):
+        a, b = timings[first][case], timings[second][case]
+        found = {first: a, second: b}
+        not_comparable = [backend for backend, timing in found.items() if timing.get("comparable", ABSENT) is not True]
+        marks = f" [from runs that are not comparable: {', '.join(not_comparable)}]" if not_comparable else ""
+        marks += pair_mark(first, a.get("power_state"), second, b.get("power_state"))
+        lines += [f"{case}: median_ms {a['median_ms']:.{DIGITS}f} | {b['median_ms']:.{DIGITS}f}, ratio "
+                  f"{b['median_ms'] / a['median_ms']:.{DIGITS}f}{marks}; comparable "
+                  f"{json.dumps(a.get('comparable'))} | {json.dumps(b.get('comparable'))}",
+                  pair_line(f"  {case} clocks", first, a.get("power_state"), second, b.get("power_state"))]
+    return lines
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="The timer check: three figures from op00_saxpy naive on N and 4N.")
-    parser.add_argument("backend", choices=BACKENDS, help="cuda, vk or tt")
+    parser = argparse.ArgumentParser(description="The timer check: three figures from op00_saxpy naive on N and 4N; "
+                                                 "given two backends, their runs compared as well.")
+    parser.add_argument("backends", nargs="+", choices=BACKENDS, metavar="BACKEND",
+                        help="cuda, vk or tt; a second one compares the two")
     parser.add_argument("--build-dir", default=None, help="the runner is DIR/bin/bk_<backend>")
     parser.add_argument("--cases-dir", default=None, help="the cases (default: $BK_CASES_DIR, else cases/)")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT), help="the runs' outputs (default: out/timer_check)")
     arguments = parser.parse_args(argv)
+    if len(arguments.backends) > 2 or len(set(arguments.backends)) != len(arguments.backends):
+        parser.error("one backend, or two different ones to compare")
+    lines, timings = [], {}
     try:
-        lines = check(arguments.backend, arguments.build_dir, cases_dir(arguments.cases_dir), Path(arguments.out_dir))
+        for backend in arguments.backends:
+            timer, paths, timings[backend] = measure_backend(backend, arguments.build_dir,
+                                                             cases_dir(arguments.cases_dir), Path(arguments.out_dir))
+            lines += report(backend, timer, paths, figures(timings[backend]))
     except CheckError as error:
         print(f"timer_check: {error}", file=sys.stderr)
         return EXIT_NOT_MEASURED
+    if len(arguments.backends) == 2:
+        lines += cross_report(arguments.backends, timings)
     print("\n".join(lines))
     return EXIT_PRINTED
 
