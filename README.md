@@ -150,7 +150,9 @@ family a correctness run may share the card with ("Device commands", below). On 
 `timing.json` has no `measure`. Without it (the default, and every correctness run of the tests) the runners do only the
 launches asked for, and since their first samples then come within a second of the start, such runs are mostly not
 comparable. `scripts/timer_check.py` runs in measurement mode and shows the state, with the core clocks and the
-processes on the card, beside each figure; given two backends it compares their runs of the same case.
+processes on the card, beside each figure; given two backends it compares them only on the large performance case `n4x`,
+measuring the pair in both orders (six runs: A n1x, A n4x, B n4x, B n1x, B n4x, A n4x), and shows both ratios, never
+their mean, marking the order line when they are more than 5 % apart.
 
 ## Device commands
 

@@ -45,14 +45,19 @@ clocks not compared: X has no counted sample]" when a run's core clock was not o
 recorded no clock]" when a run wrote no power_state (bk_tt), whose pair line then says so. "comparable" certifies the
 memory clock only; the core clocks decide this mark only. Marks are shown, not judged.
 
-Given two backends (e.g. `cuda vk`), the script checks both runners, both backends' cases and output directories
-before the first run, then runs both, one after the other with no wait between them (each run after its device
-check), prints each backend's figures as above, and then the order of the runs, a sentence that the second backend
-started on a card the first had just used (no record holds the state a run began in: "before" is the sample after
-the warm-up and the lead-in), and, per case, the two medians and their ratio (the second backend's over the
-first's), each run's "comparable" as written, the two runs' clocks side by side, and the pair's marks. When the
-second backend's runs cannot be had, the first backend's figures are printed, the reason goes to stderr, and the
-exit status is 1.
+Given two backends A and B (e.g. `cuda vk`), the script checks both runners, both backends' cases and output
+directories before the first run, then makes six runs, one after the other with no wait between them, each after its
+device check: A n1x, A n4x, B n4x, B n1x, B n4x, A n4x (schedule). Backends are compared only on the large
+performance case, LARGE_CASE (n4x), and its pair is measured in both orders: A n4x then B n4x (runs 2 and 3), and
+B n4x then A n4x (runs 5 and 6), each pair's first run following its own backend's n1x. It prints the order of the
+runs with what each is for; each backend's figures as above, from its n1x and n4x runs (A: 1 and 2, B: 4 and 5);
+and the comparison: n1x not compared (not a large performance case); for n4x, each order's pair (the two medians, the
+ratio of B over A in both orders, each run's "comparable" as written, the clocks side by side, the core clock mark
+and the card state of the pair's second run); and the order line: the two ratios, how far apart they are (the larger
+over the smaller, minus 1), each backend's median when it went first and when later, marked "[order differs: ...]"
+when that is more than ORDER_TOLERANCE (5 %, provisional). No mean of the two orders is made anywhere. When a run
+fails, what was measured before is printed (a backend's figures once its two runs are had, the pairs that were had),
+the pairs that were not are said not to be compared, the reason goes to stderr, and the exit status is 1.
 
 Usage, a device command started through scripts/with_device.py with the backends it runs:
     uv run python scripts/with_device.py BACKEND[,BACKEND] -- \
@@ -65,13 +70,14 @@ Usage, a device command started through scripts/with_device.py with the backends
                  backend's runner; with two backends it may be given twice, one per backend in their order (two
                  presets' builds); any other count is a usage error (exit 2)
     --cases-dir  the cases: without it $BK_CASES_DIR, else cases/ (tests/case_files.py, cases_dir)
-    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/ (tt: and bf16_cases/),
-                 making the directories that are missing. The script marks <out-dir>/<backend> as its own (MARKER) and
-                 removes only those directories in it before it runs again. It refuses (exit 1, nothing deleted or made) a
+    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/ (with two backends also
+                 n4x_after_<the other backend>/, the pair's second run; tt: and bf16_cases/), making the directories
+                 that are missing. The script marks <out-dir>/<backend> as its own (MARKER) and removes only those
+                 directories in it before it runs again. It refuses (exit 1, nothing deleted or made) a
                  <out-dir>/<backend> that holds files and no MARKER or is not a directory of its own, and an --out-dir
                  it cannot use: a part of its path that is not a directory (a file, a symbolic link to nothing) or
-                 cannot be looked up (a symbolic link loop, a name too long), or a directory it would write in that
-                 this user may not write in.
+                 cannot be looked up (a symbolic link loop, a name too long), or a directory it would write in that this
+                 user may not write in.
 
 Before each run, the device check of scripts/device_check.py BACKEND (CONTEXT §1.7; its function check_backends, the
 one scripts/with_device.py runs): the runs are minutes apart, so the script checks again before every run itself,
@@ -120,6 +126,20 @@ CORE_CLOCK_TOLERANCE = 0.05
 
 OP, VARIANT = "op00_saxpy", "naive"
 CASE_N, CASE_4N = "n1x", "n4x"  # N and 4N elements (ref/case_spec.py, SAXPY_N)
+# The large performance case, the only one two backends are compared on: n4x, op00_saxpy's 4N = 2**22 elements, the
+# largest tensor the dump writes. Basis, driver 580.196.11, the ratio vk/cuda of two-backend runs in both orders: n1x's
+# moved with the order (10.1 % apart), n4x's did not (0.4 % and 1.8 %). The performance cases CONTEXT §6 leaves to a
+# later addition to ref/case_spec.py are not there yet; when they are, this is what changes.
+LARGE_CASE = CASE_4N
+# PROVISIONAL. A pair is measured in both orders (each backend first); when the larger of the two ratios (the second
+# backend named over the first, in both orders) is more than the smaller times 1 + ORDER_TOLERANCE, the order line is
+# marked. Basis, driver 580.196.11, the ratios vk/cuda of two-backend runs, first order against the second (the latter
+# from cuda/vk taken the other way round): n1x 1.1429 and 1/0.7950 = 1.2579 (10.1 % apart), 1.9168 and 1/0.5132 =
+# 1.9486 (1.7 %); n4x 1.0035 and 1/1.0003 = 0.9997 (0.4 %), 0.9816 and 1/1.0005 = 0.9995 (1.8 %). Its limit: a pair
+# whose state dropped in both orders (the 1.7 %: vk at P3 both times) is not caught here but by "comparable". The same
+# figure as CORE_CLOCK_TOLERANCE. Reproduce: the order line of
+# uv run python scripts/with_device.py cuda,vk -- uv run python scripts/timer_check.py cuda vk
+ORDER_TOLERANCE = 0.05
 WARMUP, ITERS = 10, 100  # the runner's defaults (CONTEXT §7)
 
 RUN_TIMEOUT_S = 600  # the tests' --runner-timeout
@@ -325,7 +345,8 @@ def pair_line(title, label_a, power_a, label_b, power_b):
     spread, and the pair's mark; for runs that recorded no clock (no power_state: bk_tt), that."""
     a, b = clock_range(power_a, "core"), clock_range(power_b, "core")
     if power_a is None and power_b is None:
-        return f"{title}: no clocks recorded (the runs wrote no power_state){pair_mark(label_a, power_a, label_b, power_b)}"
+        return (f"{title}: no clocks recorded (the runs wrote no power_state)"
+                f"{pair_mark(label_a, power_a, label_b, power_b)}")
     return (f"{title}: memory clock {_range_text(clock_range(power_a, 'mem'))} | "
             f"{_range_text(clock_range(power_b, 'mem'))} MHz, SM clock {_range_text(a)} | {_range_text(b)} MHz, "
             f"SM spread {spread(a)} | {spread(b)}{pair_mark(label_a, power_a, label_b, power_b)}")
@@ -434,11 +455,13 @@ def refuse_unwritable(own):
 
 
 def prepare_own(own):
-    """own (<out-dir>/<backend>) with MARKER and without the case directories this run writes."""
+    """own (<out-dir>/<backend>) with MARKER and without the directories the script writes there: the case
+    directories, the second-of-a-pair runs' (LARGE_CASE_after_<backend>) and bk_tt's derived cases."""
     own.mkdir(parents=True, exist_ok=True)
-    (own / MARKER).write_text(f"written by scripts/timer_check.py, which removes {CASE_N}/ and {CASE_4N}/ here "
-                              f"before it runs again\n")
-    for case in (CASE_N, CASE_4N, DERIVED):
+    (own / MARKER).write_text(f"written by scripts/timer_check.py, which removes {CASE_N}/, {CASE_4N}/, "
+                              f"{LARGE_CASE}_after_<backend>/ and {DERIVED}/ here before it runs again\n")
+    after = [path.name for path in own.glob(f"{LARGE_CASE}_after_*")]
+    for case in (CASE_N, CASE_4N, DERIVED, *after):
         path = own / case
         if path.is_symlink() or path.is_file():
             path.unlink()
@@ -500,26 +523,31 @@ def prepare_backend(backend, build_dir, cases, out_dir):
     return runner, case_dirs, own
 
 
+def run_one(backend, runner, case_dir, own, name, fresh, shown=None):
+    """One run of backend after its device check, into own/name (own made fresh first when fresh): (timing, the path
+    of its timing.json). CheckError when it cannot be had."""
+    available, output = device_available(backend)
+    if not available:
+        raise CheckError(f"the device is not available, so the run of {shown or name} was not started (CONTEXT "
+                         f"§1.7):\n{output}")
+    out = own / name
+    try:
+        if fresh:
+            prepare_own(own)
+        out.mkdir()
+    except OSError as error:  # changed since the checks above, or a failure they cannot see (a full disk)
+        raise CheckError(f"{own} cannot be written: {error}") from error
+    if backend == "tt":
+        case_dir = derived_case(runner, case_dir, own)
+    return run_case(runner, case_dir, out, backend), out / "timing.json"
+
+
 def run_backend(backend, runner, case_dirs, own):
     """Both runs of backend, each after its device check; (timer, {case: timing.json path}, {case: timing}).
     CheckError when they cannot be had."""
     timings, paths = {}, {}
     for case, case_dir in case_dirs.items():
-        available, output = device_available(backend)
-        if not available:
-            raise CheckError(f"the device is not available, so the run of {case} was not started (CONTEXT §1.7):\n"
-                             f"{output}")
-        out = own / case
-        try:
-            if not timings:
-                prepare_own(own)
-            out.mkdir()
-        except OSError as error:  # changed since the checks above, or a failure they cannot see (a full disk)
-            raise CheckError(f"{own} cannot be written: {error}") from error
-        if backend == "tt":
-            case_dir = derived_case(runner, case_dir, own)
-        timings[case] = run_case(runner, case_dir, out, backend)
-        paths[case] = out / "timing.json"
+        timings[case], paths[case] = run_one(backend, runner, case_dir, own, case, fresh=not timings)
     return timings[CASE_N].get("timer"), paths, timings
 
 
@@ -529,28 +557,116 @@ def check(backend, build_dir, cases, out_dir):
     return report(backend, timer, paths, figures(timings))
 
 
-def cross_report(backends, timings):
-    """The lines that compare two backends' runs of each case ({backend: {case: timing}}, in the order given): the
-    two medians and their ratio (the second's over the first's), each run's "comparable" as written, the two runs'
-    clocks side by side, and the pair's marks, on the ratio, the only figure derived from the pair."""
+def schedule(first, second):
+    """The six runs of two backends, in order: (backend, case, its directory under <out-dir>/<backend>, what it is for).
+    Each backend's three figures come from its n1x and LARGE_CASE runs (1 and 2, 4 and 5); the LARGE_CASE pair is
+    measured in both orders, each pair's two runs one right after the other (2 then 3, 5 then 6), and each pair's
+    first run follows its own backend's n1x, so the two orders differ only in which backend goes first."""
+    large = LARGE_CASE
+    return [(first, CASE_N, CASE_N, f"{first}'s figures"),
+            (first, large, large, f"{first}'s figures; {large} pair, {first} first"),
+            (second, large, f"{large}_after_{first}", f"{large} pair, {first} first"),
+            (second, CASE_N, CASE_N, f"{second}'s figures"),
+            (second, large, large, f"{second}'s figures; {large} pair, {second} first"),
+            (first, large, f"{large}_after_{second}", f"{large} pair, {second} first")]
+
+
+def order_difference(one, other):
+    """How far apart the ratios of a pair's two orders are: the larger over the smaller, minus 1."""
+    return max(one, other) / min(one, other) - 1
+
+
+def order_mark(one, other):
+    """" [order differs: ...]" when the larger ratio is more than the smaller times 1 + ORDER_TOLERANCE, else "". """
+    if max(one, other) <= min(one, other) * (1 + ORDER_TOLERANCE):
+        return ""
+    return (f" [order differs: the two orders' ratios are {100 * order_difference(one, other):.1f}% apart, more than "
+            f"{100 * ORDER_TOLERANCE:g}%]")
+
+
+def run_order_line(backends):
+    return ("run order (one after the other, each after its device check): "
+            + ", ".join(f"{index} {backend} {case} ({use})"
+                        for index, (backend, case, _, use) in enumerate(schedule(*backends), 1)))
+
+
+def cross_report(backends, runs):
+    """The lines that compare two backends ({(backend, directory name): (timing, path)}, the runs of schedule() that
+    were had): CASE_N not compared; for LARGE_CASE, each order's pair (the two medians, the ratio of the second backend
+    named over the first, each run's "comparable" as written, the clocks side by side, the marks), the card state of
+    each pair's second run (the first runs' are in the backends' reports), and the order line: both ratios, how far
+    apart they are, each backend's median when it went first and when it went later, and the order mark. No mean of
+    the two orders is made. A pair whose runs were not all had is said not to be compared."""
     first, second = backends
-    lines = [f"backends compared, {first} | {second}: {OP} {VARIANT}, ratio median_ms({second}) / median_ms({first})",
-             f"run order: {', '.join(f'{backend} {case}' for backend in backends for case in (CASE_N, CASE_4N))}, "
-             "each right after the one before",
-             f"{second} started on a card that {first} had just used, so its runs may have begun in a higher state "
-             f"than {second} run first or alone; no record holds the state a run began in (a card-state line's "
-             "\"before\" is the sample after the warm-up and the lead-in)"]
-    for case in (CASE_N, CASE_4N):
-        a, b = timings[first][case], timings[second][case]
+    large = LARGE_CASE
+    lines = [f"backends compared, {first} | {second}: {OP} {VARIANT}, only on the large performance case {large}, "
+             f"ratio median_ms({second}) / median_ms({first}) in both orders",
+             "in each pair the second run starts on a card the first has just used; the two orders show what that "
+             "does (no record holds the state a run began in: a card-state line's \"before\" is the sample after the "
+             "warm-up and the lead-in)",
+             f"{CASE_N}: backends not compared: not a large performance case"]
+    ratios, medians = {}, {}
+    for leader in backends:
+        names = {first: large if leader == first else f"{large}_after_{second}",
+                 second: large if leader == second else f"{large}_after_{first}"}
+        label = f"{large}, {leader} first"
+        had = {backend: runs.get((backend, names[backend])) for backend in backends}
+        if any(run is None for run in had.values()):
+            lines.append(f"{label}: not compared: a run of the pair was not had")
+            continue
+        a, b = had[first][0], had[second][0]
         found = {first: a, second: b}
         not_comparable = [backend for backend, timing in found.items() if timing.get("comparable", ABSENT) is not True]
         marks = f" [from runs that are not comparable: {', '.join(not_comparable)}]" if not_comparable else ""
         marks += pair_mark(first, a.get("power_state"), second, b.get("power_state"))
-        lines += [f"{case}: median_ms {a['median_ms']:.{DIGITS}f} | {b['median_ms']:.{DIGITS}f}, ratio "
-                  f"{b['median_ms'] / a['median_ms']:.{DIGITS}f}{marks}; comparable "
-                  f"{json.dumps(a.get('comparable'))} | {json.dumps(b.get('comparable'))}",
-                  pair_line(f"  {case} clocks", first, a.get("power_state"), second, b.get("power_state"))]
+        ratios[leader] = b["median_ms"] / a["median_ms"]
+        for backend in backends:
+            medians.setdefault(backend, {})["first" if backend == leader else "later"] = found[backend]["median_ms"]
+        later = second if leader == first else first
+        later_name = names[later]
+        lines += [f"{label}: median_ms {a['median_ms']:.{DIGITS}f} | {b['median_ms']:.{DIGITS}f}, ratio "
+                  f"{ratios[leader]:.{DIGITS}f}{marks}; comparable {json.dumps(a.get('comparable'))} | "
+                  f"{json.dumps(b.get('comparable'))}",
+                  pair_line(f"  {large} clocks, {leader} first", first, a.get("power_state"), second,
+                            b.get("power_state")),
+                  f"  read {later} {later_name}: {had[later][1]}",
+                  "  " + state_line(f"{later} {later_name}", found[later].get("power_state"),
+                                    found[later].get("comparable", ABSENT))]
+    if len(ratios) == 2:
+        one, other = ratios[first], ratios[second]
+        lines.append(f"{large} order: ratio {one:.{DIGITS}f} ({first} first) | {other:.{DIGITS}f} ({second} first), "
+                     f"{100 * order_difference(one, other):.1f}% apart; median_ms first | later: "
+                     + "; ".join(f"{backend} {medians[backend]['first']:.{DIGITS}f} | "
+                                 f"{medians[backend]['later']:.{DIGITS}f}" for backend in backends)
+                     + order_mark(one, other))
+    else:
+        lines.append(f"{large} order: not compared: a pair was not measured")
     return lines
+
+
+def compare(backends, prepared):
+    """The runs of schedule(), one after the other, each after its device check: (the lines to print, the CheckError
+    that stopped them or None). The lines are the run order, the report of each backend whose two runs were had, and
+    the comparison of what was had; empty when no backend's two runs were."""
+    runs, error, fresh = {}, None, set()
+    for index, (backend, case, name, _) in enumerate(schedule(*backends), 1):
+        runner, case_dirs, own = prepared[backend]
+        try:
+            runs[(backend, name)] = run_one(backend, runner, case_dirs[case], own, name, backend not in fresh,
+                                            shown=f"run {index}, {backend} {name}")
+        except CheckError as stopped:
+            error = stopped
+            break
+        fresh.add(backend)
+    lines = []
+    for backend in backends:
+        if (backend, CASE_N) in runs and (backend, CASE_4N) in runs:
+            timings = {case: runs[(backend, case)][0] for case in (CASE_N, CASE_4N)}
+            paths = {case: runs[(backend, case)][1] for case in (CASE_N, CASE_4N)}
+            lines += report(backend, timings[CASE_N].get("timer"), paths, figures(timings))
+    if not lines:
+        return [], error
+    return [run_order_line(backends), *lines, *cross_report(backends, runs)], error
 
 
 def main(argv=None):
@@ -572,25 +688,26 @@ def main(argv=None):
         parser.error(f"--build-dir is given {len(build_dirs)} times: give it once, for every backend, or once per "
                      "backend in their order")
     build_dirs = build_dirs * len(backends) if len(build_dirs) == 1 else build_dirs
-    lines, timings = [], {}
     try:
         cases = cases_dir(arguments.cases_dir)
-        prepared = [prepare_backend(backend, build_dir, cases, Path(arguments.out_dir))
-                    for backend, build_dir in zip(backends, build_dirs)]
-        for backend, (runner, case_dirs, own) in zip(backends, prepared):
-            timer, paths, timings[backend] = run_backend(backend, runner, case_dirs, own)
-            lines += report(backend, timer, paths, figures(timings[backend]))
-    except CheckError as error:
-        if lines:  # the first backend's figures, measured before the second failed
-            print("\n".join(lines))
+        prepared = {backend: prepare_backend(backend, build_dir, cases, Path(arguments.out_dir))
+                    for backend, build_dir in zip(backends, build_dirs)}
+        if len(backends) == 1:
+            (backend,) = backends
+            timer, paths, timings = run_backend(backend, *prepared[backend])
+            lines, error = report(backend, timer, paths, figures(timings)), None
+        else:
+            lines, error = compare(backends, prepared)
+    except CheckError as stopped:
+        lines, error = [], stopped
+    if lines:  # what was measured, also when a later run failed
+        print("\n".join(lines))
+    if error is not None:
         print(f"timer_check: {error}", file=sys.stderr)
         if lines:
-            print(f"timer_check: {backends[0]}'s figures are above; {backends[1]} was not measured, so the two were "
-                  "not compared", file=sys.stderr)
+            print("timer_check: the figures above are those measured before; the pairs and order said not compared "
+                  "above were not compared", file=sys.stderr)
         return EXIT_NOT_MEASURED
-    if len(backends) == 2:
-        lines += cross_report(backends, timings)
-    print("\n".join(lines))
     return EXIT_PRINTED
 
 

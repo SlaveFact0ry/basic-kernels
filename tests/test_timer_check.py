@@ -264,12 +264,15 @@ from pathlib import Path
 
 with open(os.environ["BK_STANDIN_LOG"], "a") as log:
     log.write("bk_{backend} " + " ".join(sys.argv[1:]) + "\\n")
-if os.environ.get("BK_STANDIN_FAIL") == "{backend}":
-    sys.exit("bk_{backend}: error: the stand-in fails")
 arguments = [argument for argument in sys.argv[3:] if argument != "--measure"]
 options = dict(zip(arguments[0::2], arguments[1::2]))
+if os.environ.get("BK_STANDIN_FAIL") == "{backend}" or (
+        os.environ.get("BK_STANDIN_FAIL_OUT") and os.environ["BK_STANDIN_FAIL_OUT"] in options["--out"]):
+    sys.exit("bk_{backend}: error: the stand-in fails")
 case = Path(options["--case"]).name
 times, wall = {times}[case], {wall}[case]
+if "_after_" in Path(options["--out"]).name:  # a pair's second run: its times scaled, to make an order effect
+    times = [time * float(os.environ.get("BK_STANDIN_AFTER_SCALE") or 1) for time in times]
 timing = {{"backend": "{backend}", "op": sys.argv[2], "variant": options["--variant"], "case": case,
           "timer": "{timer}", "warmup": int(options["--warmup"]), "iters_ms": times,
           "median_ms": statistics.median(times), "host_wall_ms": wall, "measure": "--measure" in sys.argv,
@@ -290,11 +293,13 @@ VK_TIMES = {case: [time * 2 for time in times] for case, times in TIMES.items()}
 
 @pytest.fixture
 def stand_ins(tmp_path):
-    """script(gpu, out, backends, build_dirs, fail) -> (completed process, log lines): timer_check.py BACKENDS
+    """script(gpu, out, backends, build_dirs, fail, fail_out, after_scale) -> (completed process, log lines):
+    timer_check.py BACKENDS
     (default cuda) with the stand-in nvidia-smi first on PATH (gpu: "free", "busy", or "busy-after-a-run"), a
     --build-dir for each of build_dirs (default: tmp_path/build, which holds the stand-in bk_cuda and bk_vk),
     --cases-dir with op00_saxpy's two case directories (empty: the stand-ins read nothing) and --out-dir out
-    (tmp_path/out). fail names a backend whose stand-in exits 1 without writing anything."""
+    (tmp_path/out). fail names a backend whose stand-in exits 1 without writing anything, fail_out a text of --out for
+    which every stand-in does; after_scale multiplies the times of a pair's second run (an --out named *_after_*)."""
     nvidia_smi = tmp_path / "path" / "nvidia-smi"
     runners = {"cuda": BK_RUNNER.format(backend="cuda", timer="cudaEvent", times=TIMES, wall=WALL, states=STAND_IN),
                "vk": BK_RUNNER.format(backend="vk", timer="vk_timestamp", times=VK_TIMES, wall=WALL,
@@ -309,7 +314,8 @@ def stand_ins(tmp_path):
         (tmp_path / "cases" / "op00_saxpy" / case).mkdir(parents=True)
     log, busy = tmp_path / "calls.log", tmp_path / "busy"
 
-    def script(gpu, out=None, backends=("cuda",), build_dirs=(tmp_path / "build",), fail=""):
+    def script(gpu, out=None, backends=("cuda",), build_dirs=(tmp_path / "build",), fail="", fail_out="",
+               after_scale=""):
         log.unlink(missing_ok=True)
         busy.unlink(missing_ok=True)
         if gpu == "busy":
@@ -320,7 +326,8 @@ def stand_ins(tmp_path):
                               env={**os.environ, "PATH": f"{nvidia_smi.parent}{os.pathsep}{os.environ['PATH']}",
                                    "BK_STANDIN_LOG": str(log), "BK_STANDIN_BUSY": str(busy),
                                    "BK_STANDIN_BUSY_AFTER_RUN": "1" if gpu == "busy-after-a-run" else "",
-                                   "BK_STANDIN_FAIL": fail})
+                                   "BK_STANDIN_FAIL": fail, "BK_STANDIN_FAIL_OUT": fail_out,
+                                   "BK_STANDIN_AFTER_SCALE": after_scale})
         return done, log.read_text().splitlines() if log.exists() else []
 
     return script
@@ -355,66 +362,155 @@ def test_with_the_device_free_the_check_prints_the_figures_of_the_two_files_it_r
     assert "[from runs that are not comparable: n4x]" in done.stdout
 
 
-ORDER_SENTENCE = ("{second} started on a card that {first} had just used, so its runs may have begun in a higher "
-                  "state than {second} run first or alone; no record holds the state a run began in (a card-state "
-                  "line's \"before\" is the sample after the warm-up and the lead-in)")
+SECOND_RUN_SENTENCE = ("in each pair the second run starts on a card the first has just used; the two orders show "
+                      "what that does (no record holds the state a run began in: a card-state line's \"before\" is "
+                      "the sample after the warm-up and the lead-in)")
+CUDA_VK_ORDER = ("run order (one after the other, each after its device check): 1 cuda n1x (cuda's figures), 2 cuda "
+                 "n4x (cuda's figures; n4x pair, cuda first), 3 vk n4x (n4x pair, cuda first), 4 vk n1x (vk's "
+                 "figures), 5 vk n4x (vk's figures; n4x pair, vk first), 6 cuda n4x (n4x pair, vk first)")
+N4X_MARKS = "[from runs that are not comparable: cuda] [core clocks vary: 780-1695 vs 1260 MHz, up to 38.1% apart]"
+N4X_CLOCKS = ("memory clock 5001-9501 | 9501 MHz, SM clock 780-1695 | 1260 MHz, SM spread 54.0% | 0.0% [core clocks "
+              "vary: 780-1695 vs 1260 MHz, up to 38.1% apart]")
 
 
-def test_two_backends_are_compared_case_by_case(stand_ins, tmp_path):
-    """cuda vk: both backends' runs, one at a time each after its device check (never two runners at once), each
-    backend's figures as alone, then the order of the runs and that vk started on a card cuda had just used, and per
-    case the two medians and their ratio, both runs' comparable as written, and their clocks side by side with each
-    run's own spread. vk's core clock (1260 MHz) is more than 5 % from cuda's: in n1x the two share no value (1695 vs
-    1260: "differ"); in n4x cuda's 780-1695 holds 1260 ("vary", up to 38.1 % apart). A mark is no failure: exit 0."""
+def runs_made(calls):
+    """(runner, --case's last component, --out from its backend's directory) of each runner call, in order."""
+    made = []
+    for call in calls:
+        if call.startswith("bk_"):
+            words = call.split()
+            out = Path(words[words.index("--out") + 1])
+            made.append((words[0], Path(words[words.index("--case") + 1]).name, f"{out.parent.name}/{out.name}"))
+    return made
+
+
+def test_two_backends_are_compared_on_the_large_case_in_both_orders(stand_ins, tmp_path):
+    """cuda vk: six runs, one at a time each after its device check (never two runners at once), in the order
+    cuda n1x, cuda n4x, vk n4x, vk n1x, vk n4x, cuda n4x, each into its own directory; the run order with each run's
+    use; each backend's figures from its n1x and n4x; n1x not compared; n4x's pair in both orders, each with the
+    ratio vk/cuda, both runs' comparable as written, the clocks and the card state of the pair's second run; and the
+    order line, unmarked (both ratios 2.0000). vk's core clock (1260 MHz) is within cuda n4x's 780-1695: "vary". No
+    mean anywhere. A mark is no failure: exit 0."""
     done, calls = stand_ins("free", backends=("cuda", "vk"))
     assert done.returncode == 0, done.stdout + done.stderr
-    runs = [call.split()[0] for call in calls if call.startswith("bk_")]
-    assert runs == ["bk_cuda", "bk_cuda", "bk_vk", "bk_vk"], calls
+    assert runs_made(calls) == [("bk_cuda", "n1x", "cuda/n1x"), ("bk_cuda", "n4x", "cuda/n4x"),
+                                ("bk_vk", "n4x", "vk/n4x_after_cuda"), ("bk_vk", "n1x", "vk/n1x"),
+                                ("bk_vk", "n4x", "vk/n4x"), ("bk_cuda", "n4x", "cuda/n4x_after_vk")]
+    checks = [index for index, call in enumerate(calls) if call.startswith("nvidia-smi --query-gpu")]
+    runners = [index for index, call in enumerate(calls) if call.startswith("bk_")]
+    assert len(checks) == 6 and all(check < run for check, run in zip(checks, runners))  # a check before each run
+    assert all(earlier < check for earlier, check in zip(runners, checks[1:]))  # and after the run before it
     lines = done.stdout.splitlines()
-    assert lines[0].startswith("timer check, cuda:") and any(line.startswith("timer check, vk:") for line in lines)
-    cross = lines[lines.index("backends compared, cuda | vk: op00_saxpy naive, ratio median_ms(vk) / "
-                              "median_ms(cuda)"):]
-    assert cross[1:] == [
-        "run order: cuda n1x, cuda n4x, vk n1x, vk n4x, each right after the one before",
-        ORDER_SENTENCE.format(first="cuda", second="vk"),
-        "n1x: median_ms 0.0128 | 0.0256, ratio 2.0000 [core clocks differ: 1695 vs 1260 MHz, 25.7%]; comparable "
-        "true | true",
-        "  n1x clocks: memory clock 9501 | 9501 MHz, SM clock 1695 | 1260 MHz, SM spread 0.0% | 0.0% [core clocks "
-        "differ: 1695 vs 1260 MHz, 25.7%]",
-        "n4x: median_ms 0.0458 | 0.0916, ratio 2.0000 [from runs that are not comparable: cuda] [core clocks vary: "
-        "780-1695 vs 1260 MHz, up to 38.1% apart]; comparable false | true",
-        "  n4x clocks: memory clock 5001-9501 | 9501 MHz, SM clock 780-1695 | 1260 MHz, SM spread 54.0% | 0.0% [core "
-        "clocks vary: 780-1695 vs 1260 MHz, up to 38.1% apart]"]
+    assert lines[0] == CUDA_VK_ORDER
+    assert lines[1].startswith("timer check, cuda:") and any(line.startswith("timer check, vk:") for line in lines)
+    cross = lines[lines.index("backends compared, cuda | vk: op00_saxpy naive, only on the large performance case "
+                              "n4x, ratio median_ms(vk) / median_ms(cuda) in both orders"):]
+    out = tmp_path / "out"
+    assert [line for line in cross[1:] if not line.startswith("  card state, ")] == [
+        SECOND_RUN_SENTENCE,
+        "n1x: backends not compared: not a large performance case",
+        f"n4x, cuda first: median_ms 0.0458 | 0.0916, ratio 2.0000 {N4X_MARKS}; comparable false | true",
+        f"  n4x clocks, cuda first: {N4X_CLOCKS}",
+        f"  read vk n4x_after_cuda: {out / 'vk' / 'n4x_after_cuda' / 'timing.json'}",
+        f"n4x, vk first: median_ms 0.0458 | 0.0916, ratio 2.0000 {N4X_MARKS}; comparable false | true",
+        f"  n4x clocks, vk first: {N4X_CLOCKS}",
+        f"  read cuda n4x_after_vk: {out / 'cuda' / 'n4x_after_vk' / 'timing.json'}",
+        "n4x order: ratio 2.0000 (cuda first) | 2.0000 (vk first), 0.0% apart; median_ms first | later: cuda 0.0458 | "
+        "0.0458; vk 0.0916 | 0.0916"]
+    states = [line for line in cross if line.startswith("  card state, ")]
+    assert [line.split(":")[0] for line in states] == ["  card state, vk n4x_after_cuda",
+                                                       "  card state, cuda n4x_after_vk"]
+    assert "comparable true" in states[0] and "comparable false" in states[1]
+    assert "on the card: before Xorg" in states[0]
+    assert "mean" not in done.stdout and "average" not in done.stdout
+
+
+def test_an_order_effect_is_marked_and_both_ratios_keep_one_direction(stand_ins):
+    """Each pair's second run 1.2 times slower: cuda first, vk/cuda = 0.10992 / 0.0458 = 2.4000; vk first, vk/cuda =
+    0.0916 / 0.05496 = 1.6667, still vk over cuda; 2.4 / 1.6667 - 1 = 44.0 % apart, more than 5 %: marked."""
+    done, _ = stand_ins("free", backends=("cuda", "vk"), after_scale="1.2")
+    assert done.returncode == 0, done.stdout + done.stderr
+    lines = done.stdout.splitlines()
+    assert [line.split(", ratio ")[1].split()[0] for line in lines if line.startswith("n4x, ")] == ["2.4000", "1.6667"]
+    (order,) = [line for line in lines if line.startswith("n4x order: ")]
+    assert order == ("n4x order: ratio 2.4000 (cuda first) | 1.6667 (vk first), 44.0% apart; median_ms first | "
+                     "later: cuda 0.0458 | 0.0550; vk 0.0916 | 0.1099 [order differs: the two orders' ratios are "
+                     "44.0% apart, more than 5%]")
 
 
 def test_the_order_is_the_one_given(stand_ins):
-    """vk cuda: vk's runs first, then cuda's; the order line and the sentence say so, and the ratio is cuda's over
-    vk's."""
+    """vk cuda: vk's runs first; the ratio is cuda's over vk's in both orders."""
     done, calls = stand_ins("free", backends=("vk", "cuda"))
     assert done.returncode == 0, done.stdout + done.stderr
-    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_vk", "bk_vk", "bk_cuda", "bk_cuda"]
+    assert [made[0] for made in runs_made(calls)] == ["bk_vk", "bk_vk", "bk_cuda", "bk_cuda", "bk_cuda", "bk_vk"]
     lines = done.stdout.splitlines()
-    cross = lines[lines.index("backends compared, vk | cuda: op00_saxpy naive, ratio median_ms(cuda) / "
-                              "median_ms(vk)"):]
-    assert cross[1:3] == ["run order: vk n1x, vk n4x, cuda n1x, cuda n4x, each right after the one before",
-                          ORDER_SENTENCE.format(first="vk", second="cuda")]
-    assert cross[3].startswith("n1x: median_ms 0.0256 | 0.0128, ratio 0.5000 [core clocks differ: 1260 vs 1695 MHz")
+    assert lines[0].startswith("run order (one after the other, each after its device check): 1 vk n1x (vk's figures)")
+    assert ("backends compared, vk | cuda: op00_saxpy naive, only on the large performance case n4x, ratio "
+            "median_ms(cuda) / median_ms(vk) in both orders") in lines
+    assert [line for line in lines if line.startswith("n4x, ")][0].startswith(
+        "n4x, vk first: median_ms 0.0916 | 0.0458, ratio 0.5000")
 
 
-def test_when_the_second_backend_fails_the_first_backends_figures_are_printed(stand_ins):
-    """cuda vk with bk_vk failing: cuda's figures, exactly as cuda alone prints them, on stdout; the failed run and
-    that the two were not compared on stderr; exit 1. With bk_cuda failing, the first, nothing is printed and vk does
-    not run."""
+@pytest.mark.parametrize("one, other, marked", [
+    (1.0, 1.05, False), (1.05, 1.0, False),  # exactly 5 % apart: not marked
+    (1.0, 1.0501, True), (1.0501, 1.0, True),
+    (0.9816, 1 / 1.0005, False),  # recorded n4x orders, 1.8 % apart
+    (1.1429, 1 / 0.7950, True),  # recorded n1x orders, 10.1 % apart
+], ids=["5-percent", "5-percent-swapped", "above", "above-swapped", "recorded-n4x", "recorded-n1x"])
+def test_the_order_mark_is_the_larger_ratio_over_the_smaller(one, other, marked):
+    assert tc.ORDER_TOLERANCE == 0.05 and tc.LARGE_CASE == "n4x"
+    assert tc.order_difference(one, other) == pytest.approx(max(one, other) / min(one, other) - 1)
+    assert (tc.order_mark(one, other) != "") is marked
+    if marked:
+        assert tc.order_mark(one, other) == (f" [order differs: the two orders' ratios are "
+                                             f"{100 * tc.order_difference(one, other):.1f}% apart, more than 5%]")
+
+
+def test_a_tt_pair_is_marked_not_comparable_and_without_clocks(tmp_path):
+    """cuda and tt (bk_tt records neither "comparable" nor power_state): both pairs say tt is not comparable and that
+    tt recorded no clock; the order line is made as for any pair."""
+    def run(backend, median):
+        timing = {"backend": backend, "median_ms": median}
+        if backend == "cuda":
+            timing.update(comparable=True, power_state={"core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695,
+                                                        "mem_clock_mhz_min": 9501, "mem_clock_mhz_max": 9501})
+        return timing, tmp_path / backend / "timing.json"
+    runs = {("cuda", "n4x"): run("cuda", 0.0635), ("tt", "n4x_after_cuda"): run("tt", 0.5),
+            ("tt", "n4x"): run("tt", 0.5), ("cuda", "n4x_after_tt"): run("cuda", 0.0635)}
+    lines = tc.cross_report(("cuda", "tt"), runs)
+    pairs = [line for line in lines if line.startswith("n4x, ")]
+    assert len(pairs) == 2 and all("[from runs that are not comparable: tt] [core clocks not compared: tt recorded "
+                                   "no clock]" in line for line in pairs), pairs
+    assert any(line.startswith("n4x order: ratio 7.8740 (cuda first) | 7.8740 (tt first), 0.0% apart")
+               for line in lines)
+
+
+def test_when_a_later_run_fails_what_was_measured_is_printed(stand_ins):
+    """cuda vk with run 6 (cuda n4x after vk) failing: both backends' figures, the cuda-first pair, the vk-first pair
+    and the order line not compared; the failed run on stderr; exit 1. With bk_vk failing (run 3): cuda's figures
+    and neither pair. With bk_cuda failing (run 1): nothing printed, vk never runs."""
+    done, calls = stand_ins("free", backends=("cuda", "vk"), fail_out="n4x_after_vk")
+    assert done.returncode == 1, done.stdout + done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] == CUDA_VK_ORDER and any(line.startswith("timer check, vk:") for line in lines)
+    assert any(line.startswith("n4x, cuda first: median_ms 0.0458 | 0.0916") for line in lines)
+    assert "n4x, vk first: not compared: a run of the pair was not had" in lines
+    assert "n4x order: not compared: a pair was not measured" in lines
+    assert "bk_cuda: error: the stand-in fails" in done.stderr and len(runs_made(calls)) == 6
     alone, _ = stand_ins("free")
     done, calls = stand_ins("free", backends=("cuda", "vk"), fail="vk")
-    assert done.returncode == 1 and done.stdout == alone.stdout, done.stdout + done.stderr
-    errors = done.stderr.splitlines()
-    assert errors[0].startswith("timer_check: ") and "bk_vk: error: the stand-in fails" in done.stderr
-    assert errors[-1] == "timer_check: cuda's figures are above; vk was not measured, so the two were not compared"
-    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_cuda", "bk_cuda", "bk_vk"]
+    assert done.returncode == 1 and [made[0] for made in runs_made(calls)] == ["bk_cuda", "bk_cuda", "bk_vk"]
+    lines = done.stdout.splitlines()
+    report = alone.stdout.splitlines()
+    assert lines[0] == CUDA_VK_ORDER and lines[1:1 + len(report)] == report, done.stdout
+    assert not any(line.startswith("timer check, vk:") for line in lines)
+    assert lines[-3:] == ["n4x, cuda first: not compared: a run of the pair was not had",
+                          "n4x, vk first: not compared: a run of the pair was not had",
+                          "n4x order: not compared: a pair was not measured"]
+    assert done.stderr.splitlines()[-1].startswith("timer_check: the figures above are those measured before")
     done, calls = stand_ins("free", backends=("cuda", "vk"), fail="cuda")
-    assert done.returncode == 1 and done.stdout == "" and "figures are above" not in done.stderr, done.stderr
-    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_cuda"]
+    assert done.returncode == 1 and done.stdout == "" and "figures above" not in done.stderr, done.stderr
+    assert [made[0] for made in runs_made(calls)] == ["bk_cuda"]
 
 
 def test_a_build_directory_per_backend(stand_ins, tmp_path):
@@ -426,7 +522,7 @@ def test_a_build_directory_per_backend(stand_ins, tmp_path):
     (tmp_path / "build" / "bin" / "bk_vk").rename(vk_build / "bk_vk")
     done, calls = stand_ins("free", backends=("cuda", "vk"), build_dirs=(tmp_path / "build", vk_build.parent))
     assert done.returncode == 0, done.stdout + done.stderr
-    assert [call.split()[0] for call in calls if call.startswith("bk_")] == ["bk_cuda", "bk_cuda", "bk_vk", "bk_vk"]
+    assert [made[0] for made in runs_made(calls)] == ["bk_cuda", "bk_cuda", "bk_vk", "bk_vk", "bk_vk", "bk_cuda"]
     done, calls = stand_ins("free", backends=("cuda", "vk"))
     assert done.returncode == 1 and calls == [] and done.stdout == "", done.stdout + done.stderr
     assert "bk_vk is missing" in done.stderr and "--build-dir, once per backend" in done.stderr, done.stderr
