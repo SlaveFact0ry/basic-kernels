@@ -48,7 +48,8 @@ using DeviceUuid = std::array<unsigned char, 16>;
 // driver 580.196.11: the maximum memory clock is 9751 MHz (P0); a CUDA process sits at P2 with 9501 MHz under any load
 // (0.974 of it), and the Vulkan runner's P3 has 5001 MHz (0.51). Reproduce the two figures with
 // `nvidia-smi --query-gpu=clocks.max.memory --format=csv` and, while
-// `bk_cuda run op00_saxpy --variant naive --case cases/op00_saxpy/n4x --out <dir> --iters 3000` runs,
+// `uv run python scripts/with_device.py cuda -- build/cuda/bin/bk_cuda run op00_saxpy --variant naive --case
+// cases/op00_saxpy/n4x --out <dir> --iters 3000` runs,
 // `nvidia-smi --query-gpu=pstate,clocks.mem --format=csv -lms 200` (or the run's own power_state).
 inline constexpr double kMinMemClockRatio = 0.97;
 
@@ -60,12 +61,12 @@ inline constexpr double kMinMemClockRatio = 0.97;
 // 10 s run still counted a 405 MHz reading. Two grid steps.
 inline constexpr std::chrono::milliseconds kNvmlRefresh{1000};
 
-// The processes that may be on the card during a measured run without making it not comparable (the owner's
-// baseline): the desktop's display server and shell, which are always on this card as graphics-only processes. Any
-// other process at either sample makes the run not comparable, a display-family process there as compute (rustdesk,
+// The processes that may be on the card during a measured run without making it not comparable (decided by the
+// repository owner): the desktop's display server and shell, which are always on this card as graphics-only processes.
+// Any other process at either sample makes the run not comparable, a display-family process there as compute (rustdesk,
 // or Xorg with a compute context) included. A correctness run's rule is a different one, wider on purpose
-// (scripts/device_check.py, DISPLAY_FAMILY: Xorg, gnome-shell and rustdesk, of any type, may share the card).
-// Matched on the executable's name exactly (GpuProcess::name). tests/conftest.py mirrors it as PROCESS_BASELINE.
+// (scripts/device_check.py, DISPLAY_FAMILY: Xorg, gnome-shell and rustdesk, of any type, may share the card). Matched
+// on the executable's name exactly (GpuProcess::name). tests/conftest.py mirrors it as PROCESS_BASELINE.
 inline constexpr std::array<std::string_view, 2> kBaselineProcesses{"Xorg", "gnome-shell"};
 
 // A process on the card as NVML lists it. name: the last component of what nvmlSystemGetProcessName gives, the

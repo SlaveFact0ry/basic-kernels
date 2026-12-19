@@ -1,19 +1,20 @@
 """How bk_tt variants with mixed device formats are judged, and what their limits do not catch (tests/conftest.py).
 
-By the owner's decision every output of a bk_tt variant is judged with the table of its own registered format: a
-Float32 output under ("tt", "fp32", "det") (TT_FP32), a Float16_b output under ("tt", "bf16", "det") (TT_BF16), the
-inputs rounded as registered and the reference recomputed from them (ref/bf16_case.py); the precision column of
-`list` is a display value, bf16 when any tensor of the variant is Float16_b and fp32 otherwise
-(tests/tolerances.py, tt_listed_precision), and a variant whose list disagrees with its formats fails its
-parameters before it runs. The tests here run a throwaway bk_tt (an executable Python script written here, whose
-`list` and `describe` each test gives) through tests/conftest.py's discovery, parameters and Harness.check, on
-op02_softmax_ce model_b100 with x and dx Float16_b and loss Float32.
+By the repository owner's decision every output of a bk_tt variant is judged with the table of its own registered
+format: a Float32 output under ("tt", "fp32", "det") (TT_FP32), a Float16_b output under ("tt", "bf16", "det")
+(TT_BF16), the inputs rounded as registered and the reference recomputed from them (ref/bf16_case.py); the precision
+column of `list` is a display value, bf16 when any tensor of the variant is Float16_b and fp32 otherwise
+(tests/tolerances.py, tt_listed_precision), and a variant whose list disagrees with its formats fails its parameters
+before it runs. The tests here run a throwaway bk_tt (an executable Python script written here, whose `list` and
+`describe` each test gives) through tests/conftest.py's discovery, parameters and Harness.check, on op02_softmax_ce
+model_b100 with x and dx Float16_b and loss Float32.
 
-The summary section "tt kernels: the must-fail computations ... do not catch" lists, for every bk_tt kernel judged
-in the session, the must-fail computations of tests/fp32_candidates.py its registered formats' limits do not catch
-(fp32_candidates.registered_uncaught, over the pinned measurements' seeds and batch sizes): checked here on
-op01_adam, whose all-Float16_b list is the pinned one (tests/tt_bf16_candidates_tolerances.md) and whose owner's
-formats (p, m, v Float32) leave nothing uncaught, and on the softmax variant above, for which nothing is uncaught.
+The summary section "tt kernels: the must-fail computations ... do not catch" lists, for every bk_tt kernel judged in
+the session, the must-fail computations of tests/fp32_candidates.py its registered formats' limits do not catch
+(fp32_candidates.registered_uncaught, over the pinned measurements' seeds and batch sizes): checked here on op01_adam,
+whose all-Float16_b list is the pinned one (tests/tt_bf16_candidates_tolerances.md) and whose formats as the repository
+owner decided them (p, m, v Float32) leave nothing uncaught, and on the softmax variant above, for which nothing is
+uncaught.
 """
 
 import sys
@@ -256,15 +257,16 @@ def _section(conftest_module, kernels):
 
 
 ADAM_BF16 = (("p", "Float16_b"), ("g", "Float16_b"), ("m", "Float16_b"), ("v", "Float16_b"))
-ADAM_OWNER = (("p", "Float32"), ("g", "Float16_b"), ("m", "Float32"), ("v", "Float32"))  # the owner's p, m, v
+# p, m, v Float32: decided by the repository owner
+ADAM_OWNER = (("p", "Float32"), ("g", "Float16_b"), ("m", "Float32"), ("v", "Float32"))
 ADAM_FP32 = (("p", "Float32"), ("g", "Float32"), ("m", "Float32"), ("v", "Float32"))
 
 
 def test_the_section_lists_what_the_registered_formats_do_not_catch(conftest_module):
     """op01_adam with every tensor Float16_b: exactly the 31 combinations the pinned all-bfloat16 measurements report
     as not caught (tests/tt_bf16_candidates_tolerances.md), each on one line in the admits lines' form, with its
-    instances and ratio; with the owner's formats (p, m, v Float32, g Float16_b) nothing, said in one line. The two
-    share no computed list: each variant's comes from its own formats."""
+    instances and ratio; with the formats the repository owner decided (p, m, v Float32, g Float16_b) nothing, said in
+    one line. The two share no computed list: each variant's comes from its own formats."""
     lines = _section(conftest_module, {("op01_adam", "all_bf16"): ("det", ADAM_BF16),
                                         ("op01_adam", "state_fp32"): ("det", ADAM_OWNER),
                                         ("op01_adam", "all_fp32"): ("det", ADAM_FP32)})

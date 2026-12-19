@@ -73,9 +73,9 @@ class Override:
 RESERVED_VARIANTS = ("stub", "passthrough", "passthrough_bf16", "zeros")
 VARIANT_NAME = re.compile(r"[A-Za-z0-9_]+")  # a name a runner's `list` can print (tests/conftest.py, NAME)
 
-# bk_tt judges each output of a variant with the table of the output's own registered device format (the owner's
-# decision): the precision of the tolerance key ("tt", precision, determinism) of an output in each format. A bk_tt
-# variant's precision column in `list` is a display value (bf16 when any of its tensors is Float16_b, fp32
+# bk_tt judges each output of a variant with the table of the output's own registered device format (decided by the
+# repository owner): the precision of the tolerance key ("tt", precision, determinism) of an output in each format. A
+# bk_tt variant's precision column in `list` is a display value (bf16 when any of its tensors is Float16_b, fp32
 # otherwise: tt_listed_precision), not the key of its outputs (tests/conftest.py, judged_precisions).
 TT_PRECISION_OF_FORMAT = (("Float32", "fp32"), ("Float16_b", "bf16"))
 
@@ -235,8 +235,9 @@ FP32: dict[tuple[str, str], Tol] = {
 # TT_FP32 is the table of bk_tt's Float32 outputs: every output a bk_tt variant registers Float32 is judged with it
 # (key ("tt", "fp32", "det"); tt_precision: per output, whatever the variant's other tensors and the precision it
 # lists), against the reference recomputed from its inputs as registered (its Float16_b inputs rounded). FP32's
-# values, copied into a dict of its own (the owner's decision: the Tenstorrent backend has tables of its own, so no TT
-# key names the FP32 object; tables() keeps it apart, and the negative and candidate tests run under it by itself).
+# values, copied into a dict of its own (decided by the repository owner: the Tenstorrent backend has tables of its own,
+# so no TT key names the FP32 object; tables() keeps it apart, and the negative and candidate tests run under it by
+# itself).
 # Its basis is FP32's: the same rule and the same measurements (the block's command above), and FP32's known
 # weaknesses above apply to it as they are. It fits an output that a TT kernel computes in Float32 throughout, and
 # only that: on the SFPU from operands unpacked to the destination registers in float32 (UnpackToDestFp32),

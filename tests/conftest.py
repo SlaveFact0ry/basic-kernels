@@ -50,9 +50,10 @@ The session:
    is never checked. If a device is busy (scripts/device_check.py's rules: for the RTX 3090 any process on it
    outside the display family, Xorg, gnome-shell and rustdesk) or its state cannot be read, or the check cannot run,
    the session stops (exit 2, interrupted) with the check's output, and no runner is started, not even `list`
-   (tests/test_session_device_check.py). The check is of that moment: a process that takes the card later in the
-   session is not seen; start a session through scripts/with_device.py, which checks just before it starts. Then
-   each runner's `list` is called, and for bk_tt
+   (tests/test_session_device_check.py). The check is of that moment; start a session through scripts/with_device.py,
+   which checks just before it starts. Three windows stay open: a process that takes the card later in the session,
+   one that takes it in the seconds between the wrapper's check and the session's own, and two wrappers started
+   together, which can both pass (the wrapper holds no lock). Then each runner's `list` is called, and for bk_tt
    (DESCRIBED_BACKENDS) after it the argument-less `describe` (describe_problem), never for the other runners. The
    results (Discovery) are kept on the config; the session fixture runner_lists hands the same results to
    tests/test_registry.py. The device check runs just before the first runner starts, not when the session
@@ -138,8 +139,9 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
     variant=<variant>): the variant's override in tests/tolerances.py's OVERRIDES where it has one for that
     output, else the table's entry (a failure under an override names it and the entry it replaces); a missing
     key or table entry fails. precision is the output's (judged_precision): for cuda, vk and fake the list's; for
-    bk_tt the one of the output's own registered format (the owner's decision: a Float32 output under ("tt", "fp32",
-    "det"), TT_FP32; a Float16_b output under ("tt", "bf16", "det"), TT_BF16; tests/tolerances.py, tt_precision),
+    bk_tt the one of the output's own registered format (decided by the repository owner: a Float32 output under ("tt",
+    "fp32", "det"), TT_FP32; a Float16_b output under ("tt", "bf16", "det"), TT_BF16; tests/tolerances.py,
+    tt_precision),
     so the outputs of one variant may be judged under different tables, and a failure names the output's format
     and key. For a kernel listed nondet the same Tol judges <name>.npy (the last launch's output),
     <name>.min.npy and <name>.max.npy (each element's minimum and maximum over every launch, NaN where a launch
@@ -1314,8 +1316,8 @@ def _result(result):
 def judged_precision(backend, row, description, output):
     """The precision of the tolerance key an output of a listed variant (row) is judged under: the list's for a
     backend outside DESCRIBED_BACKENDS; for bk_tt, the one of the output's registered format (tolerances.tt_precision,
-    the owner's decision), from the variant's `describe` entry (description, ((key, value), ...)) and its op's
-    interface (ref/bf16_case.py, tensor_formats, op_interface). Bf16CaseError, KeyError when there is none."""
+    decided by the repository owner), from the variant's `describe` entry (description, ((key, value), ...)) and its
+    op's interface (ref/bf16_case.py, tensor_formats, op_interface). Bf16CaseError, KeyError when there is none."""
     if backend not in DESCRIBED_BACKENDS:
         return row.precision
     return tolerances.tt_precision(tensor_formats(dict(description), op_interface(row.op))[output])

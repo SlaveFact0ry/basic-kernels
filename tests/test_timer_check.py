@@ -6,7 +6,8 @@ $BK_STANDIN_LOG. Also the output directory: only the script's own (its marker fi
 two case directories are removed, and an --out-dir the script cannot use is refused in one line before the device
 check.
 
-The figures of a real run come from `uv run python scripts/timer_check.py cuda`.
+The figures of a real run come from
+`uv run python scripts/with_device.py cuda -- uv run python scripts/timer_check.py cuda`.
 """
 
 import importlib.util

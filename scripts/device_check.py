@@ -111,10 +111,10 @@ def query_gpu_names() -> list[str]:
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
-# The display family (the owner's list): the desktop's own processes on the RTX 3090, which a correctness run may
-# share the card with, whatever type nvidia-smi gives them. Matched on the executable's name exactly (GpuProcess.name).
-# Measurement mode has its own, narrower baseline (common/include/bk/power_state.h): Xorg and gnome-shell, graphics
-# only.
+# The display family (decided by the repository owner): the desktop's own processes on the RTX 3090, which a correctness
+# run may share the card with, whatever type nvidia-smi gives them. Matched on the executable's name exactly
+# (GpuProcess.name). Measurement mode has its own, narrower baseline (common/include/bk/power_state.h): Xorg and
+# gnome-shell, graphics only.
 DISPLAY_FAMILY = ("Xorg", "gnome-shell", "rustdesk")
 
 # What nvidia-smi prints in place of a name it cannot give (its "N/A" and bracketed notes such as "[Not Found]").

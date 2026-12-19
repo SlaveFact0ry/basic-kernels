@@ -33,17 +33,17 @@ n4x (ref/bf16_case.py, made from `bk_tt describe op00_saxpy --variant naive`, x 
 it), written under <out-dir>/tt/bf16_cases/.
 
 Pairs. Where two runs are compared (n1x with n4x in the size ratio; with two backends, each case's two runs), a line
-puts their memory and SM clocks side by side, each as the lowest-highest over the run's samples that count ("no
-counted sample" when none does), with each run's own SM clock spread ((highest - lowest) / highest). The pair is
-marked on every figure derived from it when its core clocks are more than CORE_CLOCK_TOLERANCE (5 %, the owner's
-figure) apart, by core_difference: the largest relative difference between a value of one run's range and one of the
-other's, against the larger of the two (the ranges' extremes, so an overlap cannot hide a difference, and a run's
-own spread counts). The mark's words say which kind: "[core clocks differ: A vs B MHz, P%]" when the two ranges
-share no value; "[core clocks vary: A vs B MHz, up to P% apart]" when they do, identical ranges and ranges that touch
-(one's highest is the other's lowest) included, since the runs may then have run at one clock while each moved by
-more than 5 %; "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed, "[core
-clocks not compared: X recorded no clock]" when a run wrote no power_state (bk_tt), whose pair line then says so.
-"comparable" certifies the memory clock only; the core clocks decide this mark only. Marks are shown, not judged.
+puts their memory and SM clocks side by side, each as the lowest-highest over the run's samples that count ("no counted
+sample" when none does), with each run's own SM clock spread ((highest - lowest) / highest). The pair is marked on every
+figure derived from it when its core clocks are more than CORE_CLOCK_TOLERANCE (5 %, decided by the repository owner)
+apart, by core_difference: the largest relative difference between a value of one run's range and one of the other's,
+against the larger of the two (the ranges' extremes, so an overlap cannot hide a difference, and a run's own spread
+counts). The mark's words say which kind: "[core clocks differ: A vs B MHz, P%]" when the two ranges share no value;
+"[core clocks vary: A vs B MHz, up to P% apart]" when they do, identical ranges and ranges that touch (one's highest is
+the other's lowest) included, since the runs may then have run at one clock while each moved by more than 5 %; "[core
+clocks not compared: X has no counted sample]" when a run's core clock was not observed, "[core clocks not compared: X
+recorded no clock]" when a run wrote no power_state (bk_tt), whose pair line then says so. "comparable" certifies the
+memory clock only; the core clocks decide this mark only. Marks are shown, not judged.
 
 Given two backends (e.g. `cuda vk`), the script checks both runners, both backends' cases and output directories
 before the first run, then runs both, one after the other with no wait between them (each run after its device
@@ -54,7 +54,9 @@ first's), each run's "comparable" as written, the two runs' clocks side by side,
 second backend's runs cannot be had, the first backend's figures are printed, the reason goes to stderr, and the
 exit status is 1.
 
-Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR]... [--cases-dir DIR] [--out-dir DIR]
+Usage, a device command started through scripts/with_device.py with the backends it runs:
+    uv run python scripts/with_device.py BACKEND[,BACKEND] -- \
+        uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR]... [--cases-dir DIR] [--out-dir DIR]
 
     BACKEND      cuda, vk or tt; a second, different one compares the two
     --build-dir  the runner is DIR/bin/bk_<backend>; without it $BK_BUILD_DIR/bin/bk_<backend>, else
@@ -71,10 +73,10 @@ Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR].
                  cannot be looked up (a symbolic link loop, a name too long), or a directory it would write in that
                  this user may not write in.
 
-Before each of the two runs, the device check of scripts/device_check.py BACKEND (CONTEXT §1.7; its function
-check_backends, the one scripts/with_device.py runs, so the script needs no wrapper of its own and checks again
-before every run): when the device is not available, that run and the ones after it are not started and the check's
-output is printed as the reason. (A missing runner or
+Before each run, the device check of scripts/device_check.py BACKEND (CONTEXT §1.7; its function check_backends, the
+one scripts/with_device.py runs): the runs are minutes apart, so the script checks again before every run itself,
+and it is started through the wrapper like every device command. When the device is not available, that run and the
+ones after it are not started and the check's output is printed as the reason. (A missing runner or
 case and a refused output directory are reported before the first check, as the tests do: a check that would
 start nothing reads no device.) Each run is the runner's default, --warmup 10 --iters 100, with --measure for
 bk_cuda and bk_vk.
@@ -111,8 +113,9 @@ MARKER = ".timer_check"  # in <out-dir>/<backend>: the directory was made by thi
 DERIVED = "bf16_cases"  # in <out-dir>/tt: bk_tt's derived cases
 
 MEASURE_BACKENDS = ("cuda", "vk")  # take --measure: the runs are made in measurement mode (common/include/bk/driver.h)
-# The owner's figure: two runs whose core (SM) clocks differ by more than this fraction are not compared as equals;
-# every figure derived from such a pair is marked (core_difference). "comparable" certifies the memory clock only.
+# Decided by the repository owner: two runs whose core (SM) clocks differ by more than this fraction are not compared as
+# equals; every figure derived from such a pair is marked (core_difference). "comparable" certifies the memory clock
+# only.
 CORE_CLOCK_TOLERANCE = 0.05
 
 OP, VARIANT = "op00_saxpy", "naive"

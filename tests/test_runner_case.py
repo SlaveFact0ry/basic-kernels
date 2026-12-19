@@ -710,7 +710,8 @@ TIMING_FAILURES = {
     "measure-off-with-processes": (KERNEL, "cuda", "write_timing(**{**CUDA, 'measure': False, 'comparable': False, "
                                                    "'power_state': {**OFF, 'processes_before': DESKTOP}})",
                                    '"measure" is false, but "power_state" records processes on the card'),
-    # the owner's rule: anything besides Xorg and gnome-shell as graphics makes a measured run not comparable
+    # decided by the repository owner: anything besides Xorg and gnome-shell as graphics makes a measured run not
+    # comparable
     "foreign-process-without-a-reason": (KERNEL, "cuda", "write_timing(**power(processes_after=[*DESKTOP, "
                                                          "RUSTDESK]))",
                                          'has no "processes_reason", but processes outside the baseline'),
@@ -793,7 +794,7 @@ def test_the_harness_ratio_is_the_runners(conftest_module):
 
 def test_the_harness_process_baseline_is_the_runners(conftest_module):
     """The harness recomputes "processes_reason" and "comparable" with PROCESS_BASELINE, the runners'
-    kBaselineProcesses (common/include/bk/power_state.h): one list, the owner's."""
+    kBaselineProcesses (common/include/bk/power_state.h): one list, decided by the repository owner."""
     header = (Path(__file__).resolve().parent.parent / "common" / "include" / "bk" / "power_state.h").read_text()
     (names,) = re.findall(r"inline constexpr std::array<std::string_view, \d+> kBaselineProcesses\{([^}]*)\};", header)
     assert tuple(re.findall(r'"([^"]*)"', names)) == conftest_module.PROCESS_BASELINE == ("Xorg", "gnome-shell")

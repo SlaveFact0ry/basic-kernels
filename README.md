@@ -166,11 +166,16 @@ uv run python scripts/with_device.py cuda,vk,tt -- uv run pytest     # the defau
 uv run python scripts/with_device.py vk --wait 30 -- uv run python scripts/timer_check.py vk
 ```
 
-`--wait MINUTES` checks again every 30 s (`--poll`) until the devices are free or the time has passed. For these runs
-the RTX 3090 is free when the only processes on it are the desktop's, the display family `Xorg`, `gnome-shell` and
-`rustdesk` (graphics or compute; matched on the executable's name), and the p150a when its chip lock is free and no
-handle or extra hugepage is in use (below). A test session also checks once, just before its first runner starts,
-and stops (exit 2) when a device is not available; `scripts/timer_check.py` checks before each of its runs.
+The command goes after `--`. Never put the wrapper in a pipeline or before `&&`: `with_device.py … | head && cmd` and
+`with_device.py … && cmd` run `cmd` whatever the check said (a pipeline's status is its last program's, and `cmd`
+outside the wrapper is not the wrapper's to stop). `--wait MINUTES` checks again every 30 s (`--poll`) until the
+devices are free or the time has passed. For these runs the RTX 3090 is free when the only processes on it are the
+desktop's, the display family `Xorg`, `gnome-shell` and `rustdesk` (graphics or compute; matched on the executable's
+name), and the p150a when its chip lock is free and no handle or extra hugepage is in use (below). Two limits: a
+command that opens a backend not named is not checked for it, and the wrapper holds no lock, so two invocations
+started together can both pass (the check is of that moment). A test session also checks once, just before its first
+runner starts, and stops (exit 2) when a device is not available; `scripts/timer_check.py` checks again before each
+of its runs, minutes apart, and is itself started through the wrapper like every device command.
 
 ## CPU-only checks
 
