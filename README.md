@@ -119,8 +119,11 @@ B = 100); with `Flat` it is the matrix (B·720, 24) padded to 32 columns, so a t
 planes share tiles (2250 tiles). A padding value matters where a kernel reads the padding: a row maximum over
 op02_softmax_ce's x (B, 10) reads 22 padding columns per row, which must be `-inf`, not 0, for rows of negative
 logits. A registration that breaks these rules stops the runner at start-up (exit 1, one line per registration);
-what needs a case (a tensor the case lacks, a format that does not fit its dtype, a padding name that is not an input)
-ends a run before the device.
+what needs a case (a tensor the case lacks, a format that does not fit its dtype, a padding name that is not an input,
+a precision the case's formats contradict) ends a run before the device. A `Float32` tensor is computed in float32 only
+when the compute kernel's `ComputeConfig` has `fp32_dest_acc_en = true` and `UnpackToDestFp32` in `unpack_to_dest_mode`
+for its circular buffer; without them its operands lose significand bits (`backends/tt/op.h`, "A Float32 tensor
+computed in float32").
 
 A timed run of `bk_cuda` or `bk_vk` records the card's state in `timing.json` (`power_state`, read through NVML,
 which the driver provides; `common/include/bk/power_state.h`): the pstate and the memory and SM clocks of the sample

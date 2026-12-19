@@ -4,10 +4,12 @@
 // in place of the per-op files (bk_tt_iteration_checks, loaded by its launcher); its kernels are in checks/device/
 // (OpCtx::kernel_path). None of them is a kernel of a human's op (CONTEXT §1.1): where one must give a right output of
 // op01_relu_fwd it copies x into out (or its absolute value), which is that op's result only on the cases the tests
-// write for it, whose x has no negative element; the ones that compute op00_saxpy compute the harness's own op.
+// write for it, whose x has no negative element; the ones that compute op00_saxpy compute the harness's own op. The
+// float32 path variants (fp32_*, at the end; tests/test_tt_device.py) are registered on op00_saxpy for its tensors
+// and param only: they compute y = x, x + y, x * y or x * a through the SFPU, in three register setups.
 //
-// Every variant is one or more programs of one data movement kernel, device/probe.cpp, on core (0, 0), which runs the
-// operations its arguments list (a copy, a fill, a store at a page and position, the soft float32 arithmetic of
+// Every other variant is one or more programs of one data movement kernel, device/probe.cpp, on core (0, 0), which runs
+// the operations its arguments list (a copy, a fill, a store at a page and position, the soft float32 arithmetic of
 // op00_saxpy, a spin on the device's wall clock). A page is a 32x32 tile; a page index below 0 wraps around (uint32),
 // as the address generators' does, and lands in the guard pages before the first tile (backends/tt/buffer.h). Every
 // tensor is Float32 (Int32 for the labels): no derived case is needed. Variants that act in some launches only count
@@ -342,6 +344,64 @@ Status neighbor(OpCtx& c) {
   return Status::Ok;
 }
 
+// --- The float32 path through the SFPU (tests/test_tt_device.py) -----------------------------------------------------
+
+// y = x (unpacked and packed, or also through the SFPU), x + y, x * y or x * a (device/fp32_sfpu.cpp) on Float32 tiles,
+// through one Tensix core: x and y unpacked into the destination registers, one SFPU operation, the result packed. The
+// circular buffers, processors and NoCs are those of backends/tt/host/op00_saxpy_naive.cpp. How the registers are set
+// up:
+//   kUnpackToDest: fp32_dest_acc_en, and x's and y's circular buffers unpacked straight into the destination registers
+//                  (UnpackToDestMode::UnpackToDestFp32)
+//   kDest32:       fp32_dest_acc_en, the unpacker's default (through its source registers)
+//   kDest16:       every default (fp32_dest_acc_en false), what a kernel author gets without asking
+enum class Fp32Op { kCopy, kSfpuCopy, kAdd, kMul, kMulScalar };
+enum class Fp32Registers { kUnpackToDest, kDest32, kDest16 };
+
+template <Fp32Op op, Fp32Registers registers>
+Status fp32_path(OpCtx& c) {
+  const Tensor& x = c.in("x");
+  const Tensor& y = c.out("y");  // in place
+  const CoreCoord core{0, 0};
+  const uint32_t n_tiles = x.num_tiles(), tile = x.tile_bytes();
+  Program program = CreateProgram();
+  for (const tt::CBIndex cb : {tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_16}) {
+    CreateCircularBuffer(program, core,
+                         CircularBufferConfig(2 * tile, {{cb, tt::DataFormat::Float32}}).set_page_size(cb, tile));
+  }
+  std::vector<uint32_t> read_args, write_args;
+  TensorAccessorArgs(x.buffer()).append_to(read_args);
+  TensorAccessorArgs(y.buffer()).append_to(read_args);
+  TensorAccessorArgs(y.buffer()).append_to(write_args);
+  const DataMovementConfig reader{
+      .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = read_args};
+  const DataMovementConfig writer{
+      .processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = write_args};
+  const KernelHandle read = CreateKernel(program, c.kernel_path("fp32_read.cpp"), core, reader);
+  const KernelHandle write = CreateKernel(program, c.kernel_path("fp32_write.cpp"), core, writer);
+  // What a host file writes for Float32 inputs computed in float32 (backends/tt/op.h quotes these lines): one mode per
+  // circular buffer, UnpackToDestFp32 for each Float32 input's (here x's and y's), and fp32_dest_acc_en.
+  std::vector<tt::tt_metal::UnpackToDestMode> unpack(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+  if (registers == Fp32Registers::kUnpackToDest) {
+    unpack[tt::CBIndex::c_0] = unpack[tt::CBIndex::c_1] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+  }
+  ComputeConfig config{.math_fidelity = c.math_fidelity(), .fp32_dest_acc_en = true, .unpack_to_dest_mode = unpack};
+  if (registers == Fp32Registers::kDest16) {
+    config = ComputeConfig{.math_fidelity = c.math_fidelity()};  // the other fields at their defaults
+  }
+  config.defines = {{op == Fp32Op::kCopy       ? "BK_FP32_COPY"
+                     : op == Fp32Op::kSfpuCopy ? "BK_FP32_SFPU_COPY"
+                     : op == Fp32Op::kAdd      ? "BK_FP32_ADD"
+                     : op == Fp32Op::kMul      ? "BK_FP32_MUL"
+                                               : "BK_FP32_MUL_SCALAR",
+                     "1"}};
+  const KernelHandle compute = CreateKernel(program, c.kernel_path("fp32_sfpu.cpp"), core, config);
+  SetRuntimeArgs(program, read, core, {x.address(), y.address(), n_tiles});
+  SetRuntimeArgs(program, write, core, {y.address(), n_tiles});
+  SetRuntimeArgs(program, compute, core, {n_tiles, bits(c.param_f32("a"))});
+  c.add_program(std::move(program));
+  return Status::Ok;
+}
+
 }  // namespace
 
 #define BK_CHECK(op, variant, build, det, ...) \
@@ -399,3 +459,19 @@ BK_CHECK(op01_relu_fwd, neighbor_last_two, neighbor, true);
 BK_CHECK(op01_relu_fwd, neighbor_last_two_padded, neighbor, true, .padding = {{"x", 7.0}});
 BK_CHECK(op01_relu_fwd, neighbor_flat, neighbor, true, .view = bk::tt::View::Flat);
 BK_CHECK(op01_relu_fwd, neighbor_flat_padded, neighbor, true, .view = bk::tt::View::Flat, .padding = {{"x", 7.0}});
+BK_CHECK(op00_saxpy, fp32_copy_unpack_to_dest, (fp32_path<Fp32Op::kCopy, Fp32Registers::kUnpackToDest>), true);
+BK_CHECK(op00_saxpy, fp32_copy_dest32, (fp32_path<Fp32Op::kCopy, Fp32Registers::kDest32>), true);
+BK_CHECK(op00_saxpy, fp32_copy_dest16, (fp32_path<Fp32Op::kCopy, Fp32Registers::kDest16>), true);
+BK_CHECK(op00_saxpy, fp32_sfpu_copy_unpack_to_dest, (fp32_path<Fp32Op::kSfpuCopy, Fp32Registers::kUnpackToDest>), true);
+BK_CHECK(op00_saxpy, fp32_sfpu_copy_dest32, (fp32_path<Fp32Op::kSfpuCopy, Fp32Registers::kDest32>), true);
+BK_CHECK(op00_saxpy, fp32_sfpu_copy_dest16, (fp32_path<Fp32Op::kSfpuCopy, Fp32Registers::kDest16>), true);
+BK_CHECK(op00_saxpy, fp32_add_unpack_to_dest, (fp32_path<Fp32Op::kAdd, Fp32Registers::kUnpackToDest>), true);
+BK_CHECK(op00_saxpy, fp32_add_dest32, (fp32_path<Fp32Op::kAdd, Fp32Registers::kDest32>), true);
+BK_CHECK(op00_saxpy, fp32_add_dest16, (fp32_path<Fp32Op::kAdd, Fp32Registers::kDest16>), true);
+BK_CHECK(op00_saxpy, fp32_mul_unpack_to_dest, (fp32_path<Fp32Op::kMul, Fp32Registers::kUnpackToDest>), true);
+BK_CHECK(op00_saxpy, fp32_mul_dest32, (fp32_path<Fp32Op::kMul, Fp32Registers::kDest32>), true);
+BK_CHECK(op00_saxpy, fp32_mul_dest16, (fp32_path<Fp32Op::kMul, Fp32Registers::kDest16>), true);
+BK_CHECK(op00_saxpy, fp32_mul_scalar_unpack_to_dest, (fp32_path<Fp32Op::kMulScalar, Fp32Registers::kUnpackToDest>),
+         true);
+BK_CHECK(op00_saxpy, fp32_mul_scalar_dest32, (fp32_path<Fp32Op::kMulScalar, Fp32Registers::kDest32>), true);
+BK_CHECK(op00_saxpy, fp32_mul_scalar_dest16, (fp32_path<Fp32Op::kMulScalar, Fp32Registers::kDest16>), true);

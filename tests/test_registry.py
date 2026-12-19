@@ -313,6 +313,9 @@ CASE_MISFITS = {
     "pads_an_output": ".padding names dx, not an input in case model_b100",
     "x_padding_not_bf16": ".padding of x, 257, is not exact in Float16_b, its format in case model_b100",
     "label_padding_not_int32": ".padding of t, 0.5, is not exact in Int32, its format in case model_b100",
+    "precision_bf16_none_bf16": '.precision is "bf16", not "fp32": no tensor is Float16_b in case model_b100 (.formats '
+                                'gives every float32 tensor Float32)',
+    "precision_fp32_dx_bf16": '.precision is "fp32", not "bf16": tensor dx is Float16_b in case model_b100',
 }
 
 

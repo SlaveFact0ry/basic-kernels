@@ -118,7 +118,12 @@ struct TensorPadding {
 // What a TT kernel variant registers (BK_REGISTER_TT), field by field in this order; the designated initializers name
 // the fields they set and the others keep their defaults.
 //
-//   .precision      required: the precision of its tolerance key, e.g. "bf16" (letters, digits and _)
+//   .precision      required: what `list` shows in its precision column: "bf16" when any tensor of the variant is
+//                   Float16_b (.format or .formats), "fp32" otherwise; the harness fails the variant's tests when it
+//                   is another, and bk_tt refuses it (below). It is not the key of the outputs' tolerances: the
+//                   harness judges each output with the table of its own format (Float32: ("tt", "fp32", "det");
+//                   Float16_b: ("tt", "bf16", "det")), the inputs rounded as registered and the reference recomputed
+//                   from them.
 //   .deterministic  required: false when the order of additions can change between runs. There is no tolerance
 //                   key for a nondeterministic TT variant yet: one registered false is listed `nondet`, and the
 //                   tests then fail it for want of its key, until the key is decided.
@@ -146,12 +151,36 @@ struct TensorPadding {
 //                   .padding = {{"x", -INFINITY}}.
 //
 // A registration is checked when the runner starts (exit 1, one line per registration, every command): .precision,
-// .deterministic, .math_fidelity, .format missing or of a value not listed above; a .formats or .padding tensor name
-// that is not letters, digits and _, or given twice; a NaN padding value; a padding value that is not exact in the
-// format .formats gives its tensor, or, for a tensor without its own, neither in .format nor in Int32. What needs a
-// case is checked when a run has read it, before the device is opened (exit 1): a .formats or .padding name that is
-// not a tensor of the case, a .padding name that is not an input, a format that does not fit the tensor's dtype, and
-// a padding value that is not exact in its tensor's format.
+// .deterministic, .math_fidelity, .format missing or of a value not listed above; a .precision that the formats
+// contradict where they decide it without a case ("bf16" when .formats gives a tensor Float16_b, or .format is
+// Float16_b and .formats gives none Float32; "fp32" when .format is Float32 and .formats gives none Float16_b; "bf16"
+// or "fp32" otherwise); a .formats or .padding tensor name that is not letters, digits and _, or given twice; a NaN
+// padding value; a padding value that is not exact in the format .formats gives its tensor, or, for a tensor without
+// its own, neither in .format nor in Int32. What needs a case is checked when a run has read it, before the device is
+// opened (exit 1): a .formats or .padding name that is not a tensor of the case, a .padding name that is not an input,
+// a format that does not fit the tensor's dtype, a .precision that the formats of the case's tensors contradict (with
+// .format Float16_b, "fp32" exactly when .formats gives every float32 tensor of the case Float32), and a padding value
+// that is not exact in its tensor's format.
+//
+// A Float32 tensor computed in float32. A compute kernel reads an input's tiles through the unpacker. With every
+// default (ComputeConfig's fp32_dest_acc_en false) it computes in bfloat16: each operand of a Float32 tile truncated to
+// 7 significand bits, each result cut to bfloat16 in 16-bit destination registers. fp32_dest_acc_en = true makes the
+// destination registers float32, but an input still passes the unpacker's source registers as TF32 and loses the low
+// 13 bits of its significand (truncated): 10 are left. Its 24 bits reach the SFPU only when the input's circular buffer
+// is also unpacked straight into the destination registers, UnpackToDestFp32 for each Float32 input's circular buffer;
+// the host file's lines, as the check variants (checks/iteration_variants.cpp, fp32_path) write them for x and y:
+//
+//   std::vector<tt::tt_metal::UnpackToDestMode> unpack(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+//   unpack[tt::CBIndex::c_0] = unpack[tt::CBIndex::c_1] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+//   ComputeConfig config{.math_fidelity = c.math_fidelity(), .fp32_dest_acc_en = true, .unpack_to_dest_mode = unpack};
+//
+// With both, a tile copied (copy_tile, pack_tile) keeps every bit pattern, and the SFPU's add_binary_tile,
+// mul_binary_tile and mul_unary_tile give IEEE binary32 results rounded to nearest even on normal numbers, with three
+// departures: subnormal operands are read as zero and subnormal results become zero; a product that is zero is +0
+// whatever the signs; a NaN result is 0x7fc00000. Observed with firmware bundle 19.11.0 and KMD 2.9.0 at the pinned
+// TT-Metalium (tests/test_tt_device.py, the float32 path tests, pin it). The FPU's operations (add_tiles,
+// matmul_tiles, ...) read their operands from the source registers, which hold TF32 at most (the pinned LLK's
+// cunpack_common.h; not measured here).
 struct VariantInfo {
   std::string_view precision;
   std::optional<bool> deterministic;

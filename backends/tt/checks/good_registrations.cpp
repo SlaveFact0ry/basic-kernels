@@ -23,7 +23,7 @@ BK_REGISTER_TT(op01_relu_fwd, flat_neg_inf, build,
 
 // Tensors of their own formats, the labels Int32 among them, and their padding values.
 BK_REGISTER_TT(op02_softmax_ce, labels, build,
-               {.precision = "fp32",
+               {.precision = "bf16",
                 .deterministic = true,
                 .math_fidelity = Fidelity::LoFi,
                 .format = DataFormat::Float32,
@@ -47,8 +47,8 @@ BK_REGISTER_TT(
     {.precision = "fp32", .deterministic = false, .math_fidelity = Fidelity::HiFi3, .format = DataFormat::Float32});
 
 // Registrations that op02_softmax_ce's cases do not fit: a name that is not a tensor of the case, a format that does
-// not fit a tensor's dtype (twice), a padding of an output, and padding values that are exact in some format but not
-// in the tensor's (x is Float16_b by .format, t is int32).
+// not fit a tensor's dtype (twice), a padding of an output, a precision that the case's formats contradict (twice),
+// and padding values that are exact in some format but not in the tensor's (x is Float16_b by .format, t is int32).
 BK_REGISTER_TT(op02_softmax_ce, not_a_tensor, build,
                {.precision = "fp32",
                 .deterministic = true,
@@ -79,6 +79,20 @@ BK_REGISTER_TT(op02_softmax_ce, x_padding_not_bf16, build,
                 .math_fidelity = Fidelity::HiFi4,
                 .format = DataFormat::Float16_b,
                 .padding = {{"x", 257.0}}});
+// The precision where only the case decides it (.format Float16_b, .formats giving tensors Float32): "bf16" while
+// every float32 tensor of the case is Float32, and "fp32" while dx is still Float16_b.
+BK_REGISTER_TT(op02_softmax_ce, precision_bf16_none_bf16, build,
+               {.precision = "bf16",
+                .deterministic = true,
+                .math_fidelity = Fidelity::HiFi4,
+                .format = DataFormat::Float16_b,
+                .formats = {{"x", DataFormat::Float32}, {"loss", DataFormat::Float32}, {"dx", DataFormat::Float32}}});
+BK_REGISTER_TT(op02_softmax_ce, precision_fp32_dx_bf16, build,
+               {.precision = "fp32",
+                .deterministic = true,
+                .math_fidelity = Fidelity::HiFi4,
+                .format = DataFormat::Float16_b,
+                .formats = {{"x", DataFormat::Float32}, {"loss", DataFormat::Float32}}});
 BK_REGISTER_TT(op02_softmax_ce, label_padding_not_int32, build,
                {.precision = "fp32",
                 .deterministic = true,

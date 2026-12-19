@@ -125,6 +125,9 @@ THE SOFTWARE.
   and `op00_saxpy_naive_write.cpp`, derived from that example's `kernels/dataflow/read_tiles.cpp` and
   `kernels/dataflow/write_tile.cpp`; `backends/tt/kernels/compute/op00_saxpy_naive.cpp`, derived from its
   `kernels/compute/tiles_add.cpp` and from `tt_metal/programming_examples/sfpu_eltwise_chain/kernels/compute/compute.cpp`.
+  `backends/tt/checks/device/fp32_read.cpp`, `fp32_write.cpp` and `fp32_sfpu.cpp`, kernels of the check runner,
+  derived from the same files: `read_tiles.cpp`, `write_tile.cpp`, and `tiles_add.cpp` with `sfpu_eltwise_chain`'s
+  `compute.cpp`.
   Each of these files keeps the originals' copyright and license lines (SPDX) and states in its header the sources,
   the commit and that it was modified, and how.
 - NOTICE: the repository's `NOTICE` file at that commit attributes the project as below; its other parts concern files

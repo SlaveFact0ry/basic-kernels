@@ -74,6 +74,28 @@ BK_REGISTER_TT(op03_bn_fwd, formats_bfp8, build,
                 .format = DataFormat::Float16_b,
                 .formats = {{"x", DataFormat::Bfp8_b}}});
 
+// A precision that the formats contradict (the precision `list` shows: "bf16" when any tensor is Float16_b, "fp32"
+// otherwise): every float32 tensor Float16_b by .format; none Float16_b; one Float16_b by .formats; and, where the case
+// decides between the two (.format Float16_b, .formats giving a tensor Float32), neither of them.
+BK_REGISTER_TT(
+    op03_bn_fwd, precision_fp32_all_bf16, build,
+    {.precision = "fp32", .deterministic = true, .math_fidelity = Fidelity::HiFi4, .format = DataFormat::Float16_b});
+BK_REGISTER_TT(
+    op03_bn_fwd, precision_bf16_all_fp32, build,
+    {.precision = "bf16", .deterministic = true, .math_fidelity = Fidelity::HiFi4, .format = DataFormat::Float32});
+BK_REGISTER_TT(op03_bn_fwd, precision_fp32_one_bf16, build,
+               {.precision = "fp32",
+                .deterministic = true,
+                .math_fidelity = Fidelity::HiFi4,
+                .format = DataFormat::Float32,
+                .formats = {{"x", DataFormat::Float16_b}}});
+BK_REGISTER_TT(op03_bn_fwd, precision_tf32, build,
+               {.precision = "tf32",
+                .deterministic = true,
+                .math_fidelity = Fidelity::HiFi4,
+                .format = DataFormat::Float16_b,
+                .formats = {{"x", DataFormat::Float32}}});
+
 // A tensor name that is not a name, and one given twice, in .formats and in .padding.
 BK_REGISTER_TT(op03_bn_bwd, formats_bad_name, build,
                {.precision = "fp32",
@@ -82,7 +104,7 @@ BK_REGISTER_TT(op03_bn_bwd, formats_bad_name, build,
                 .format = DataFormat::Float32,
                 .formats = {{"d-x", DataFormat::Float32}}});
 BK_REGISTER_TT(op03_bn_bwd, formats_twice, build,
-               {.precision = "fp32",
+               {.precision = "bf16",
                 .deterministic = true,
                 .math_fidelity = Fidelity::HiFi4,
                 .format = DataFormat::Float32,

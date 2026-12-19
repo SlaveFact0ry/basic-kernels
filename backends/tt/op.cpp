@@ -36,6 +36,39 @@ const DataFormat* own_format(const VariantInfo& info, std::string_view tensor) {
   return nullptr;
 }
 
+// The first tensor that .formats gives format, or nullptr.
+const TensorFormat* given(const VariantInfo& info, DataFormat format) {
+  const auto found = std::find_if(info.formats.begin(), info.formats.end(),
+                                  [format](const TensorFormat& entry) { return entry.format == format; });
+  return found == info.formats.end() ? nullptr : &*found;
+}
+
+constexpr std::string_view kPrecisionRule =
+    " (the precision `list` shows: \"bf16\" when any tensor of the variant is Float16_b, \"fp32\" otherwise)";
+
+// .precision against the formats, as far as they are known without a case (op.h, VariantInfo): "bf16" when .formats
+// gives a tensor Float16_b, or when .format is Float16_b and .formats gives none Float32 (every float32 tensor is then
+// Float16_b); "fp32" when .format is Float32 and .formats gives none Float16_b; otherwise one of the two, which the
+// case decides (case_problems). Empty when it fits, or when .precision or .format has a problem of its own.
+std::string precision_problem(const VariantInfo& info) {
+  if (!is_name(info.precision) || !info.format || !is_float_format(*info.format)) return "";
+  const std::string precision = "\"" + std::string(info.precision) + "\"";
+  std::string_view wanted;
+  std::string because;
+  if (const TensorFormat* bf16 = given(info, DataFormat::Float16_b)) {
+    wanted = "bf16", because = ".formats gives " + std::string(bf16->tensor) + " Float16_b";
+  } else if (*info.format == DataFormat::Float32) {
+    wanted = "fp32", because = "no tensor is Float16_b (.format Float32, and .formats gives none)";
+  } else if (given(info, DataFormat::Float32) == nullptr) {
+    wanted = "bf16", because = "every float32 tensor is Float16_b (.format Float16_b, and .formats gives none Float32)";
+  } else if (info.precision != "bf16" && info.precision != "fp32") {
+    return ".precision is " + precision + ", not \"bf16\" or \"fp32\"" + std::string(kPrecisionRule);
+  }
+  if (wanted.empty() || info.precision == wanted) return "";
+  return ".precision is " + precision + ", not \"" + std::string(wanted) + "\": " + because +
+         std::string(kPrecisionRule);
+}
+
 // The problems of the TT fields and of build that need no case (op.h, VariantInfo).
 std::vector<std::string> problems_of(Build build, const VariantInfo& info) {
   std::vector<std::string> problems;
@@ -67,6 +100,8 @@ std::vector<std::string> problems_of(Build build, const VariantInfo& info) {
                          ", not Float32 or Float16_b (a float32 tensor) or Int32 (an int32 tensor)");
     }
   }
+
+  if (const std::string problem = precision_problem(info); !problem.empty()) problems.push_back(problem);
 
   std::set<std::string_view> padded;
   for (const TensorPadding& entry : info.padding) {
@@ -182,6 +217,21 @@ std::vector<std::string> case_problems(const VariantInfo& info, const Case& case
           ".formats gives " + std::string(entry.tensor) + " the format " + format_name(entry.format) + ", but it is " +
           std::string(dtype_name(*dtype)) + in_case + " (" +
           (*dtype == Dtype::I32 ? "an int32 tensor is Int32)" : "a float32 tensor is Float32 or Float16_b)"));
+    }
+  }
+  // .precision against the formats of the case's tensors: what only a case decides (precision_problem has checked
+  // the rest), .format Float16_b with every float32 tensor of the case given Float32 by .formats.
+  if (info.format && is_float_format(*info.format) && is_name(info.precision)) {
+    const auto bf16 = std::find_if(tensors.begin(), tensors.end(), [&info](const auto& tensor) {
+      return tensor_format(info, tensor.first, tensor.second) == DataFormat::Float16_b;
+    });
+    const std::string_view wanted = bf16 != tensors.end() ? "bf16" : "fp32";
+    if (info.precision != wanted) {
+      const std::string because =
+          bf16 != tensors.end() ? "tensor " + std::string(bf16->first) + " is Float16_b" + in_case
+                                : "no tensor is Float16_b" + in_case + " (.formats gives every float32 tensor Float32)";
+      problems.push_back(".precision is \"" + std::string(info.precision) + "\", not \"" + std::string(wanted) +
+                         "\": " + because + std::string(kPrecisionRule));
     }
   }
   for (const TensorPadding& entry : info.padding) {
