@@ -177,6 +177,22 @@ started together can both pass (the check is of that moment). A test session als
 runner starts, and stops (exit 2) when a device is not available; `scripts/timer_check.py` checks again before each
 of its runs, minutes apart, and is itself started through the wrapper like every device command.
 
+## Analysis scripts
+
+`scripts/sass_dump.sh [--build-dir DIR] [NAME]` prints the machine code (SASS) of `bk_cuda`'s kernels with
+`cuobjdump -sass`, each from its `Function :` line, only those whose name contains `NAME` when it is given; it reads
+the program only and opens no device. `scripts/profile_cuda.sh` profiles one kernel run of `bk_cuda`
+(`--warmup 0 --iters 1`, every kernel the run launches) under Nsight Compute, a device command:
+
+```bash
+uv run python scripts/with_device.py cuda --wait 30 -- scripts/profile_cuda.sh op00_saxpy naive cases/op00_saxpy/n1x
+```
+
+It runs `ncu --clock-control none`: ncu's default, `base`, locks the GPU clocks while it profiles, and no clock or
+power setting is to be changed. The report, the run's output, ncu's log and its temporary files go to
+`out/profile_cuda/<op>/<variant>/<case>/`; the run's `timing.json` is taken under ncu's kernel replay and is not a
+time to compare.
+
 ## CPU-only checks
 
 ```bash
