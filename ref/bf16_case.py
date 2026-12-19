@@ -192,6 +192,15 @@ def tensor_dtypes(manifest):
     return dtypes
 
 
+def op_interface(op):
+    """The interface of op's cases as a manifest gives it, {op, case, inputs: {name: {dtype}}, expected: {name: {}}},
+    from ref/case_spec.py (every case of an op has the same tensors, CONTEXT §6): what tensor_formats needs of a case
+    when there is no case directory at hand."""
+    case = OPS[op].cases(1)[0]
+    return {"op": op, "case": case.name, "inputs": {name: {"dtype": spec.dtype} for name, spec in case.inputs.items()},
+            "expected": {name: {} for name in case.expected}}
+
+
 def tensor_formats(description, manifest):
     """{tensor: format} for every tensor of the manifest (tensor_dtypes), from a variant's description (module
     docstring, "Formats"); Bf16CaseError naming what does not fit."""

@@ -73,6 +73,28 @@ class Override:
 RESERVED_VARIANTS = ("stub", "passthrough", "passthrough_bf16", "zeros")
 VARIANT_NAME = re.compile(r"[A-Za-z0-9_]+")  # a name a runner's `list` can print (tests/conftest.py, NAME)
 
+# bk_tt judges each output of a variant with the table of the output's own registered device format (the owner's
+# decision): the precision of the tolerance key ("tt", precision, determinism) of an output in each format. A bk_tt
+# variant's precision column in `list` is a display value (bf16 when any of its tensors is Float16_b, fp32
+# otherwise: tt_listed_precision), not the key of its outputs (tests/conftest.py, judged_precisions).
+TT_PRECISION_OF_FORMAT = (("Float32", "fp32"), ("Float16_b", "bf16"))
+
+
+def tt_precision(device_format: str) -> str:
+    """The precision of the tolerance key of a bk_tt output registered in device_format (TT_PRECISION_OF_FORMAT);
+    KeyError naming it for any other format (no output is an int32 tensor)."""
+    found = dict(TT_PRECISION_OF_FORMAT).get(device_format)
+    if found is None:
+        raise KeyError(f"tests/tolerances.py: no bk_tt tolerance key for an output in device format "
+                       f"{device_format!r} (formats with one: {', '.join(name for name, _ in TT_PRECISION_OF_FORMAT)})")
+    return found
+
+
+def tt_listed_precision(formats) -> str:
+    """The precision a bk_tt variant lists (a display value): bf16 when any of its tensors' device formats (formats,
+    {tensor: format}) is Float16_b, fp32 otherwise."""
+    return "bf16" if "Float16_b" in dict(formats).values() else "fp32"
+
 
 # --- PROVISIONAL (CONTEXT §1.2): every value from here to "end PROVISIONAL" is provisional -----------------
 # FP32 is the table of float32 kernels, whatever their order of summation. Every value is the rule's
@@ -210,12 +232,15 @@ FP32: dict[tuple[str, str], Tol] = {
     ("int_bias_add", "out"): EQUAL,
 }
 
-# TT_FP32 is the table of bk_tt's float32 kernels (precision fp32): FP32's values, copied into a dict of its own (the
-# owner's decision: the Tenstorrent backend has tables of its own, so no TT key names the FP32 object; tables() keeps
-# it apart, and the negative and candidate tests run under it by itself). Its basis is FP32's: the same rule and the
-# same measurements (the block's command above), and FP32's known weaknesses above apply to it as they are. It fits a
-# TT kernel that keeps Float32 throughout, and only that: one that computes on the SFPU from operands unpacked to the
-# destination registers in float32 (UnpackToDestFp32) and accumulates in float32 (fp32_dest_acc_en). At the pinned
+# TT_FP32 is the table of bk_tt's Float32 outputs: every output a bk_tt variant registers Float32 is judged with it
+# (key ("tt", "fp32", "det"); tt_precision: per output, whatever the variant's other tensors and the precision it
+# lists), against the reference recomputed from its inputs as registered (its Float16_b inputs rounded). FP32's
+# values, copied into a dict of its own (the owner's decision: the Tenstorrent backend has tables of its own, so no TT
+# key names the FP32 object; tables() keeps it apart, and the negative and candidate tests run under it by itself).
+# Its basis is FP32's: the same rule and the same measurements (the block's command above), and FP32's known
+# weaknesses above apply to it as they are. It fits an output that a TT kernel computes in Float32 throughout, and
+# only that: on the SFPU from operands unpacked to the destination registers in float32 (UnpackToDestFp32),
+# accumulating in float32 (fp32_dest_acc_en). At the pinned
 # tt-metal commit the FPU reads its operands at about 19 bits (TF32, 10 bits of significand:
 # tt_metal/api/tt-metalium/experimental/metal2_host_api/compute_hardware_config.hpp), and a compute kernel's default
 # configuration is HiFi4 with fp32_dest_acc_en false, accumulation in 16-bit destination registers
@@ -228,7 +253,8 @@ FP32: dict[tuple[str, str], Tol] = {
 # Reproduce: FP32's (the block's command above); tests/test_tolerances.py asserts TT_FP32 == FP32.
 TT_FP32: dict[tuple[str, str], Tol] = dict(FP32)
 
-# TT_BF16 is the table of bk_tt's kernels with bfloat16 tensors (Float16_b; precision bf16).
+# TT_BF16 is the table of bk_tt's Float16_b (bfloat16) outputs: every output a bk_tt variant registers Float16_b is
+# judged with it (key ("tt", "bf16", "det"); tt_precision: per output).
 # uncalibrated: numpy model omits math fidelity and SFPU approximations
 # Every value is FP32's rule (tests/fp32_candidates.py, "Tolerances": the must-pass computations alone; s, r0, a0;
 # rtol = ceil2(3 r0), atol = ceil2(3 a0); EQUAL where every result equals the fp32 file) applied to the Tenstorrent
@@ -252,9 +278,13 @@ TT_FP32: dict[tuple[str, str], Tol] = dict(FP32)
 #    uses any of them can fail these values; a kernel with the default bfloat16 accumulation of a long sum (a GEMM
 #    with K = B * 576, the bias gradient over B * 576 rows) can fail them by far.
 # 2. Wrong computations exist that stay within these limits: a change below one bfloat16 rounding of the output
-#    passes. Adam's p is the named example: its update (about 3e-4) is smaller than the bfloat16 spacing of a p near
-#    1 (2**-7), so near there "no update" cannot be told from the update. The candidate tests list every must-fail
-#    computation these values do not catch, each with its ratio (tests/test_tolerances.py, UNCAUGHT: strict xfail).
+#    passes. Adam's p in Float16_b is the named example: its update (about 3e-4) is smaller than the bfloat16 spacing
+#    of a p near 1 (2**-7), so near there "no update" cannot be told from the update. The owner keeps the TT Adam's
+#    p, m and v in Float32 (judged with TT_FP32, which catches every must-fail Adam computation, with g in Float16_b
+#    or Float32), so this example is the all-Float16_b worst case, not the registered one. The candidate tests list
+#    every must-fail computation these values do not catch in that worst case, each with its ratio
+#    (tests/test_tolerances.py, UNCAUGHT: strict xfail); the test summary lists, for every bk_tt kernel a session
+#    judged, what the limits of its own registered formats do not catch (tests/conftest.py).
 # 3. The model rounds each output to bfloat16 to nearest with ties to even (ref/bf16_case.py's round_to_bf16); the
 #    device's packer was observed to round to nearest with ties away from zero (op00_saxpy naive, float32 destination
 #    registers, firmware bundle 19.11.0, KMD 2.9.0; tests/test_tt_device.py pins it). The two differ at exact ties
@@ -373,11 +403,11 @@ PROVISIONAL: dict[tuple[str, str, str], dict[tuple[str, str], Tol]] = {
     # judged by this table, through the minimum and maximum over its launches that the runner writes
     # (tests/conftest.py).
     ("vk", "fp32", "nondet"): FP32,
-    # bk_tt's deterministic float32 kernels (and the zeros check of its skeleton kinds, registered fp32): TT_FP32, a
-    # table of its own with FP32's values (its comment above).
+    # The Float32 outputs of bk_tt's deterministic variants (also the zeros check of its skeleton kinds, whose tensors
+    # are Float32): TT_FP32, a table of its own with FP32's values (its comment above).
     ("tt", "fp32", "det"): TT_FP32,
-    # bk_tt's deterministic kernels with bfloat16 tensors (registered precision bf16): TT_BF16 (its comment above),
-    # judged against the derived case's recomputed reference (ref/bf16_case.py). bk_tt has no nondet key: the owner
+    # The Float16_b outputs of bk_tt's deterministic variants: TT_BF16 (its comment above), judged against the derived
+    # case's recomputed reference (ref/bf16_case.py). bk_tt has no nondet key: the owner
     # has not decided one, so a TT kernel registered .deterministic = false has no table and its test fails until
     # it is decided.
     ("tt", "bf16", "det"): TT_BF16,

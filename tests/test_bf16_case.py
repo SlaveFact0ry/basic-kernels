@@ -736,8 +736,9 @@ def test_a_kernel_on_the_original_inputs_fails_on_dx(conftest_module, harness, t
     found = _discovered(conftest_module, _tt_runner(tmp_path))
     result, message = _outcome(_judge(harness, tmp_path), _parameter(conftest_module, found, "original"))
     assert result == "failed"
-    assert "dx: compare() under Tol(ref='fp32', bound=isclose(rtol=0.0075, atol=2.4e-05)) against the reference " \
-           "recomputed from the inputs rounded to bfloat16" in message
+    assert "dx: compare() under Tol(ref='fp32', bound=isclose(rtol=0.0075, atol=2.4e-05)) (output dx registered " \
+           "Float16_b: key (tt, bf16, det)) against the reference recomputed from the inputs rounded to bfloat16" \
+           in message
 
 
 def test_the_runner_is_given_only_values_exact_in_bfloat16(conftest_module, harness, tmp_path):

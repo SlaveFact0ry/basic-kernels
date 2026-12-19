@@ -114,6 +114,17 @@ once (bf16_outputs). The tags are FP32's; a must-fail computation that the bfloa
 --seed 0 --seed 1 --seed 2 --seed 3 --seed 4` (3 to 4 minutes) derives tests/tolerances.py's TT_BF16 at its key
 (TT_BF16_KEY), and its output is tests/tt_bf16_candidates_tolerances.md exactly. The model leaves out the math
 fidelity, the SFPU's approximations, 16-bit accumulation and TF32 operands (tests/tolerances.py, TT_BF16).
+
+Registered formats (--formats; judge_case's formats, registered_uncaught). bk_tt judges each output of a variant with
+the table of the output's own registered format (tests/tolerances.py, tt_precision: Float32 under tt/fp32/det,
+Float16_b under tt/bf16/det), so what a variant's limits do not catch depends on its formats: in this model only its
+Float16_b inputs are rounded to bfloat16 (the reference recomputed from them, as the harness's derived case does),
+only its Float16_b outputs are rounded once, and each output is judged under its format's limit (format_tables, the
+variant's overrides included). With every tensor Float16_b it is the model above, and gives its list of uncaught
+must-fail computations exactly. `python -m tests.fp32_candidates --formats <format> [--formats <tensor>=<format> ...]
+--op <op> --seed 0 ... --seed 4` prints, per op, every must-fail computation's instances caught and ratios per output,
+and the ones not caught (verdicts_only: the must-fail computations alone, without the rule's measures); the test
+summary prints the same list for every bk_tt kernel a session judged (tests/conftest.py, _tt_uncaught_section).
 """
 
 import argparse
@@ -128,7 +139,8 @@ import numpy as np
 from threadpoolctl import threadpool_limits
 
 from ref import fp32_bounds
-from ref.bf16_case import reference_outputs, round_inputs, round_to_bf16
+from ref.bf16_case import (BFLOAT16, Bf16CaseError, op_interface, reference_outputs, round_inputs, round_to_bf16,
+                           tensor_formats)
 from ref.case_spec import OPS
 from ref.dump import BATCH_SUFFIX, DISPATCHED, _as_float64, draw_inputs, run_reference
 from ref.dump import environment as dump_environment
@@ -1190,22 +1202,26 @@ def bf16_inputs(inputs):
     return round_inputs(inputs, [name for name, array in inputs.items() if array.dtype == F32])
 
 
-def bf16_outputs(outputs):
+def bf16_outputs(outputs, names=None):
     """The outputs of the Tenstorrent bfloat16 model: each finite element rounded to bfloat16 once (round_to_bf16);
-    a NaN or an infinity stays as it is (compare() fails a result that has one, whatever its value)."""
+    a NaN or an infinity stays as it is (compare() fails a result that has one, whatever its value). names: the
+    outputs rounded (default every one); the others as they are."""
     rounded = {}
     for name, array in outputs.items():
-        finite = np.isfinite(array)
-        array = array.copy()
-        array[finite] = round_to_bf16(array[finite])
+        if names is None or name in names:
+            finite = np.isfinite(array)
+            array = array.copy()
+            array[finite] = round_to_bf16(array[finite])
         rounded[name] = array
     return rounded
 
 
-def judge(op, case, seed, inputs, refs, table, bf16=False):
+def judge(op, case, seed, inputs, refs, table, bf16=False, verdicts_only=False):
     """[Judged] for every candidate of op on case, from its inputs and {output: Refs}; table: {(op, output): Tol}.
-    bf16: the Tenstorrent bfloat16 model, each output rounded to bfloat16 once (bf16_outputs; inputs and refs are
-    the model's: bf16_inputs, and the reference recomputed from them)."""
+    bf16: the Tenstorrent bfloat16 model, each output rounded to bfloat16 once (True; bf16_outputs; inputs and refs
+    are the model's: bf16_inputs, and the reference recomputed from them), or a collection of the output names rounded
+    once (a format model: judge_case's formats); False: none. verdicts_only: only the computations tagged must fail
+    in the case's label, each output's ratio and verdict alone (s, max_d, abs_e and points not computed: NaN, None)."""
     ref = judged_against(op)
     label = label_of(case.name)
     judged = []
@@ -1214,16 +1230,24 @@ def judge(op, case, seed, inputs, refs, table, bf16=False):
             expectation = candidate.role
         else:
             expectation = "must fail" if candidate.must_fail(label) else "not detectable"
+        if verdicts_only and expectation != "must fail":
+            continue
         with np.errstate(all="ignore"):
             outputs = run(op, candidate, case, inputs)
-        if bf16:
+        if bf16 is True:
             outputs = bf16_outputs(outputs)
+        elif bf16:
+            outputs = bf16_outputs(outputs, set(bf16))
         one = Judged(op, case.name, seed, candidate, expectation)
         for name, result in outputs.items():
+            tol = table.get((op, name))
+            if verdicts_only:
+                ratio, ok = ratio_at(result, refs[name], tol) if tol is not None else (math.nan, None)
+                one.outputs[name] = OutputJudged(math.nan, (math.nan, math.nan), (math.nan, math.nan), None, ratio, ok)
+                continue
             e = getattr(refs[name], ref).astype(np.float64)
             finite = bool(np.isfinite(result).all())
             nonzero = np.abs(e[e != 0])
-            tol = table.get((op, name))
             ratio, ok = ratio_at(result, refs[name], tol) if tol is not None else (math.nan, None)
             one.outputs[name] = OutputJudged(
                 s=elementwise(result, e),
@@ -1236,13 +1260,21 @@ def judge(op, case, seed, inputs, refs, table, bf16=False):
     return judged
 
 
-def judge_case(op, case, seed, table, bf16=False):
+def judge_case(op, case, seed, table, bf16=False, formats=None, verdicts_only=False):
     """judge() on the case's inputs as ref/dump.py draws them at seed and both runs of the reference (the dumped
     files at this seed), BLAS on one thread. bf16: the Tenstorrent bfloat16 model instead (module docstring): the
     drawn inputs rounded (bf16_inputs) and both runs of the reference recomputed from them by ref/bf16_case.py's
-    reference_outputs, the function of the harness's derived cases."""
+    reference_outputs, the function of the harness's derived cases. formats ({tensor: device format}, every tensor
+    of the op): the model of a bk_tt variant with those registered formats (module docstring, "Registered
+    formats"): only the Float16_b inputs rounded, the reference recomputed from them, only the Float16_b outputs
+    rounded once; table then gives each output the Tol of its own format (format_tables)."""
     with threadpool_limits(limits=1, user_api="blas"):
         inputs = draw_inputs(seed, op, case)
+        if formats is not None:
+            inputs = round_inputs(inputs, [name for name in case.inputs if formats[name] == BFLOAT16])
+            refs = {name: Refs(fp32, fp64) for name, (fp64, fp32) in reference_outputs(op, case, inputs).items()}
+            rounded = tuple(name for name in case.expected if formats[name] == BFLOAT16)
+            return judge(op, case, seed, inputs, refs, table, bf16=rounded or False, verdicts_only=verdicts_only)
         if bf16:
             inputs = bf16_inputs(inputs)
             refs = {name: Refs(fp32, fp64) for name, (fp64, fp32) in reference_outputs(op, case, inputs).items()}
@@ -1252,9 +1284,10 @@ def judge_case(op, case, seed, table, bf16=False):
         return judge(op, case, seed, inputs, {name: Refs(fp32[name], fp64[name]) for name in case.expected}, table)
 
 
-def judge_all(ops, batches, seeds, table, bf16=False):
+def judge_all(ops, batches, seeds, table, bf16=False, formats=None, verdicts_only=False):
     """[Judged] for every case of ops at the batch sizes and seeds (cases without _b<B> once per seed); bf16: the
-    Tenstorrent bfloat16 model (judge_case)."""
+    Tenstorrent bfloat16 model, formats: a registered-format model, verdicts_only: must-fail verdicts alone
+    (judge_case, judge)."""
     results = []
     for seed in seeds:
         for op in ops:
@@ -1263,8 +1296,97 @@ def judge_all(ops, batches, seeds, table, bf16=False):
                 for case in OPS[op].cases(batch):
                     if case.name not in seen:
                         seen.add(case.name)
-                        results.extend(judge_case(op, case, seed, table, bf16))
+                        results.extend(judge_case(op, case, seed, table, bf16, formats, verdicts_only))
     return results
+
+
+# ---------------------------------------------------------------------------------------------------
+# Registered formats: what a bk_tt variant's limits do not catch.
+
+
+def op_formats(op, description):
+    """{tensor: device format} of every tensor of op for a bk_tt variant's `describe` entry ({key: value}): its
+    format and format.<tensor> keys, an int32 tensor Int32 (ref/bf16_case.py, tensor_formats)."""
+    return tensor_formats(dict(description), op_interface(op))
+
+
+def format_tables(op, formats, variant=None, determinism="det"):
+    """{(op, output): Tol}: each output's limit for a bk_tt variant with those formats, from the table of the output's
+    own format (tests/tolerances.py, tt_precision; the variant's override where it has one: lookup); KeyError where
+    a key or entry is missing."""
+    return {(op, name): tolerances.lookup("tt", tolerances.tt_precision(formats[name]), determinism, op, name,
+                                          variant=variant)
+            for name in op_interface(op)["expected"]}
+
+
+@dataclass(frozen=True)
+class Uncaught:
+    """A must-fail computation that a variant's limits do not catch in a case label: at the instance not caught with
+    the largest ratio, the output of that ratio (closest to its limit), its format and key, and the ratio; and how many
+    of its instances (cases of the label, seeds) are not caught."""
+
+    op: str
+    label: str
+    computation: str
+    output: str
+    device_format: str
+    key: tuple
+    ratio: float
+    missed: int
+    instances: int
+
+
+def uncaught(judged, formats, determinism="det"):
+    """[Uncaught] among judged (judge_all with formats), in the order the computations were judged."""
+    found = []
+    for (op, label, name), group in _combinations(judged, ("must fail",)).items():
+        missed = [j for j in group if j.caught is False]
+        if missed:
+            worst = max(missed, key=lambda j: j.ratio)
+            output = worst.worst_output
+            key = ("tt", tolerances.tt_precision(formats[output]), determinism)
+            found.append(Uncaught(op, label, name, output, formats[output], key, worst.ratio, len(missed), len(group)))
+    return found
+
+
+FORMATS_MODEL = (
+    "Model: a bk_tt variant's registered formats (--formats; tests/fp32_candidates.py, \"Registered formats\"). Only "
+    "the Float16_b inputs rounded to bfloat16 (ref/bf16_case.py, round_to_bf16), both expected outputs recomputed from "
+    "the inputs (reference_outputs), every must-fail computation in float32, only its Float16_b outputs rounded to "
+    "bfloat16 once; each output judged with the table of its own format (Float32: tt/fp32/det, Float16_b: "
+    "tt/bf16/det), against the file the op is judged by. A computation is caught in an instance (case, seed) when some "
+    "output fails. ratio: |a - e| / limit at compare()'s worst element."
+)
+
+
+def report_registered(op, formats, judged):
+    """Markdown: per case label and must-fail computation of op, the instances caught and each output's smallest and
+    largest ratio over them; then the computations not caught (uncaught)."""
+    outputs = list(op_interface(op)["expected"])
+    heads = [f"{name} ({formats[name]}, tt/{tolerances.tt_precision(formats[name])}/det) ratio min .. max"
+             for name in outputs]
+    shown = ", ".join(f"{name} {value}" for name, value in formats.items())
+    lines = [f"## {op}: {shown}", "", "| case label | computation | instances caught | " + " | ".join(heads) + " |",
+             "| --- | --- | --- | " + " | ".join("---" for _ in heads) + " |"]
+    for (_, label, name), group in _combinations(judged, ("must fail",)).items():
+        ratios = [f"{_g(min(j.outputs[o].ratio for j in group))} .. {_g(max(j.outputs[o].ratio for j in group))}"
+                  for o in outputs]
+        caught = sum(1 for j in group if j.caught)
+        lines.append(f"| {label} | {name} | {caught} of {len(group)} | " + " | ".join(ratios) + " |")
+    missed = uncaught(judged, formats)
+    lines += ["", "Not caught: " + ("none" if not missed else "")]
+    for row in missed:
+        lines.append(f"- {row.computation} on {row.label}: {row.missed} of {row.instances} instances not caught; "
+                     f"largest ratio {_g(row.ratio)} ({row.output}, {row.device_format}, {'/'.join(row.key)})")
+    return "\n".join(lines)
+
+
+def registered_uncaught(op, formats, variant=None, determinism="det", seeds=RULE_SEEDS, batches=RULE_BATCHES):
+    """[Uncaught] of a bk_tt variant of op with those registered formats, at its limits (format_tables: the variant's
+    overrides included), over the seeds and batch sizes of the pinned measurements (RULE_SEEDS, RULE_BATCHES)."""
+    table = format_tables(op, formats, variant, determinism)
+    judged = judge_all([op], list(batches), list(seeds), table, formats=formats, verdicts_only=True)
+    return uncaught(judged, formats, determinism)
 
 
 @dataclass
@@ -1559,9 +1681,36 @@ def main(argv=None):
     parser.add_argument("--tt-bf16", action="store_true",
                         help="with --tolerances: the Tenstorrent bfloat16 model (bfloat16 inputs, the reference "
                              "recomputed from them, float32 arithmetic, every output rounded to bfloat16 once)")
+    mode.add_argument("--formats", action="append", metavar="[TENSOR=]FORMAT",
+                      help="the formats of a bk_tt variant, as its describe entry gives them (bare: the float32 "
+                           "tensors' format; TENSOR=FORMAT: one tensor's): print, per op, every must-fail "
+                           "computation's verdict and ratios under the limits those formats select, and the ones not "
+                           "caught")
     args = parser.parse_args(argv)
     batches, seeds = args.batch or [100, 128], args.seed or [0]
     ops = args.op or list(CANDIDATES)
+    if args.formats:
+        description = {"kind": "kernel"}
+        for spec in args.formats:
+            name, separator, value = spec.rpartition("=")
+            description[f"format.{name}" if separator else "format"] = value
+        try:
+            formats = {op: op_formats(op, description) for op in ops}
+        except Bf16CaseError as error:
+            parser.error(f"--formats: {error}")
+        command = " ".join(["uv run python -m tests.fp32_candidates"] + [f"--formats {spec}" for spec in args.formats]
+                           + [f"--batch {batch}" for batch in args.batch or []]
+                           + [f"--seed {seed}" for seed in args.seed or []]
+                           + [f"--op {op}" for op in args.op or []])
+        print(f"`{command}`\n")
+        print("\n".join(environment_lines(environment_fields())) + "\n")
+        print(f"Batch sizes {batches}, seeds {seeds}.\n")
+        print(f"{FORMATS_MODEL}\n")
+        for op in ops:
+            table = format_tables(op, formats[op])
+            judged = judge_all([op], batches, seeds, table, formats=formats[op], verdicts_only=True)
+            print(report_registered(op, formats[op], judged) + "\n")
+        return 0
     if args.key is not None and not args.tolerances:
         parser.error("--key goes with --tolerances")
     if args.tt_bf16 and not args.tolerances:

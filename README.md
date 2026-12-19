@@ -107,7 +107,7 @@ BK_REGISTER_TT(op02_softmax_ce, rowmax, build,
 
 | Field | Meaning | Default |
 | --- | --- | --- |
-| `.precision`, `.deterministic` | the tolerance key, as for the other backends | required |
+| `.precision`, `.deterministic` | `.deterministic` as for the other backends; `.precision` is what `list` shows and must be `bf16` when any tensor is `Float16_b`, `fp32` otherwise (the tests of a variant listed otherwise fail). It is not the outputs' tolerance key: each output is judged with the table of its own format, `Float32` under `tt/fp32/det`, `Float16_b` under `tt/bf16/det` | required |
 | `.math_fidelity` | `LoFi`, `HiFi2`, `HiFi3` or `HiFi4`, passed to the compute kernels' `ComputeConfig` | required (never `ComputeConfig`'s own default) |
 | `.format` | the device format of the float32 tensors: `Float32` or `Float16_b` (the harness rounds `Float16_b` inputs to bfloat16 and recomputes the reference from them) | required |
 | `.formats` | a tensor's own format: `Float32` or `Float16_b`, `Int32` for an int32 tensor | none; an int32 tensor is `Int32` |

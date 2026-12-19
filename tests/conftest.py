@@ -127,8 +127,9 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
   timing.json meets the schema (timing_problems) and is not older than any of those files; then by kind:
   - passthrough: every output equals the fp32 expected output bit for bit (compare with EXACT);
   - zeros: every output is float32 of the manifest shape and all zero, and compare() fails it as "tolerance"
-    under the runner's own key (lookup with the list's precision and determinism, per output; BatchNorm's
-    entries judge against the fp64 file) and as "bitwise" under EXACT; a missing key fails;
+    under the runner's own key for that output (lookup with the output's precision, judged_precision below, and
+    the list's determinism; BatchNorm's entries judge against the fp64 file) and as "bitwise" under EXACT; a missing
+    key fails;
   - passthrough_bf16: every output float32 of the manifest shape and finite; its error against the case's own fp32
     file is reported in the summary section "passthrough_bf16 error", not judged; on a derived case (bk_tt) every
     output must also equal the derived case's fp32 file (the original rounded to bfloat16) bit for bit (EXACT): the
@@ -136,7 +137,11 @@ prints; the last line of stderr is the true last line (the sentinel), or none if
   - kernel: compare() passes for every output under lookup(backend, precision, determinism, op, output,
     variant=<variant>): the variant's override in tests/tolerances.py's OVERRIDES where it has one for that
     output, else the table's entry (a failure under an override names it and the entry it replaces); a missing
-    key or table entry fails. For a kernel listed nondet the same Tol judges <name>.npy (the last launch's output),
+    key or table entry fails. precision is the output's (judged_precision): for cuda, vk and fake the list's; for
+    bk_tt the one of the output's own registered format (the owner's decision: a Float32 output under ("tt", "fp32",
+    "det"), TT_FP32; a Float16_b output under ("tt", "bf16", "det"), TT_BF16; tests/tolerances.py, tt_precision),
+    so the outputs of one variant may be judged under different tables, and a failure names the output's format
+    and key. For a kernel listed nondet the same Tol judges <name>.npy (the last launch's output),
     <name>.min.npy and <name>.max.npy (each element's minimum and maximum over every launch, NaN where a launch
     gave a value that is not finite), and a failure names the file. A kernel's tolerance is an isclose bound (EQUAL
     included; never EXACT, which is bitwise and passthrough's alone): it accepts, per element, an interval of values
@@ -159,7 +164,12 @@ statement and not a failure, and the CPU-only command, once, when a hardware run
 "passthrough_bf16 error"; "bfloat16 inputs" (per kernel output judged against a derived case: the largest
 |recomputed fp64 - original fp64|, information); "kernel outputs" (per kernel output judged, every backend: at the
 element where |a - e| / limit is largest, |a - e|, the tolerance's limit and their ratio, information: a ratio above 1
-fails); "dump check notes" (step 0);
+fails); "tt kernels: the must-fail computations their registered formats' limits do not catch" (per bk_tt kernel
+whose outputs were judged: its formats, each output's key, and each must-fail computation of tests/fp32_candidates.py
+that the limits its formats select do not catch in some instance, in the model of those formats over the pinned
+measurements' seeds and batch sizes, "uncaught (must fail): <computation> on <case label> (<output>, <format>, <key>,
+ratio r, k of n instances)", or "uncaught: none"; information, computed when the summary is printed: about 4 s for
+op00_saxpy); "dump check notes" (step 0);
 "tolerance overrides", in every session in which tests/tolerances.py has one (tolerances.overrides()), whether or
 not a test of its variant ran: per override its key, op, variant and output, its bound and the table's entry it
 replaces, its reason; whether a runner of this session lists the variant as a kernel under that key ("used"; "not
@@ -178,7 +188,10 @@ of this harness, which the outcomes above judge and which the runners and other 
   separated by single spaces (parse_list); op, variant and precision of letters, digits and _; kind one of KINDS
   (stub: a placeholder that exits 2; passthrough, passthrough_bf16, zeros: the skeleton variants of the same
   name; kernel: a kernel); determinism det or nondet (nondet: the order of additions can change between runs,
-  e.g. atomics; CONTEXT §8). tests/test_registry.py checks the list against ref/case_spec.py's OPS.
+  e.g. atomics; CONTEXT §8). tests/test_registry.py checks the list against ref/case_spec.py's OPS. For bk_tt the
+  precision is a display value its formats fix (tests/tolerances.py, tt_listed_precision): bf16 when any tensor of
+  the variant is Float16_b by its `describe` entry, fp32 otherwise; a variant listed otherwise fails each of its
+  parameters before it runs (Harness._formats). Its outputs are judged under their formats' keys, not under it.
 - `describe` (bk_tt only; DESCRIBED_BACKENDS), without arguments: exit 0 and one line per key of every listed (op,
   variant), "<op> <variant> <key>: <value>" (ref/bf16_case.py, parse_described: op and variant of letters, digits
   and _, the key of letters, digits, _ and ., one space between op, variant and key, ": " before a non-empty value;
@@ -267,7 +280,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ref.bf16_case import Bf16CaseError, DerivedCases, parse_described
+from ref.bf16_case import Bf16CaseError, DerivedCases, op_interface, parse_described, tensor_formats
 from ref.case_spec import BACKENDS as HARDWARE_BACKENDS
 from ref.dump_check import check_tree
 from tests import case_files, tolerances
@@ -1298,6 +1311,16 @@ def _result(result):
 # The harness: one run, judged.
 
 
+def judged_precision(backend, row, description, output):
+    """The precision of the tolerance key an output of a listed variant (row) is judged under: the list's for a
+    backend outside DESCRIBED_BACKENDS; for bk_tt, the one of the output's registered format (tolerances.tt_precision,
+    the owner's decision), from the variant's `describe` entry (description, ((key, value), ...)) and its op's
+    interface (ref/bf16_case.py, tensor_formats, op_interface). Bf16CaseError, KeyError when there is none."""
+    if backend not in DESCRIBED_BACKENDS:
+        return row.precision
+    return tolerances.tt_precision(tensor_formats(dict(description), op_interface(row.op))[output])
+
+
 @dataclass
 class Record:
     """What the summary sections (SUMMARY_SECTIONS) report: the parameters that stand for something missing (id,
@@ -1314,6 +1337,9 @@ class Record:
     bf16: list = field(default_factory=list)
     bf16_inputs: list = field(default_factory=list)  # kernels judged against a derived case (_bf16_inputs_section)
     margins: list = field(default_factory=list)  # every kernel output judged: how close to its tolerance (_margin)
+    # {(op, variant): (determinism, ((tensor, device format), ...))}: every bk_tt kernel whose outputs were judged
+    # (_tt_uncaught_section)
+    tt_kernels: dict = field(default_factory=dict)
     dump_notes: list = field(default_factory=list)
     admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
     candidates_ran: bool = False  # override_report was set up: the candidate tests ran in this session
@@ -1381,6 +1407,7 @@ class Harness:
             self.stand_in(f"test_runner_case[{rc.id}]", rc.problem, rc.missing)
         case = self._case(rc)
         derived = self._derived(rc, case)
+        formats = self._formats(rc, case)
         out = self.out_dir / rc.backend / rc.row.op / rc.row.variant / case.name
         self._empty(out, case.path)
         run_case = case.path if derived is None else derived.path
@@ -1392,7 +1419,7 @@ class Harness:
         except OSError as error:
             pytest.fail(f"cannot start `{shlex.join(map(str, command))}`: {error}", pytrace=False)
         self.record.last_run = done
-        self._judge(rc, case, out, done, derived)
+        self._judge(rc, case, out, done, derived, formats)
 
     def _derived(self, rc, case):
         """The derived case (ref/bf16_case.py, Derived) the variant runs on for a backend of DESCRIBED_BACKENDS, made
@@ -1408,6 +1435,25 @@ class Harness:
         except Bf16CaseError as error:
             pytest.fail(f"{case.path}: no case for {rc.backend} {rc.row.op} {rc.row.variant} to run on, from its "
                         f"`describe` entry {dict(rc.description)}: {error}", pytrace=False)
+
+    @staticmethod
+    def _formats(rc, case):
+        """For a backend of DESCRIBED_BACKENDS, {tensor: device format} of every tensor of the case by the variant's
+        `describe` entry (ref/bf16_case.py, tensor_formats), each output's to select its table (judged_precision);
+        None for another backend and for a stub. The parameter fails, before the run, when the list's precision is
+        not the one those formats give (tolerances.tt_listed_precision: bf16 when any tensor is Float16_b, fp32
+        otherwise): a contradiction of the runner's own registration."""
+        if rc.backend not in DESCRIBED_BACKENDS or rc.row.kind == "stub":
+            return None
+        formats = tensor_formats(dict(rc.description), case.manifest)  # _derived has accepted the description
+        listed = tolerances.tt_listed_precision(formats)
+        if rc.row.precision != listed:
+            shown = ", ".join(f"{name} {value}" for name, value in formats.items())
+            pytest.fail(f"{rc.row.op} {rc.row.variant}: `list` gives precision {rc.row.precision!r}, but its "
+                        f"`describe` entry gives the formats {shown}, for which bk_tt lists {listed!r} (bf16 when any "
+                        f"tensor is Float16_b, fp32 otherwise); each output is judged with the table of its own format",
+                        pytrace=False)
+        return formats
 
     def _case(self, rc):
         case = case_files.DumpedCase(rc.row.op, rc.case_dir.name, rc.case_dir)
@@ -1447,7 +1493,7 @@ class Harness:
         if left:
             pytest.fail(f"the output directory {out} is not empty before the run: {left}", pytrace=False)
 
-    def _judge(self, rc, case, out, done, derived=None):
+    def _judge(self, rc, case, out, done, derived=None, formats=None):
         kind, timing = rc.row.kind, out / TIMING_FILE
 
         def fail(what):
@@ -1478,7 +1524,7 @@ class Harness:
         if timing.is_file():
             problems += timing_problems(timing.read_text(encoding="utf-8", errors="replace"), rc, case.name,
                                         self.warmup, self.iters)
-        problems += self._output_problems(rc, case, out, derived)
+        problems += self._output_problems(rc, case, out, derived, formats)
         if problems:
             fail("\n".join(problems))
 
@@ -1509,12 +1555,14 @@ class Harness:
                          for name in older]
         return problems
 
-    def _output_problems(self, rc, case, out, derived=None):
+    def _output_problems(self, rc, case, out, derived=None, formats=None):
         """Each output's file judged by its kind; for a kernel listed nondet also its two envelope files, by the same
         Tol (the module docstring: the envelope of every launch is within an interval exactly when every launch is),
         each problem naming its file. With a derived case (Harness._derived) the expected outputs are the derived
         case's: the reference recomputed from the rounded inputs (mode kernel) or the rounded fp32 files (mode
-        passthrough_bf16); a kernel's outputs are recorded for the summary section of bfloat16 inputs."""
+        passthrough_bf16); a kernel's outputs are recorded for the summary section of bfloat16 inputs. formats
+        (Harness._formats): each output judged with the table of its own format; a bk_tt kernel judged is recorded
+        for the summary section of what its limits do not catch."""
         judged = case if derived is None else case_files.DumpedCase(case.op, case.name, derived.path)
         files = [(name, f"{name}.npy", name) for name in case.outputs]
         if self._envelope(rc):
@@ -1537,15 +1585,19 @@ class Harness:
                 problems.append(f"{name}: the expected output cannot be read: {error}")
                 continue
             problems += [f"{label}: {problem}" for problem in self._judge_output(rc, name, actual, refs, original,
-                                                                                derived)]
+                                                                                derived, formats)]
             if derived is not None and rc.row.kind == "kernel" and file == f"{name}.npy":
                 self.record.bf16_inputs.append((rc.id, name, derived.path, derived.fp64_shift.get(name)))
+        if formats is not None and rc.row.kind == "kernel":
+            self.record.tt_kernels.setdefault((rc.row.op, rc.row.variant), (rc.row.determinism, tuple(formats.items())))
         return problems
 
-    def _judge_output(self, rc, name, actual, refs, original=None, derived=None):
+    def _judge_output(self, rc, name, actual, refs, original=None, derived=None, formats=None):
         """The problems of one output file by its kind, against refs (the derived case's where there is one; original:
-        the original case's, for passthrough_bf16's reported error)."""
+        the original case's, for passthrough_bf16's reported error), under the tolerance key of the output
+        (judged_precision: the list's precision, or for bk_tt the output's registered format's)."""
         kind, row = rc.row.kind, rc.row
+        precision = row.precision if formats is None else tolerances.tt_precision(formats[name])
         if kind == "passthrough":
             result = compare(actual, refs, EXACT)
             return [] if result.ok else [f"not the fp32 expected output bit for bit: {_result(result)}"]
@@ -1556,14 +1608,14 @@ class Harness:
                 return [f"{np.count_nonzero(actual)} of {actual.size} elements are not 0"]
             problems = []
             try:
-                tol = lookup(rc.backend, row.precision, row.determinism, row.op, name)
+                tol = lookup(rc.backend, precision, row.determinism, row.op, name)
             except KeyError as error:
                 problems.append(f"no tolerance for the zeros check: {error.args[0]}")
             else:
                 result = compare(actual, refs, tol)
                 if result.reason != "tolerance":
                     problems.append(f"compare() must fail the zeros output as 'tolerance' under the runner's own key "
-                                    f"({rc.backend}, {row.precision}, {row.determinism}), {tol}: {_result(result)}"
+                                    f"({rc.backend}, {precision}, {row.determinism}), {tol}: {_result(result)}"
                                     + (" (this case cannot catch a kernel that writes zeros)" if result.ok else ""))
             result = compare(actual, refs, EXACT)
             if result.reason != "bitwise":
@@ -1582,18 +1634,20 @@ class Harness:
                     f"{_result(result)}"]
         # kernel: the variant's override where it has one (tests/tolerances.py, OVERRIDES), else the table's entry
         try:
-            tol = lookup(rc.backend, row.precision, row.determinism, row.op, name, variant=row.variant)
-            default = lookup(rc.backend, row.precision, row.determinism, row.op, name)
+            tol = lookup(rc.backend, precision, row.determinism, row.op, name, variant=row.variant)
+            default = lookup(rc.backend, precision, row.determinism, row.op, name)
         except KeyError as error:
             return [f"no tolerance: {error.args[0]}"]
         result = compare(actual, refs, tol)
         self.record.margins.append((rc.id, name, *_margin(actual, refs, tol, result), result))
         if result.ok:
             return []
+        key = "" if formats is None else (f" (output {name} registered {formats[name]}: key ({rc.backend}, "
+                                          f"{precision}, {row.determinism}))")
         override = f" (the override of variant {row.variant}, in place of {default})" if tol != default else ""
         against = "" if derived is None else (f" against the reference recomputed from the inputs rounded to bfloat16 "
                                               f"({derived.path})")
-        return [f"compare() under {tol}{override}{against}: {_result(result)}"]
+        return [f"compare() under {tol}{key}{override}{against}: {_result(result)}"]
 
 
 @pytest.fixture(scope="session")
@@ -1746,6 +1800,50 @@ def _margins_section(reporter, config, record):
                             f"{f'{result.n_over}/{result.n_total}':>14}  {result.worst_index}")
 
 
+def _tt_uncaught_section(reporter, config, record):
+    """Every bk_tt kernel whose outputs this session judged, with its registered formats and each output's key, and
+    the must-fail computations of tests/fp32_candidates.py its limits do not catch, in the model of those formats
+    (fp32_candidates.registered_uncaught: its Float16_b inputs rounded, the reference recomputed from them, its
+    Float16_b outputs rounded once, each output judged with the table of its own format, its overrides included), at
+    the seeds and batch sizes of the pinned measurements; computed once per (op, formats, limits), when the summary
+    is printed, and "uncaught: none" when every instance of every one is caught. Imported here: only a session that
+    judged a bk_tt kernel needs that module."""
+    if not record.tt_kernels:
+        return
+    from tests import fp32_candidates
+
+    seeds = ", ".join(map(str, fp32_candidates.RULE_SEEDS))
+    batches = " and ".join(map(str, fp32_candidates.RULE_BATCHES))
+    reporter.section("tt kernels: the must-fail computations their registered formats' limits do not catch "
+                     "(information, not judged)")
+    reporter.write_line(f"tests/fp32_candidates.py's computations tagged must fail, at seeds {seeds} and B = "
+                        f"{batches} (the pinned measurements' cases), in the model of each variant's formats: its "
+                        f"Float16_b inputs rounded, the reference recomputed from them, its Float16_b outputs rounded "
+                        f"once, each output judged with the table of its own format.")
+    computed = {}
+    for (op, variant), (determinism, formats) in record.tt_kernels.items():
+        formats = dict(formats)
+        outputs = list(op_interface(op)["expected"])
+        keys = ", ".join(f"{name} tt/{tolerances.tt_precision(formats[name])}/{determinism}" for name in outputs)
+        reporter.write_line(f"{op} {variant}: " + ", ".join(f"{name} {value}" for name, value in formats.items())
+                            + f"; judged {keys}")
+        try:
+            tables = fp32_candidates.format_tables(op, formats, variant, determinism)
+            cached = (op, tuple(formats.items()), determinism, tuple(sorted(tables.items(), key=lambda item: item[0])))
+            if cached not in computed:
+                computed[cached] = fp32_candidates.registered_uncaught(op, formats, variant, determinism)
+            rows = computed[cached]
+        except Exception as error:  # information only: a problem here must not hide the rest of the summary
+            reporter.write_line(f"    uncaught: not evaluated ({type(error).__name__}: {error})")
+            continue
+        for row in rows:
+            reporter.write_line(f"    uncaught (must fail): {row.computation} on {row.label} ({row.output}, "
+                                f"{row.device_format}, {'/'.join(row.key)}, ratio {row.ratio:.3g}, {row.missed} of "
+                                f"{row.instances} instances)")
+        if not rows:
+            reporter.write_line("    uncaught: none (every must-fail computation is caught in every instance)")
+
+
 def _dump_notes_section(reporter, config, record):
     if not record.dump_notes:
         return
@@ -1775,7 +1873,16 @@ def _override_use(config, entry):
         state = "missing" if found.missing else f"not listed (its {found.stage} failed)"
         return f"not used by any listed variant: the {entry.backend} runner is {state}"
     rows = [row for row in found.rows if (row.op, row.variant) == (entry.op, entry.variant)]
-    if any(row.kind == "kernel" and (entry.backend, row.precision, row.determinism) == entry.key for row in rows):
+
+    def key_of(row):
+        """The key the override's output of row is judged under (judged_precision), or None."""
+        try:
+            description = None if found.described is None else found.described[(row.op, row.variant)]
+            return (entry.backend, judged_precision(entry.backend, row, description, entry.output), row.determinism)
+        except (Bf16CaseError, KeyError):
+            return None
+
+    if any(row.kind == "kernel" and key_of(row) == entry.key for row in rows):
         return f"used: the {entry.backend} runner lists {entry.op} {entry.variant}, a kernel under this key"
     listed = ", ".join(f"{row.kind} {row.precision} {row.determinism}" for row in rows)
     return "not used by any listed variant" + (f" ({entry.op} {entry.variant} is listed as {listed})" if rows else "")
@@ -1829,8 +1936,8 @@ def _overrides_section(reporter, config, record):
 
 
 # The summary's sections, in this order: each prints nothing when it has nothing to report.
-SUMMARY_SECTIONS = (_missing_section, _bf16_section, _bf16_inputs_section, _margins_section, _dump_notes_section,
-                    _overrides_section)
+SUMMARY_SECTIONS = (_missing_section, _bf16_section, _bf16_inputs_section, _margins_section, _tt_uncaught_section,
+                    _dump_notes_section, _overrides_section)
 
 
 def pytest_terminal_summary(terminalreporter, config):

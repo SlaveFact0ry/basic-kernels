@@ -158,6 +158,13 @@ CANDIDATE_TABLES = [keys for keys, table in tables() if derivation(keys[0], tabl
 # mechanism, how many instances (cases and seeds) are not caught, and the largest ratio of each output the
 # computation changes; where that is below the entry's ratio, the entry's ratio is an output it leaves as the
 # correct computation computes it, whose ratio is its own bfloat16 rounding.
+# These entries are TT_BF16's derivation model, every tensor Float16_b: the worst case, which the candidate test runs
+# for every op. A bk_tt variant is judged per output by its registered formats (tests/conftest.py), and the summary
+# lists what its own formats' limits do not catch. The op01_adam entries are not a configuration the owner uses: the
+# TT Adam keeps p, m and v in Float32 (judged with TT_FP32), where every must-fail Adam computation is caught, with g
+# in Float16_b or in Float32 (`uv run python -m tests.fp32_candidates --formats Float32 --formats g=Float16_b --op
+# op01_adam --seed 0 --seed 1 --seed 2 --seed 3 --seed 4`, and the same with g=Float32: "Not caught: none"); they stay
+# because the strict candidate test of the worst case needs them.
 TT = ("tt", "bf16", "det")
 _ADAM_EPS_INSIDE = ("only p changes: sqrt(v + eps) differs from sqrt(v) + eps only where v is 0 or below 1e-14 (two "
                     "elements in five), where the correct update is about lr_t = 3.2e-4 and this one far smaller, a "

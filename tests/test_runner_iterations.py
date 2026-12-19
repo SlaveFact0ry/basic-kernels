@@ -454,7 +454,7 @@ def test_nothing_of_the_runners_own_work_is_in_the_timed_interval(listed, tmp_pa
     assert timing_of(out)["median_ms"] <= TIMED_BOUNDS_MS[variant], timing_of(out)
 
 
-def test_the_restore_is_needed_for_saxpy_to_pass(listed, harness, tmp_path):
+def test_the_restore_is_needed_for_saxpy_to_pass(listed, harness, tmp_path, conftest_module):
     """saxpy updates y in place, so without the restore a run's second iteration starts from the first one's y. That
     fails the comparison: y after two saxpy steps is outside the tolerance (and the expected y is not the input y,
     which ref.dump --check guarantees). A run of two iterations, one of them warm-up, passes: the restore ran between
@@ -468,12 +468,15 @@ def test_the_restore_is_needed_for_saxpy_to_pass(listed, harness, tmp_path):
     x, y = np.load(source / "x.npy"), np.load(source / "y.npy")
     refs = Refs(np.load(source / "y.f32.npy"), np.load(source / "y.f64.npy"))
     a = np.float32(manifest_of(source)["params"]["a"])
-    tol = lookup(found.backend, row.precision, row.determinism, SAXPY, "y", variant=row.variant)
+    description = described(found, command, SAXPY, row.variant)
+    precision = conftest_module.judged_precision(found.backend, row, None if description is None
+                                                 else tuple(description.items()), "y")  # y's key, as the harness's
+    tol = lookup(found.backend, precision, row.determinism, SAXPY, "y", variant=row.variant)
     assert not np.array_equal(refs.fp32, y)
     assert compare((a * x + y) + a * x, refs, tol).reason == "tolerance"
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=1)
     result, message = outcome(judge.check, judge.runner_case(found.backend, command, line_of(row), source,
-                                                             described(found, command, SAXPY, row.variant)))
+                                                             description))
     assert result == "passed", message
 
 

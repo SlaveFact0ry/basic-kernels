@@ -35,12 +35,12 @@ from pathlib import Path
 
 import pytest
 
-from ref.bf16_case import parse_description, parse_described
+from ref.bf16_case import Bf16CaseError, op_interface, parse_description, parse_described, tensor_formats
 from ref.case_spec import BACKENDS as CPP_BACKENDS
 from ref.case_spec import OPS
 from tests import case_files
 from tests.test_fake_runner import SOFTMAX, copy_case
-from tests.tolerances import lookup
+from tests.tolerances import lookup, tt_listed_precision
 
 SKELETON = {"passthrough", "zeros"}  # every op of every runner
 SKELETON_TT = SKELETON | {"passthrough_bf16"}
@@ -160,9 +160,11 @@ def test_every_op_has_the_skeleton_variants(listed):
     assert not lacking, f"skeleton variants missing: {lacking}"
 
 
-def test_every_op_has_a_stub_or_kernels_with_tolerances(listed):
+def test_every_op_has_a_stub_or_kernels_with_tolerances(listed, conftest_module):
     """Every op has a stub or at least one kernel; for every kernel, lookup(backend, precision, determinism, op,
-    output) has an entry for each output of the op."""
+    output) has an entry for each output of the op, precision the one the output is judged under
+    (tests/conftest.py, judged_precision: the list's, or for bk_tt the output's registered format's); and a bk_tt
+    kernel lists the precision its formats give (bf16 when any tensor is Float16_b, fp32 otherwise)."""
     found = listed()
     problems = []
     for op, variants in _variants(found.rows).items():
@@ -173,10 +175,17 @@ def test_every_op_has_a_stub_or_kernels_with_tolerances(listed):
             if op not in OPS:
                 problems.append(f"{op} {row.variant}: the op is not in OPS, so it has no outputs to look up")
                 continue
+            description = None if found.described is None else found.described[(op, row.variant)]
+            if description is not None:
+                formats = tensor_formats(dict(description), op_interface(op))
+                if row.precision != tt_listed_precision(formats):
+                    problems.append(f"{op} {row.variant}: lists {row.precision}, its formats give "
+                                    f"{tt_listed_precision(formats)}")
             for output in _outputs(op):
                 try:
-                    lookup(found.backend, row.precision, row.determinism, op, output)
-                except KeyError as error:
+                    precision = conftest_module.judged_precision(found.backend, row, description, output)
+                    lookup(found.backend, precision, row.determinism, op, output)
+                except (KeyError, Bf16CaseError) as error:
                     problems.append(f"{op} {row.variant}: {error.args[0]}")
     assert not problems, "\n".join(problems)
 
