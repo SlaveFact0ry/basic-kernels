@@ -55,7 +55,7 @@ overwriting a value already there:
 | `TT_METAL_CACHE` | `build/tt/tt-cache` (the kernels the runtime compiles) |
 | `TT_METAL_INSPECTOR`, `TT_METAL_INSPECTOR_RPC` | `0`: no inspector files, no inspector server |
 | `TMPDIR` | `out/bk_tt_runtime/tmp` |
-| `TT_METAL_PROFILER_DIR`, `TT_METAL_LOGS_PATH` | `run`: `<out>/tt_profiler` and `<out>/tt_profiler/logs`; other commands: `out/bk_tt_runtime/profiler` and `.../logs` |
+| `TT_METAL_PROFILER_DIR`, `TT_METAL_LOGS_PATH` | `run`: `out/bk_tt_runtime/runs/<pid>/tt_profiler` and `.../logs`, which the runner moves to `<out>/tt_profiler` when the run ends well and removes when it fails; other commands: `out/bk_tt_runtime/profiler` and `.../logs` |
 | `TT_LOGGER_FILE` | `out/bk_tt_runtime/logs/tt_metal.log`, for every command: the TT library's own log of the last command that logged (it starts while the device is being opened, so it is not under `--out`, where a run whose device cannot be opened writes nothing) |
 | `TT_METAL_SHM_TRACKING_DISABLED` | `1`: no segment in `/dev/shm` for tt-smi's view of the card's memory |
 | `OMPI_MCA_btl`, `OMPI_MCA_shmem`, `HWLOC_COMPONENTS` | `self`, `mmap`, `-gl,-opencl`: MPI, which the TT library starts when it opens the device, opens no TCP listener, writes nothing to `/dev/shm` and loads no GPU driver |
@@ -79,11 +79,16 @@ changes the card's power limit until the chip is reset), when `TT_METAL_RUNTIME_
 configured checkout, and when the checkout has no `runtime/sfpi`. `bk_tt describe [<op> --variant <v>]` prints what a
 variant's registration says about its device tensors (math fidelity, formats, view, padding values:
 `backends/tt/op.h`), without the device; the tests read the formats from it. `bk_tt info` opens the card and prints
-its architecture, current AI clock, grids, DRAM channels and sizes. `passthrough`, `passthrough_bf16` and `zeros` run on
-the card: each tensor in a DRAM buffer of its tiles (Float32, Float16_b for `passthrough_bf16`, Int32 for the labels),
-with guard pages before and after it (`backends/tt/buffer.h`), the outputs written and read back. A run on the
-iteration path (a kernel, `--selftest skip-op`) is not implemented in this runner yet: it exits 1 without opening the
-device. After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks, the guard
+its architecture, current AI clock, grids, DRAM channels and sizes. Every run but a stub's uses the card: each tensor in
+a DRAM buffer of its tiles (its registered format, view and padding value; Float32, or Float16_b for
+`passthrough_bf16`, for the runner's own kinds; Int32 for the labels), with guard pages before and after it
+(`backends/tt/buffer.h`). A kernel's host file builds its programs once (`backends/tt/op.h`, `OpCtx`); every iteration
+restores and poisons the outputs from the host, enqueues the programs and waits for them, and is timed by the device
+profiler (`tt_device_profiler`: the programs' kernel durations summed; `backends/tt/iterations.h`). A kernel's run is
+refused before the device opens when a `TT_METAL_DPRINT*` or `TT_METAL_WATCHER*` variable is set, and before its first
+launch when its programs times its launches exceed 1000 or a compute kernel's math fidelity is not the registered one.
+Its compilers' messages go to `tt_profiler/logs/compile.log`, not to stderr. bk_tt's `timing.json` has neither
+`measure` nor `power_state`. After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks, the guard
 rules and the host layout's comparisons with TT-Metalium's own tilize and bfloat16 conversions, without the device.
 
 A TT kernel variant is registered in its host file (`backends/tt/op.h` has the details):
@@ -176,7 +181,7 @@ basic-kernels/
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
-│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, launcher.cpp, runner.cpp, layout.cpp, device.cpp, buffer.cpp}  # -> bk_tt
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/ (device/: its kernels), launcher.cpp, runner.cpp, layout.cpp, device.cpp, buffer.cpp, iterations.cpp, run_files.cpp}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
 ├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
 ├── notes/                    # per-op logs

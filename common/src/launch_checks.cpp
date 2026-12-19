@@ -118,7 +118,11 @@ void LaunchChecks::check_inputs(Iterations& device, const std::vector<HostTensor
       throw Error(what_ + ": input " + quote(entry.name) + " was downloaded as " + std::to_string(now.size()) +
                   " bytes, not " + std::to_string(uploaded.data.size()));
     }
-    if (now.empty() || std::memcmp(now.data(), uploaded.data.data(), now.size()) == 0) continue;
+    if (now.empty() || std::memcmp(now.data(), uploaded.data.data(), now.size()) == 0) {
+      const std::string padding = device.input_padding_problem(index);
+      if (!padding.empty()) throw Error(what_ + ": " + when + ": input " + quote(entry.name) + " " + padding);
+      continue;
+    }
     size_t element = 0;
     while (bits_at(uploaded.data, element) == bits_at(now, element)) ++element;
     throw Error(what_ + ": " + when + ": input " + quote(entry.name) +

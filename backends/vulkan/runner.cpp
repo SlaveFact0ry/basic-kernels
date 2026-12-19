@@ -370,7 +370,7 @@ class VkBackend final : public Backend {
   }
 
   std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
-                                     const std::vector<HostTensor>& expected) override {
+                                     const std::vector<HostTensor>& expected, const RunArgs&) override {
     std::vector<HostTensor> outputs;
     {
       Device device(log_);  // declared first: closed after the buffers are freed

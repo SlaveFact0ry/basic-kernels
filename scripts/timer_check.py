@@ -26,7 +26,11 @@ so it is not to be compared with one that was not. This is shown, not judged: th
 it.
 
 The runs are made in measurement mode (--measure, for bk_cuda and bk_vk: common/include/bk/driver.h), since this
-script collects times; a line gives the mode as each timing.json records it.
+script collects times; a line gives the mode as each timing.json records it. bk_tt has no measurement mode and records
+no card state (its timing.json has neither "measure" nor power_state), which those lines say. Its op00_saxpy naive
+takes bfloat16 inputs and refuses a value that bfloat16 does not represent: its runs take the derived cases of n1x and
+n4x (ref/bf16_case.py, made from `bk_tt describe op00_saxpy --variant naive`, x and y rounded once, as the tests run
+it), written under <out-dir>/tt/bf16_cases/.
 
 Pairs. Where two runs are compared (n1x with n4x in the size ratio; with two backends, each case's two runs), a line
 puts their memory and SM clocks side by side, each as the lowest-highest over the run's samples that count ("no
@@ -37,7 +41,8 @@ other's, against the larger of the two (the ranges' extremes, so an overlap cann
 own spread counts). The mark's words say which kind: "[core clocks differ: A vs B MHz, P%]" when the two ranges
 share no value; "[core clocks vary: A vs B MHz, up to P% apart]" when they do, identical ranges and ranges that touch
 (one's highest is the other's lowest) included, since the runs may then have run at one clock while each moved by
-more than 5 %; "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed.
+more than 5 %; "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed, "[core
+clocks not compared: X recorded no clock]" when a run wrote no power_state (bk_tt), whose pair line then says so.
 "comparable" certifies the memory clock only; the core clocks decide this mark only. Marks are shown, not judged.
 
 Given two backends (e.g. `cuda vk`), the script checks both runners, both backends' cases and output directories
@@ -58,9 +63,9 @@ Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR].
                  backend's runner; with two backends it may be given twice, one per backend in their order (two
                  presets' builds); any other count is a usage error (exit 2)
     --cases-dir  the cases: without it $BK_CASES_DIR, else cases/ (tests/case_files.py, cases_dir)
-    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/, making the directories
-                 that are missing. The script marks <out-dir>/<backend> as its own (MARKER) and removes only those two
-                 directories in it before it runs again. It refuses (exit 1, nothing deleted or made) a
+    --out-dir    default out/timer_check: the runs write <out-dir>/<backend>/n1x/ and n4x/ (tt: and bf16_cases/),
+                 making the directories that are missing. The script marks <out-dir>/<backend> as its own (MARKER) and
+                 removes only those directories in it before it runs again. It refuses (exit 1, nothing deleted or made) a
                  <out-dir>/<backend> that holds files and no MARKER or is not a directory of its own, and an --out-dir
                  it cannot use: a part of its path that is not a directory (a file, a symbolic link to nothing) or
                  cannot be looked up (a symbolic link loop, a name too long), or a directory it would write in that
@@ -91,6 +96,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY))  # ref/, for bk_tt's derived cases
+from ref.bf16_case import Bf16CaseError, DerivedCases, parse_description  # noqa: E402
 DEVICE_CHECK = REPOSITORY / "scripts" / "device_check.py"
 BACKENDS = ("cuda", "vk", "tt")
 PRESETS = {"cuda": "cuda", "vk": "vulkan", "tt": "tt"}  # CMakePresets.json; tests/conftest.py, PRESETS
@@ -98,6 +105,7 @@ BUILD_DIR_VARIABLE = "BK_BUILD_DIR"
 CASES_DIR_VARIABLE = "BK_CASES_DIR"
 DEFAULT_OUT = REPOSITORY / "out" / "timer_check"
 MARKER = ".timer_check"  # in <out-dir>/<backend>: the directory was made by this script
+DERIVED = "bf16_cases"  # in <out-dir>/tt: bk_tt's derived cases
 
 MEASURE_BACKENDS = ("cuda", "vk")  # take --measure: the runs are made in measurement mode (common/include/bk/driver.h)
 # The owner's figure: two runs whose core (SM) clocks differ by more than this fraction are not compared as equals;
@@ -271,12 +279,16 @@ def pair_mark(label_a, power_a, label_b, power_b):
     above CORE_CLOCK_TOLERANCE; the words say what kind of difference it is: "[core clocks differ: A vs B MHz, P%]"
     when the two ranges share no value, "[core clocks vary: A vs B MHz, up to P% apart]" when they do (identical or
     touching ranges included: the runs may have run at the same clock, but each moved by more than the tolerance
-    allows a pair). "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed."""
+    allows a pair). "[core clocks not compared: X has no counted sample]" when a run's core clock was not observed,
+    "[core clocks not compared: X recorded no clock]" when a run wrote no power_state."""
     a, b = clock_range(power_a, "core"), clock_range(power_b, "core")
-    missing = [label for label, clocks in ((label_a, a), (label_b, b)) if clocks is None]
-    if missing:
-        return f" [core clocks not compared: {' and '.join(missing)} {'has' if len(missing) == 1 else 'have'} no " \
-               "counted sample]"
+    runs = ((label_a, power_a, a), (label_b, power_b, b))
+    unrecorded = [label for label, power, _ in runs if power is None]
+    unseen = [label for label, power, clocks in runs if power is not None and clocks is None]
+    parts = ([f"{' and '.join(unrecorded)} recorded no clock"] if unrecorded else []) + (
+        [f"{' and '.join(unseen)} {'has' if len(unseen) == 1 else 'have'} no counted sample"] if unseen else [])
+    if parts:
+        return f" [core clocks not compared: {'; '.join(parts)}]"
     difference = core_difference(a, b)
     if difference <= CORE_CLOCK_TOLERANCE:
         return ""
@@ -287,8 +299,10 @@ def pair_mark(label_a, power_a, label_b, power_b):
 
 def pair_line(title, label_a, power_a, label_b, power_b):
     """The two runs' memory and core clocks side by side (over the samples that count), each run's own SM clock
-    spread, and the pair's mark."""
+    spread, and the pair's mark; for runs that recorded no clock (no power_state: bk_tt), that."""
     a, b = clock_range(power_a, "core"), clock_range(power_b, "core")
+    if power_a is None and power_b is None:
+        return f"{title}: no clocks recorded (the runs wrote no power_state){pair_mark(label_a, power_a, label_b, power_b)}"
     return (f"{title}: memory clock {_range_text(clock_range(power_a, 'mem'))} | "
             f"{_range_text(clock_range(power_b, 'mem'))} MHz, SM clock {_range_text(a)} | {_range_text(b)} MHz, "
             f"SM spread {spread(a)} | {spread(b)}{pair_mark(label_a, power_a, label_b, power_b)}")
@@ -319,7 +333,8 @@ def report(backend, timer, paths, found):
     return [f"timer check, {backend}: {OP} {VARIANT}, --warmup {WARMUP} --iters {ITERS}{measure}, timer {timer}",
             *(f"  read {case}: {path}" for case, path in paths.items()),
             "measurement mode as recorded: "
-            + "; ".join(f"{case} {json.dumps(found.measure[case])}" for case in found.measure),
+            + "; ".join(f"{case} " + ("not recorded (the runner has no measurement mode)" if found.measure[case] is None
+                                      else json.dumps(found.measure[case])) for case in found.measure),
             *(state_line(case, found.power[case], found.comparable[case]) for case in found.comparable),
             pair_line(f"pair {CASE_N} | {CASE_4N}, the size ratio's", CASE_N, found.power[CASE_N], CASE_4N,
                       found.power[CASE_4N]),
@@ -392,12 +407,26 @@ def prepare_own(own):
     own.mkdir(parents=True, exist_ok=True)
     (own / MARKER).write_text(f"written by scripts/timer_check.py, which removes {CASE_N}/ and {CASE_4N}/ here "
                               f"before it runs again\n")
-    for case in (CASE_N, CASE_4N):
+    for case in (CASE_N, CASE_4N, DERIVED):
         path = own / case
         if path.is_symlink() or path.is_file():
             path.unlink()
         elif path.is_dir():
             shutil.rmtree(path)
+
+
+def derived_case(runner, case_dir, own):
+    """bk_tt's case for case_dir: the derived case its variant's description gives (ref/bf16_case.py), under
+    own/DERIVED; CheckError when it cannot be had."""
+    command = [str(runner), "describe", OP, "--variant", VARIANT]
+    done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=RUN_TIMEOUT_S)
+    if done.returncode != 0:
+        raise CheckError(f"`{' '.join(command)}` exited {done.returncode}: {done.stderr.strip()}")
+    try:
+        derived = DerivedCases(own / DERIVED).case_for(case_dir, parse_description(done.stdout))
+    except (Bf16CaseError, OSError, ValueError) as error:
+        raise CheckError(f"the derived case of {case_dir} cannot be made: {error}") from error
+    return case_dir if derived is None else derived.path
 
 
 def run_case(runner, case_dir, out, backend):
@@ -456,6 +485,8 @@ def run_backend(backend, runner, case_dirs, own):
             out.mkdir()
         except OSError as error:  # changed since the checks above, or a failure they cannot see (a full disk)
             raise CheckError(f"{own} cannot be written: {error}") from error
+        if backend == "tt":
+            case_dir = derived_case(runner, case_dir, own)
         timings[case] = run_case(runner, case_dir, out, backend)
         paths[case] = out / "timing.json"
     return timings[CASE_N].get("timer"), paths, timings

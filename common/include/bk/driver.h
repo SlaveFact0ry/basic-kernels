@@ -32,6 +32,7 @@ struct Runner {
   bool drop_barrier = false;      // accepts --selftest drop-barrier (bk_vk only)
   bool measure = false;           // accepts --measure, measurement mode (bk_cuda and bk_vk)
   bool describe = false;          // has the describe command (Backend::describe; bk_tt only)
+  bool power_state = true;        // records the card's state of a timed run (NVML); false: bk_tt, no NVML card
 };
 
 // What `describe` prints of one variant: (key, value) pairs in the order printed. A key is letters, digits, _ and .;
@@ -86,6 +87,12 @@ class Iterations {
   // reset under --selftest skip-op), for the check of the inputs.
   virtual void download_input(size_t index, std::vector<std::byte>& bytes) = 0;
 
+  // What the device stores of input `index` beyond its elements (bk_tt: the padding of its tiles) compared with what
+  // was uploaded, right after download_input of the same input: empty when it is unchanged or there is none (the
+  // default), else the difference in one line, e.g. "differs from its uploaded tiles in their padding ...". The check
+  // of the inputs ends the run with it like a changed element.
+  virtual std::string input_padding_problem(size_t /*index*/) { return {}; }
+
   // The UUID of the card the run computes on (bk/power_state.h), for reading its performance state; nothing when the
   // backend cannot tell (the run then records why).
   virtual std::optional<DeviceUuid> device_uuid() = 0;
@@ -134,9 +141,9 @@ class Backend {
   // of case_.expected()) or with zeros, and downloaded. Returns the outputs, float32, in the order of
   // case_.expected(). No op runs, so nothing is checked after it: no launch, and the guards a backend may place
   // (sharing the buffers of the iteration path) are written by nothing but the runner's own fills of exactly the
-  // payload.
+  // payload. args is the run's command line (bk_tt: its --out, where the TT runtime's files of the run go).
   virtual std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
-                                             const std::vector<HostTensor>& expected) = 0;
+                                             const std::vector<HostTensor>& expected, const RunArgs& args) = 0;
 
   // A run on the iteration path (Iterations) of variant, with the inputs in the order of case_.inputs(), for the
   // command line args (its --selftest and, for bk_vk, its --spec). The op body is the kernel's
@@ -166,7 +173,8 @@ class Backend {
 // launch's output, before timing.json. A run without launches (passthrough, zeros, and every kind under --selftest
 // skip-op) writes no envelope; a skip-op run checks its guards once, after its last reset.
 //
-// The card's performance state, for a timed run (not under --selftest skip-op, which times nothing): read through NVML
+// The card's performance state, for a timed run (not under --selftest skip-op, which times nothing) of a runner with
+// Runner::power_state (bk_cuda, bk_vk; bk_tt's timing.json has neither "measure" nor power_state): read through NVML
 // (bk/power_state.h) before the first timed launch and after each timed launch, outside the device timer and the host
 // wall clock (about 1 us each), and written to timing.json as "power_state" with "comparable": whether every one of
 // those samples counts and has a memory clock of at least kMinMemClockRatio of the card's maximum (the core clock is

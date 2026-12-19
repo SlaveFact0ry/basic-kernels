@@ -43,10 +43,10 @@ set(_bk_tt_libexec "${CMAKE_BINARY_DIR}/libexec")
 set(_bk_tt_checks "${CMAKE_BINARY_DIR}/checks")
 
 # The TT side shared by the runner and the checks (op.cpp behind op.h, layout.cpp behind layout.h, device.cpp behind
-# device.h, buffer.cpp behind buffer.h; a static library, which holds no registration), and the runner's own code (runner.cpp, with bk_tt_main),
-# each compiled once for the runner and for the copies of it that the checks below build; position-independent, since
-# they end up in shared libraries.
-add_library(bk_tt_core STATIC op.cpp layout.cpp device.cpp buffer.cpp)
+# device.h, buffer.cpp behind buffer.h, iterations.cpp behind iterations.h, run_files.cpp behind run_files.h; a static
+# library, which holds no registration), and the runner's own code (runner.cpp, with bk_tt_main), each compiled once for the runner and for the
+# copies of it that the checks below build; position-independent, since they end up in shared libraries.
+add_library(bk_tt_core STATIC op.cpp layout.cpp device.cpp buffer.cpp iterations.cpp run_files.cpp)
 target_include_directories(bk_tt_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(bk_tt_core PUBLIC bk_common TT::Metalium)
 target_compile_options(bk_tt_core PRIVATE -Wall -Wextra)
@@ -54,17 +54,23 @@ set_target_properties(bk_tt_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(bk_tt_runner_objects OBJECT runner.cpp)
 target_link_libraries(bk_tt_runner_objects PUBLIC bk_tt_core)
-target_compile_definitions(bk_tt_runner_objects PUBLIC "BK_TT_KERNEL_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/kernels\"")
 target_compile_options(bk_tt_runner_objects PRIVATE -Wall -Wextra)
 set_target_properties(bk_tt_runner_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-# bk_tt_add_library(<name> <source>...): a library the launcher loads, in <build>/libexec/lib<name>.so.
+# bk_tt_add_library(<name> <source>... [KERNEL_DIR <directory>]): a library the launcher loads, in
+# <build>/libexec/lib<name>.so. With KERNEL_DIR, the directory OpCtx::kernel_path finds its kernels in
+# (kernel_dir.cpp, compiled into this library alone).
 function(bk_tt_add_library name)
-  add_library(${name} SHARED ${ARGN})
+  cmake_parse_arguments(PARSE_ARGV 1 _arg "" "KERNEL_DIR" "")
+  add_library(${name} SHARED ${_arg_UNPARSED_ARGUMENTS})
+  if(DEFINED _arg_KERNEL_DIR)
+    target_sources(${name} PRIVATE "${PROJECT_SOURCE_DIR}/backends/tt/kernel_dir.cpp")
+    target_compile_definitions(${name} PRIVATE "BK_TT_KERNEL_DIR=\"${_arg_KERNEL_DIR}\"")
+  endif()
   set_target_properties(${name} PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${_bk_tt_libexec}")
 endfunction()
 
-bk_tt_add_library(bk_tt_runner ${_bk_tt_op_files})
+bk_tt_add_library(bk_tt_runner ${_bk_tt_op_files} KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(bk_tt_runner PRIVATE bk_tt_runner_objects)
 
 # bk_tt_add_launcher(<name> <library target> <output directory> [ROOT <directory>]): a launcher (launcher.cpp) that loads
@@ -93,7 +99,8 @@ bk_tt_add_launcher(bk_tt bk_tt_runner "${CMAKE_BINARY_DIR}/bin")
 #
 # The registry's start-up checks: a copy of the runner with registrations it must refuse (checks/bad_registrations.cpp)
 # exits 1, and bk_tt itself starts and lists.
-bk_tt_add_library(bk_tt_bad_registrations_runner checks/bad_registrations.cpp)
+bk_tt_add_library(bk_tt_bad_registrations_runner checks/bad_registrations.cpp
+                  KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(bk_tt_bad_registrations_runner PRIVATE bk_tt_runner_objects)
 bk_tt_add_launcher(bk_tt_bad_registrations bk_tt_bad_registrations_runner "${_bk_tt_checks}")
 add_test(NAME bk_tt_bad_registrations
@@ -104,7 +111,8 @@ add_test(NAME bk_tt_list COMMAND bk_tt list)
 # The TT fields of registrations the runner must accept (checks/good_registrations.cpp), as describe prints them, in
 # another copy of the runner; tests/test_registry.py also runs its kernels on a case, which the registrations do not
 # fit on purpose, for the checks a run makes before the device.
-bk_tt_add_library(bk_tt_good_registrations_runner checks/good_registrations.cpp)
+bk_tt_add_library(bk_tt_good_registrations_runner checks/good_registrations.cpp
+                  KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(bk_tt_good_registrations_runner PRIVATE bk_tt_runner_objects)
 # A VariantInfo written with designated initializers leaves the fields it omits at their defaults, as a host file's
 # does (op.h); clang's -Wextra would name every omitted field.
@@ -113,6 +121,15 @@ bk_tt_add_launcher(bk_tt_good_registrations bk_tt_good_registrations_runner "${_
 add_test(NAME bk_tt_good_registrations
   COMMAND "${CMAKE_COMMAND}" -D "RUNNER=$<TARGET_FILE:bk_tt_good_registrations>"
           -P "${CMAKE_CURRENT_SOURCE_DIR}/checks/good_registrations.cmake")
+
+# The iteration path's check runner, <build>/checks/bk_tt_iteration_checks (tests/test_runner_iterations.py): a copy of
+# the runner with checks/iteration_variants.cpp in place of the per-op files, its kernels in checks/device/ (a
+# directory not named kernels, shaders or host: the human-owned places stay as they are).
+bk_tt_add_library(bk_tt_iteration_checks_runner checks/iteration_variants.cpp
+                  KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/checks/device")
+target_link_libraries(bk_tt_iteration_checks_runner PRIVATE bk_tt_runner_objects)
+target_compile_options(bk_tt_iteration_checks_runner PRIVATE -Wall -Wextra -Wno-missing-designated-field-initializers)
+bk_tt_add_launcher(bk_tt_iteration_checks bk_tt_iteration_checks_runner "${_bk_tt_checks}")
 
 # A registration whose variant is not a name (checks/bad_variant_name.cpp) must fail to compile with one error that
 # states the rule. Not part of the build: the test builds it and expects that failure.

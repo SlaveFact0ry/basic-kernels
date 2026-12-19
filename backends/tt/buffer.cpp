@@ -4,6 +4,8 @@
 #include <tt-metalium/allocator.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/mesh_coord.hpp>
+#include <tt-metalium/shard_data_transfer.hpp>
 #include <utility>
 
 #include "bk/error.h"
@@ -66,29 +68,48 @@ void DeviceBuffer::write(std::span<const std::byte> tiles) {
     throw Error("the tiles of " + role_ + " " + quote(name_) + " are " + std::to_string(tiles.size()) + " bytes, not " +
                 std::to_string(layout_.bytes()));
   }
-  write_all(tiles);
+  if (tiles.empty()) return;
+  transfer(guard_pages_, const_cast<std::byte*>(tiles.data()), tiles.size(), true);
 }
 
-std::vector<std::byte> DeviceBuffer::read() {
-  std::vector<std::byte> all = read_all();
-  const size_t guard_bytes = guard_pages_ * page_bytes_;
-  return {all.begin() + static_cast<std::ptrdiff_t>(guard_bytes),
-          all.begin() + static_cast<std::ptrdiff_t>(guard_bytes + layout_.bytes())};
-}
+std::vector<std::byte> DeviceBuffer::read() { return read_pages(guard_pages_, layout_.bytes()); }
 
 GuardRegions DeviceBuffer::guards() {
-  const std::vector<std::byte> all = read_all();
   const size_t guard_bytes = guard_pages_ * page_bytes_;
-  const auto at = [&all](size_t offset) { return all.begin() + static_cast<std::ptrdiff_t>(offset); };
   return {.role = role_,
           .name = name_,
           .elements = element_count(layout_.shape()),
           .word = marker_,
-          .before = std::vector<std::byte>(at(0), at(guard_bytes)),
-          .after = std::vector<std::byte>(at(guard_bytes + layout_.bytes()), at(2 * guard_bytes + layout_.bytes())),
+          .before = read_pages(0, guard_bytes),
+          .after = read_pages(guard_pages_ + static_cast<size_t>(layout_.num_tiles()), guard_bytes),
           .element_bytes = layout_.element_bytes(),
           .guard_elements = guard_pages_ * kTileElements,
           .stored_elements = layout_.num_tiles() * static_cast<int64_t>(kTileElements)};
+}
+
+std::vector<std::byte> DeviceBuffer::read_pages(size_t first_page, size_t bytes) {
+  std::vector<std::byte> data(bytes);
+  if (bytes > 0) transfer(first_page, data.data(), bytes, false);
+  return data;
+}
+
+// One transfer of bytes between host memory at data and the buffer from page first_page on (a region of the buffer:
+// its pages are where the buffer's page rule puts them), waited for.
+void DeviceBuffer::transfer(size_t first_page, std::byte* data, size_t bytes, bool to_device) {
+  const auto region = ::tt::tt_metal::BufferRegion(first_page * page_bytes_, bytes);
+  const std::vector<distributed::ShardDataTransfer> transfers{
+      distributed::ShardDataTransfer(distributed::MeshCoordinate(0, 0)).host_data(data).region(region)};
+  auto& queue = device_->mesh().mesh_command_queue();
+  try {
+    if (to_device) {
+      queue.enqueue_write_shards(buffer_, transfers, true);
+    } else {
+      queue.enqueue_read_shards(transfers, buffer_, true);
+    }
+  } catch (const std::exception& error) {
+    throw Error("cannot " + std::string(to_device ? "write" : "read") + " the device buffer of " + role_ + " " +
+                quote(name_) + ": " + tt_message(error));
+  }
 }
 
 uint32_t DeviceBuffer::payload_address() const {
@@ -107,21 +128,6 @@ void DeviceBuffer::write_all(std::span<const std::byte> tiles) {
   } catch (const std::exception& error) {
     throw Error("cannot write the device buffer of " + role_ + " " + quote(name_) + ": " + tt_message(error));
   }
-}
-
-std::vector<std::byte> DeviceBuffer::read_all() {
-  std::vector<std::byte> all;
-  try {
-    distributed::EnqueueReadMeshBuffer(device_->mesh().mesh_command_queue(), all, buffer_, true);
-  } catch (const std::exception& error) {
-    throw Error("cannot read the device buffer of " + role_ + " " + quote(name_) + ": " + tt_message(error));
-  }
-  const size_t wanted = (2 * guard_pages_ * page_bytes_) + layout_.bytes();
-  if (all.size() != wanted) {
-    throw Error("the device buffer of " + role_ + " " + quote(name_) + " was read as " + std::to_string(all.size()) +
-                " bytes, not " + std::to_string(wanted));
-  }
-  return all;
 }
 
 }  // namespace bk::tt

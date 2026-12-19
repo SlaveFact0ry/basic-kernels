@@ -3,7 +3,8 @@
 #         -D SCRATCH=<a directory it may empty> -P launch_environment.cmake
 # The launcher's runner is the probe (env_probe.cpp), which prints its arguments and the variables it was given.
 # Before each run every variable is set to another value (TT_METAL_RUNTIME_ROOT unset), so that the test sees the
-# launcher set or overwrite each one. A run's --out, relative or absolute, gives its profiler paths and is not created.
+# launcher set or overwrite each one. A run's profiler paths are its process's directory under the runtime directory
+# (the runner moves them to --out when the run ends well, backends/tt/run_files.h); --out is not created.
 
 file(REMOVE_RECURSE "${SCRATCH}")
 file(MAKE_DIRECTORY "${SCRATCH}")
@@ -22,7 +23,10 @@ function(check_launch name profiler root)
             "${LAUNCHER}" ${ARGN}
     WORKING_DIRECTORY "${_scratch}"
     RESULT_VARIABLE _code OUTPUT_VARIABLE _stdout ERROR_VARIABLE _stderr)
-  set(_wanted "")
+  # The probe's process id (the launcher's own: it loads the probe), in a run's profiler directory (@PID@).
+  string(REGEX MATCH "^pid ([0-9]+)\n" _pid_line "${_stdout}")
+  string(REPLACE "@PID@" "${CMAKE_MATCH_1}" profiler "${profiler}")
+  set(_wanted "${_pid_line}")
   foreach(_arg IN LISTS ARGN)
     string(APPEND _wanted "arg ${_arg}\n")
   endforeach()
@@ -50,9 +54,9 @@ endfunction()
 set(_with "")
 check_launch("list" "${RUNTIME_DIR}/profiler" "${ROOT}" list)
 check_launch("describe" "${RUNTIME_DIR}/profiler" "${ROOT}" describe op01_relu_fwd --variant stub)
-check_launch("run, --out relative" "${_scratch}/relative/out/tt_profiler" "${ROOT}"
+check_launch("run, --out relative" "${RUNTIME_DIR}/runs/@PID@/tt_profiler" "${ROOT}"
              run op01_relu_fwd --variant stub --case no-case --out relative/out)
-check_launch("run, --out=absolute" "${_scratch}/absolute/tt_profiler" "${ROOT}"
+check_launch("run, --out=absolute" "${RUNTIME_DIR}/runs/@PID@/tt_profiler" "${ROOT}"
              run op01_relu_fwd --variant stub --case no-case "--out=${_scratch}/absolute")
 # The root, given as another path of the same directory, is kept as given.
 set(_with "TT_METAL_RUNTIME_ROOT=${ROOT}/.")

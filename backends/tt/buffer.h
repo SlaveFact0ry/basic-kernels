@@ -24,8 +24,8 @@
 //
 // The markers: guard_word(i) in each 32-bit element (Float32, Int32), guard_word16(i) in each 16-bit one (Float16_b), i
 // counting the buffers of the run from 0 in the order they are created. When created, a buffer is written whole: its
-// guards with the marker, its tiles with 0. Every later write and read moves the whole buffer, guards included, so
-// that only these calls place the pages (a write puts the marker back as it was).
+// guards with the marker, its tiles with 0. Every later write and read moves a region of it (whole pages): write and
+// read the tiles alone, guards each guard's pages, so that after that nothing but a kernel writes a guard.
 #pragma once
 
 #include <cstddef>
@@ -57,6 +57,7 @@ class DeviceBuffer {
   DeviceBuffer& operator=(DeviceBuffer&&) = delete;
 
   const TensorLayout& layout() const { return layout_; }
+  const std::string& role() const { return role_; }  // "input", "output", "in-place tensor", "scratch buffer"
 
   // Writes the tiles (layout().bytes() of them, as tilize gives them); returns once the device holds them.
   void write(std::span<const std::byte> tiles);
@@ -79,8 +80,9 @@ class DeviceBuffer {
   uint32_t marker() const { return marker_; }
 
  private:
-  std::vector<std::byte> read_all();
   void write_all(std::span<const std::byte> tiles);
+  std::vector<std::byte> read_pages(size_t first_page, size_t bytes);
+  void transfer(size_t first_page, std::byte* data, size_t bytes, bool to_device);
 
   Device* device_;
   TensorLayout layout_;

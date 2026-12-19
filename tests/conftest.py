@@ -153,7 +153,9 @@ requested backend whose runner is missing and of which the selection (-k, -m, --
 statement and not a failure, and the CPU-only command, once, when a hardware runner is missing; under
 --collect-only, which runs nothing, the number of collected tests that would stand for them);
 "passthrough_bf16 error"; "bfloat16 inputs" (per kernel output judged against a derived case: the largest
-|recomputed fp64 - original fp64|, information); "dump check notes" (step 0);
+|recomputed fp64 - original fp64|, information); "kernel outputs" (per kernel output judged, every backend: at the
+element where |a - e| / limit is largest, |a - e|, the tolerance's limit and their ratio, information: a ratio above 1
+fails); "dump check notes" (step 0);
 "tolerance overrides", in every session in which tests/tolerances.py has one (tolerances.overrides()), whether or
 not a test of its variant ran: per override its key, op, variant and output, its bound and the table's entry it
 replaces, its reason; whether a runner of this session lists the variant as a kernel under that key ("used"; "not
@@ -1240,6 +1242,7 @@ class Record:
     collected_stand_ins: int = 0  # the collected tests that stand for a missing runner or missing cases
     bf16: list = field(default_factory=list)
     bf16_inputs: list = field(default_factory=list)  # kernels judged against a derived case (_bf16_inputs_section)
+    margins: list = field(default_factory=list)  # every kernel output judged: how close to its tolerance (_margin)
     dump_notes: list = field(default_factory=list)
     admissions: list = field(default_factory=list)  # [Admission], from the fixture override_report
     candidates_ran: bool = False  # override_report was set up: the candidate tests ran in this session
@@ -1513,6 +1516,7 @@ class Harness:
         except KeyError as error:
             return [f"no tolerance: {error.args[0]}"]
         result = compare(actual, refs, tol)
+        self.record.margins.append((rc.id, name, *_margin(actual, refs, tol, result), result))
         if result.ok:
             return []
         override = f" (the override of variant {row.variant}, in place of {default})" if tol != default else ""
@@ -1648,6 +1652,29 @@ def _bf16_inputs_section(reporter, config, record):
         reporter.write_line(f"{id:<60} {name:<8} {shift:>40.3g}")
 
 
+def _margin(actual, refs, tol, result):
+    """(|a - e|, the tolerance's limit there, their ratio) at compare()'s worst element, the one of the largest
+    |a - e| / limit (tests/compare.py; a ratio above 1 fails); NaNs when nothing was compared (a wrong shape or dtype)
+    or the element is not finite."""
+    nan = float("nan")
+    if not result.worst_index or not (math.isfinite(result.worst_actual) and math.isfinite(result.worst_expected)):
+        return nan, nan, nan
+    expected = (refs.fp32 if tol.ref == "fp32" else refs.fp64).astype(np.float64)
+    limit = float(tol.bound(expected, refs)[result.worst_index])
+    diff = abs(float(result.worst_actual) - float(result.worst_expected))
+    return diff, limit, (diff / limit if limit > 0 else (math.inf if diff > 0 else 0.0))
+
+
+def _margins_section(reporter, config, record):
+    if not record.margins:
+        return
+    reporter.section("kernel outputs: how close each came to its tolerance (information; a ratio above 1 fails)")
+    reporter.write_line(f"{'test':<60} {'output':<8} {'|a - e|':>10} {'limit':>10} {'ratio':>8} {'over':>14}  worst at")
+    for id, name, diff, limit, ratio, result in record.margins:
+        reporter.write_line(f"{id:<60} {name:<8} {diff:>10.3g} {limit:>10.3g} {ratio:>8.3g} "
+                            f"{f'{result.n_over}/{result.n_total}':>14}  {result.worst_index}")
+
+
 def _dump_notes_section(reporter, config, record):
     if not record.dump_notes:
         return
@@ -1731,7 +1758,7 @@ def _overrides_section(reporter, config, record):
 
 
 # The summary's sections, in this order: each prints nothing when it has nothing to report.
-SUMMARY_SECTIONS = (_missing_section, _bf16_section, _bf16_inputs_section, _dump_notes_section,
+SUMMARY_SECTIONS = (_missing_section, _bf16_section, _bf16_inputs_section, _margins_section, _dump_notes_section,
                     _overrides_section)
 
 

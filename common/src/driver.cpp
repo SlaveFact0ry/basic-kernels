@@ -162,9 +162,10 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
   // launch (driver.h); a skip-op run times nothing.
   std::optional<PowerReader> power;
   LeadIn lead;
-  if (!skip_op) power.emplace(device->device_uuid());
+  if (!skip_op && runner.power_state) power.emplace(device->device_uuid());
   std::vector<PowerSample> samples;
   const auto sample = [&] {
+    if (!power) return;  // a runner that records no state (Runner::power_state)
     if (const std::optional<PowerSample> now = power->sample()) samples.push_back(*now);
   };
   std::vector<double> wall_ms;
@@ -208,13 +209,15 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
     timing.timer = runner.device_timer;
     timing.median_ms = median(timing.iters_ms);
     timing.host_wall_ms = median(wall_ms);
-    timing.power = power_record(samples, static_cast<size_t>(args.iters) + 1, power->max_mem_clock_mhz(),
-                                power->max_core_clock_mhz(), power->reason());
-    timing.measure = args.measure;
-    timing.power->lead_in = lead.outcome;
-    timing.power->lead_in_ms = lead.ms;
-    timing.power->busy_stretches = device->busy_stretches();
-    timing.power->extra_warmup_launches = lead.warmup_launches;
+    if (power) {  // "measure" and power_state with comparable, for a runner that records the card's state
+      timing.power = power_record(samples, static_cast<size_t>(args.iters) + 1, power->max_mem_clock_mhz(),
+                                  power->max_core_clock_mhz(), power->reason());
+      timing.measure = args.measure;
+      timing.power->lead_in = lead.outcome;
+      timing.power->lead_in_ms = lead.ms;
+      timing.power->busy_stretches = device->busy_stretches();
+      timing.power->extra_warmup_launches = lead.warmup_launches;
+    }
   }
   device->close();
   if (runner.spec) timing.spec = device->specialization();
@@ -287,7 +290,7 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
     }
     outputs = std::move(*written);
   } else {
-    outputs.last = backend.run_direct(case_, found->kind, inputs, expected);
+    outputs.last = backend.run_direct(case_, found->kind, inputs, expected, args);
   }
 
   std::filesystem::create_directories(args.out_dir);

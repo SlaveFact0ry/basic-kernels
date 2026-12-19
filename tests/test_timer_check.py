@@ -168,7 +168,11 @@ def test_a_pair_whose_core_clocks_differ_by_more_than_5_percent_is_marked():
     unseen = {**POWER, "counted": 0, "core_clock_mhz_min": None, "core_clock_mhz_max": None}
     assert tc.pair_mark("n1x", unseen, "n4x", POWER) == " [core clocks not compared: n1x has no counted sample]"
     assert tc.pair_mark("n1x", None, "n4x", unseen) == (
-        " [core clocks not compared: n1x and n4x have no counted sample]")
+        " [core clocks not compared: n1x recorded no clock; n4x has no counted sample]")
+    assert tc.pair_mark("n1x", None, "n4x", None) == " [core clocks not compared: n1x and n4x recorded no clock]"
+    assert tc.pair_line("pair n1x | n4x", "n1x", None, "n4x", None) == (
+        "pair n1x | n4x: no clocks recorded (the runs wrote no power_state) [core clocks not compared: n1x and n4x "
+        "recorded no clock]")
 
 
 @pytest.mark.parametrize("a, b, mark", [

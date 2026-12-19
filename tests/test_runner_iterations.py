@@ -81,6 +81,22 @@ barrier before the dispatch. What has no Vulkan meaning is skipped for bk_vk wit
 access to a tensor, a prepare that --selftest skip-op still runs, and an access before the start of a tensor, which
 lies outside the shader's descriptor range (backends/vulkan/run_buffers.h). bk_vk's own rules of a run are tested in
 tests/test_vk_runner.py.
+
+bk_tt runs them too, with the same variant names (backends/tt/checks/iteration_variants.cpp, its kernel in
+checks/device/: Float32 tensors, data movement on one core). A launch is the enqueue of the programs the host file's
+build made, each in turn, and their completion; prepare is build, which runs nothing on the device; the device time
+is the device profiler's kernel duration of those programs, summed. A buffer is tiles in DRAM pages, so the guards
+are whole pages (8192 elements on each side, after the padded tiles: the message says "stored as 1024") and an
+out-of-range access is a page away: a "block" is a tile (1024 elements), no_bound_check works on blocks of 4 tiles,
+and the copy one too far copies a page. A variant that acts in some launches only counts them on the device. "A
+launch the device refuses" is a circular buffer larger than a core's L1, which the runner finds as it compiles the
+programs before the first launch; --selftest skip-op compiles nothing, so the same variant stands for a body that is
+never run (test_skip_op_never_calls_launch). bk_tt's op00_saxpy naive and passthrough_bf16 take bfloat16 inputs:
+a direct run of them takes the derived case (case_to_run), and Harness.check gets the variant's description
+(described). What has no Tenstorrent meaning is skipped with the reason (NOT_ON_TT): a launch function (a "not
+implemented" launch, alloc in a launch), a store in prepare, a typed access, measurement mode, and the harness's
+judgement of a nondeterministic kernel (no TT tolerance key for one); bk_tt records no card state, so its
+timing.json has neither "measure" nor power_state.
 """
 
 import json
@@ -94,6 +110,7 @@ import time
 import numpy as np
 import pytest
 
+from ref.bf16_case import parse_description
 from ref.case_spec import BACKENDS as CPP_BACKENDS
 from tests import case_files
 from tests.compare import Refs, compare
@@ -116,10 +133,51 @@ NOT_ON_VK = {
 NOT_ON_VK["write_before_start_block"] = NOT_ON_VK["read_before_start"] = NOT_ON_VK["write_before_start_1"]
 
 
-def skip_on_vk(found, key):
-    """Skip for bk_vk when key has no Vulkan meaning (NOT_ON_VK)."""
+# The tests, or the variants of a test, without a meaning for bk_tt, each with the reason; skipped for it.
+NOT_ON_TT = {
+    "wrong_type": "a TT host file has no typed access to a tensor: its kernels reach a tensor's pages through an "
+                  "address generator",
+    "launch_not_implemented": "a TT host file has no launch function: build makes the programs once, and every launch "
+                              "enqueues them as they are, so nothing can say \"not implemented\" at a launch",
+    "alloc_in_launch": "a TT host file has no launch function: build, where alloc is allowed, is the only host "
+                       "function there is",
+    "prepare_store": "bk_tt's prepare is build, which makes programs and runs nothing on the device, so it cannot "
+                     "store into an input",
+    "measure": "bk_tt has no measurement mode (--measure is a usage error) and records no card state",
+    "nondet_judged": "there is no TT tolerance key for a nondeterministic kernel yet, so the harness cannot judge one "
+                     "(a bk_tt variant registered nondeterministic fails for want of its key)",
+}
+
+
+def skip_not_on(found, key):
+    """Skip for bk_vk or bk_tt when key has no meaning there (NOT_ON_VK, NOT_ON_TT)."""
     if found.backend == "vk" and key in NOT_ON_VK:
         pytest.skip(f"bk_vk: {NOT_ON_VK[key]}")
+    if found.backend == "tt" and key in NOT_ON_TT:
+        pytest.skip(f"bk_tt: {NOT_ON_TT[key]}")
+
+
+
+def described(found, command, op, variant):
+    """The variant's description, {key: value}, as the runner command's `describe` gives it (bk_tt), for
+    Harness.runner_case; None for a runner without one."""
+    if found.backend != "tt":
+        return None
+    done = subprocess.run([*map(str, command), "describe", op, "--variant", variant], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=TIMEOUT)
+    assert done.returncode == 0, describe(done)
+    return parse_description(done.stdout)
+
+
+def case_to_run(found, harness, command, op, variant, case):
+    """The case a direct run of variant takes: for bk_tt the derived case its description gives (ref/bf16_case.py:
+    its Float16_b tensors rounded once, as Harness.check makes it; bk_tt refuses a value bfloat16 does not
+    represent), else case itself; case itself for the other backends."""
+    description = described(found, command, op, variant)
+    if description is None:
+        return case
+    derived = harness.derived_cases.case_for(case, description)
+    return case if derived is None else derived.path
 SENTINEL = "BK_NOT_IMPLEMENTED op={op} variant={variant}"
 POISON = 0xFF  # every byte of an output that is not in place, at the start of every iteration
 SPIN_MS = 2.0  # the device time of the check variant spin_2ms (backends/cuda/checks/iteration_variants.cu)
@@ -227,17 +285,19 @@ def test_skip_op_poisons_every_output_that_is_not_in_place(listed, tmp_path, cas
 
 
 @pytest.mark.parametrize("op, case", [(SAXPY, "n1x"), ADAM], ids=["op00_saxpy-n1x", "-".join(ADAM)])
-def test_skip_op_restores_every_in_place_tensor(listed, tmp_path, op, case):
+def test_skip_op_restores_every_in_place_tensor(listed, harness, tmp_path, op, case):
+    """bk_tt's variants of bfloat16 tensors (passthrough_bf16, op00_saxpy naive) run on their derived case, whose
+    inputs are rounded: their outputs equal those inputs."""
     found = listed()
     command = iteration_command(found, tmp_path)
     if command is None:
         return
-    source = case_dir(op, case)
-    manifest = manifest_of(source)
+    manifest = manifest_of(case_dir(op, case))
     assert set(manifest["expected"]) <= set(manifest["inputs"])  # every output is in place
     variants = sorted(row.variant for row in found.rows if row.op == op and row.kind != "stub")
     assert {"passthrough", "zeros"} <= set(variants)
     for variant in variants:
+        source = case_to_run(found, harness, command, op, variant, case_dir(op, case))
         out = tmp_path / variant
         done = run(command, op, variant, source, out, "--selftest", "skip-op")
         assert done.returncode == 0, describe(done)
@@ -267,7 +327,7 @@ NVML_REFRESH_MS = 1000  # common/include/bk/power_state.h, kNvmlRefresh
 
 
 @pytest.mark.parametrize("mode", ["off", "measure"])
-def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, tmp_path, mode):
+def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tmp_path, mode):
     """What the runner did on the card, from timing.json's "measure" and power_state, on op00_saxpy naive with
     --warmup 0 --iters 2 (a few milliseconds of launches). Measurement mode off (the default, as in every run of the
     harness): nothing before the timed launches and nothing between them (lead-in "off", no stretch, no extra
@@ -275,7 +335,8 @@ def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, tmp_path, m
     (common/include/bk/power_state.h, kNvmlRefresh), do not count and the run is not comparable. With --measure: a
     lead-in that reached the reference memory clock or timed out, lasting until that window has passed, so that every
     one of the 3 samples counts; bk_vk's lead-in is stretches of its own work, also one between the two launches;
-    bk_cuda's is warm-up launches it adds. Neither depends on the state the driver chose."""
+    bk_cuda's is warm-up launches it adds. Neither depends on the state the driver chose. bk_tt records none of it
+    (no NVML card): its timing.json has neither "measure" nor power_state, and --measure is a usage error."""
     found = listed()
     command = iteration_command(found, tmp_path)
     if command is None:
@@ -283,7 +344,16 @@ def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, tmp_path, m
     saxpy_naive(found)
     out = tmp_path / "out"
     measure = ["--measure"] if mode == "measure" else []
-    done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), out, "--warmup", "0", "--iters", "2", *measure)
+    source = case_to_run(found, harness, command, SAXPY, "naive", case_dir(SAXPY, "n1x"))
+    done = run(command, SAXPY, "naive", source, out, "--warmup", "0", "--iters", "2", *measure)
+    if found.backend == "tt":  # no card state, no measurement mode
+        if mode == "measure":
+            assert done.returncode == 1 and "--measure" in done.stderr.splitlines()[-1], describe(done)
+            assert not out.exists()
+            return
+        assert done.returncode == 0, describe(done)
+        assert not {"measure", "power_state", "comparable"} & set(timing_of(out)), timing_of(out)
+        return
     assert done.returncode == 0, describe(done)
     timing = timing_of(out)
     power = timing["power_state"]
@@ -310,10 +380,14 @@ def test_the_harness_runs_without_measurement_mode(listed, harness, tmp_path):
     if iteration_command(found, tmp_path) is None:
         return
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
-    rc = judge.runner_case(found.backend, found.command, line_of(saxpy_naive(found)), case_dir(SAXPY, "n1x"))
+    rc = judge.runner_case(found.backend, found.command, line_of(saxpy_naive(found)), case_dir(SAXPY, "n1x"),
+                           described(found, found.command, SAXPY, "naive"))
     assert outcome(judge.check, rc) == ("passed", "")
     assert "--measure" not in judge.record.last_run.command
     timing = timing_of(judge.out_dir / found.backend / SAXPY / "naive" / "n1x")
+    if found.backend == "tt":
+        assert not {"measure", "power_state", "comparable"} & set(timing), timing
+        return
     power = timing["power_state"]
     assert timing["measure"] is False, timing
     assert (power["lead_in"], power["busy_stretches"], power["extra_warmup_launches"]) == ("off", 0, 0), power
@@ -333,11 +407,13 @@ def test_nothing_of_the_runners_own_work_is_in_the_timed_interval(listed, tmp_pa
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    if mode == "measure":
+        skip_not_on(found, "measure")
     out = tmp_path / "out"
     measure = ["--measure"] if mode == "measure" else []
     done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), out, *measure)
     assert done.returncode == 0, describe(done)
-    assert timing_of(out)["measure"] is (mode == "measure")
+    assert timing_of(out).get("measure", False) is (mode == "measure")
     assert timing_of(out)["median_ms"] <= TIMED_BOUNDS_MS[variant], timing_of(out)
 
 
@@ -359,7 +435,8 @@ def test_the_restore_is_needed_for_saxpy_to_pass(listed, harness, tmp_path):
     assert not np.array_equal(refs.fp32, y)
     assert compare((a * x + y) + a * x, refs, tol).reason == "tolerance"
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=1)
-    result, message = outcome(judge.check, judge.runner_case(found.backend, command, line_of(row), source))
+    result, message = outcome(judge.check, judge.runner_case(found.backend, command, line_of(row), source,
+                                                             described(found, command, SAXPY, row.variant)))
     assert result == "passed", message
 
 
@@ -373,7 +450,8 @@ def test_a_kernel_run_has_iters_device_times_and_their_median(listed, harness, t
         return
     source = case_dir(SAXPY, "n1x")
     judge = harness.isolated(tmp_path / "judged", warmup=warmup, iters=iters)
-    rc = judge.runner_case(found.backend, command, line_of(saxpy_naive(found)), source)
+    rc = judge.runner_case(found.backend, command, line_of(saxpy_naive(found)), source,
+                           described(found, command, SAXPY, "naive"))
     result, message = outcome(judge.check, rc)
     assert result == "passed", message
     timing = timing_of(tmp_path / "judged" / found.backend / SAXPY / "naive" / "n1x")
@@ -382,15 +460,16 @@ def test_a_kernel_run_has_iters_device_times_and_their_median(listed, harness, t
     assert timing["host_wall_ms"] >= timing["median_ms"] > 0
 
 
-def test_a_missing_param_of_the_kernel_exits_1(listed, tmp_path):
-    """op00_saxpy naive on a copy of n1x without the param a: the launch asks for it, exit 1 naming it."""
+def test_a_missing_param_of_the_kernel_exits_1(listed, harness, tmp_path):
+    """op00_saxpy naive on a copy of n1x (bk_tt: of its derived case) without the param a: the launch (bk_tt: build)
+    asks for it, exit 1 naming it."""
     found = listed()
     command = iteration_command(found, tmp_path)
     if command is None:
         return
     saxpy_naive(found)
     source = tmp_path / "n1x"
-    shutil.copytree(case_dir(SAXPY, "n1x"), source)
+    shutil.copytree(case_to_run(found, harness, command, SAXPY, "naive", case_dir(SAXPY, "n1x")), source)
     manifest = manifest_of(source)
     del manifest["params"]["a"]
     (source / "manifest.json").write_text(json.dumps(manifest))
@@ -428,7 +507,8 @@ def test_saxpy_writes_the_last_partial_block(listed, harness, tmp_path, name):
         return
     case = saxpy_case(tmp_path / "cases", name, TAIL_SIZES[name])
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
-    rc = judge.runner_case(found.backend, command, line_of(saxpy_naive(found)), case)
+    rc = judge.runner_case(found.backend, command, line_of(saxpy_naive(found)), case,
+                           described(found, command, SAXPY, "naive"))
     result, message = outcome(judge.check, rc)
     assert result == "passed", message
 
@@ -444,7 +524,8 @@ def test_a_kernel_that_writes_nothing_fails_the_comparison(listed, harness, tmp_
         return
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
     line = f"{op} write_nothing kernel fp32 det"
-    rc = judge.runner_case(found.backend, check_command(found), line, case_dir(op, case))
+    rc = judge.runner_case(found.backend, check_command(found), line, case_dir(op, case),
+                           described(found, check_command(found), op, "write_nothing"))
     result, message = outcome(judge.check, rc)
     assert result == "failed" and f"reason {reason!r}" in message, message
     if reason == "nonfinite_actual":
@@ -458,9 +539,10 @@ def test_not_implemented_from_a_host_function_is_an_xfail(listed, harness, tmp_p
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_not_on(found, variant)
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
     rc = judge.runner_case(found.backend, check_command(found), f"{RELU} {variant} kernel fp32 det",
-                           case_dir(RELU, "relu2_b100"))
+                           case_dir(RELU, "relu2_b100"), described(found, check_command(found), RELU, variant))
     assert outcome(judge.check, rc) == ("xfailed", SENTINEL.format(op=RELU, variant=variant))
 
 
@@ -469,7 +551,7 @@ def test_skip_op_runs_the_prepare_of_a_kernel(listed, tmp_path):
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
-    skip_on_vk(found, "prepare_under_skip_op")
+    skip_not_on(found, "prepare_under_skip_op")
     done = run(check_command(found), RELU, "prepare_not_implemented", case_dir(RELU, "relu2_b100"), tmp_path / "out",
                "--selftest", "skip-op")
     assert done.returncode == 2, describe(done)
@@ -485,8 +567,10 @@ def test_skip_op_never_calls_launch(listed, tmp_path):
     if iteration_command(found, tmp_path) is None:
         return
     out = tmp_path / "out"
-    done = run(check_command(found), RELU, "launch_not_implemented", case_dir(RELU, "relu2_b100"), out, "--selftest",
-               "skip-op")
+    # bk_tt has no launch function: its op body is the programs, and too_many_threads's are refused when compiled,
+    # before the first launch, which --selftest skip-op never comes to
+    variant = "too_many_threads" if found.backend == "tt" else "launch_not_implemented"
+    done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), out, "--selftest", "skip-op")
     assert done.returncode == 0 and done.stderr == "", describe(done)
     assert (np.load(out / "out.npy").view(np.uint8) == POISON).all()
     assert_untimed(out)
@@ -597,6 +681,7 @@ def test_the_envelope_covers_every_output(listed, harness, tmp_path):
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_not_on(found, "nondet_judged")
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
     rc = judge.runner_case(found.backend, check_command(found),
                            "op01_adam second_output_off_in_launch_2 kernel fp32 nondet", adam_case(tmp_path / "cases"))
@@ -613,7 +698,8 @@ def test_the_envelope_covers_every_output(listed, harness, tmp_path):
     ("runner", RELU, "passthrough", "relu2_b100", 0),
     ("checks", RELU, "count_launches", "relu2_b100", 1),
 ], ids=["deterministic-kernel", "built-in-kind", "failing-run"])
-def test_a_run_deletes_the_envelope_files_an_earlier_run_left(listed, tmp_path, command, op, variant, case, code):
+def test_a_run_deletes_the_envelope_files_an_earlier_run_left(listed, harness, tmp_path, command, op, variant, case,
+                                                             code):
     """The runner itself, not the harness, which empties the output directory first: <name>.min.npy and
     <name>.max.npy of every output, left in --out by an earlier run, are gone after a run of a deterministic kernel,
     of a built-in kind, and after a run that fails (count_launches, registered deterministic, ends on launch 2); a
@@ -621,12 +707,12 @@ def test_a_run_deletes_the_envelope_files_an_earlier_run_left(listed, tmp_path, 
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
-    source, out = case_dir(op, case), tmp_path / "out"
+    runner = found.command if command == "runner" else check_command(found)
+    source, out = case_to_run(found, harness, runner, op, variant, case_dir(op, case)), tmp_path / "out"
     stale = [f"{name}.{key}.npy" for name in manifest_of(source)["expected"] for key in ("min", "max")]
     out.mkdir()
     for name in [*stale, "notes.txt"]:
         (out / name).write_bytes(b"left by an earlier run")
-    runner = found.command if command == "runner" else check_command(found)
     done = run(runner, op, variant, source, out, "--warmup", "1", "--iters", "2")
     assert done.returncode == code, describe(done)
     left = sorted(path.name for path in out.iterdir())
@@ -639,6 +725,12 @@ HOST_FUNCTION_ERRORS = {
     "unknown_tensor": "the case has no input 'no_such_tensor' (its inputs: 'x')",
     "wrong_type": "tensor 'x' is float32, not int32",
     "unknown_tensor_in_prepare": "the case has no input 'no_such_tensor' (its inputs: 'x')",
+}
+# bk_tt's: a circular buffer larger than a core's L1 (refused when the programs are compiled, before the first launch).
+TT_HOST_FUNCTION_ERRORS = {
+    **HOST_FUNCTION_ERRORS,
+    "too_many_threads": "Statically allocated circular buffers on core range [0-0 - 0-0] grow to 4305792 B which is "
+                        "beyond max L1 size of 1572864 B",
 }
 # bk_vk's: a workgroup size the device does not allow (refused when the pipeline is created), a scratch buffer
 # created after the priming run.
@@ -654,12 +746,12 @@ def test_an_error_in_a_host_function_exits_1_with_one_line(listed, tmp_path, var
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
-    skip_on_vk(found, variant)
+    skip_not_on(found, variant)
     done = run(check_command(found), RELU, variant, case_dir(RELU, "relu2_b100"), tmp_path / "out")
     lines = done.stderr.splitlines()
     assert done.returncode == 1 and len(lines) == 1, describe(done)
     assert lines[0].startswith(f"bk_{found.backend}: error: {RELU} {variant}: "), describe(done)
-    errors = VK_HOST_FUNCTION_ERRORS if found.backend == "vk" else HOST_FUNCTION_ERRORS
+    errors = {"vk": VK_HOST_FUNCTION_ERRORS, "tt": TT_HOST_FUNCTION_ERRORS}.get(found.backend, HOST_FUNCTION_ERRORS)
     assert errors[variant] in lines[0], describe(done)
     assert not (tmp_path / "out").exists()
 
@@ -695,7 +787,8 @@ def test_the_timed_interval_holds_neither_restore_nor_poison(listed, tmp_path, o
     median device time of empty_launch, which launches an empty kernel, is at most EMPTY_FRACTION of the median of
     the variant that does once, inside its launch, the reset's work for that output: copy_once copies the in-place
     y (a restore), fill_once fills the output that is not in place with 0xFF bytes (a poison). A restore or a poison
-    moved into the timed interval would add that work to every interval, the empty one's included."""
+    moved into the timed interval would add that work to every interval, the empty one's included. For bk_tt, whose
+    restore and poison are transfers from the host, the empty launch's host wall-clock time is held to the bound too."""
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
@@ -704,15 +797,20 @@ def test_the_timed_interval_holds_neither_restore_nor_poison(listed, tmp_path, o
         zeros = np.zeros(LARGE, np.float32)
         case = write_case(work_dir / "cases", op, "large", {name: zeros for name in inputs}, {output: [LARGE]},
                           {"a": 2.5} if op == SAXPY else {})
-        median = {}
+        median, wall = {}, {}
         for variant in ("empty_launch", work):
             out = work_dir / variant
             done = run(check_command(found), op, variant, case, out, "--warmup", "3", "--iters", "20")
             assert done.returncode == 0, describe(done)
-            median[variant] = timing_of(out)["median_ms"]
+            median[variant], wall[variant] = timing_of(out)["median_ms"], timing_of(out)["host_wall_ms"]
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     assert median["empty_launch"] <= EMPTY_FRACTION * median[work], median
+    if found.backend == "tt":
+        # bk_tt's device time is the kernels' own duration, which a transfer from the host never enters: the host wall
+        # clock, which spans the enqueue and the wait for the programs, is held to the same bound (measured on the
+        # p150a: an empty launch 0.04-0.09 ms, fill_once 5.0 ms, copy_once 11.7 ms of device time)
+        assert wall["empty_launch"] <= EMPTY_FRACTION * median[work], (wall, median)
 
 
 def test_the_device_time_covers_every_kernel_of_a_launch(listed, tmp_path):
@@ -743,6 +841,7 @@ def test_a_nondeterministic_kernel_within_the_bound_in_every_launch_passes(liste
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_not_on(found, "nondet_judged")
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
     rc = judge.runner_case(found.backend, check_command(found), f"{SAXPY} nondet_within_bound kernel fp32 nondet",
                            case_dir(SAXPY, "n1x"))
@@ -767,6 +866,7 @@ def test_a_nondeterministic_kernel_out_of_the_bound_in_one_launch_fails(listed, 
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_not_on(found, "nondet_judged")
     judge = harness.isolated(tmp_path / "judged", warmup=warmup, iters=iters)
     rc = judge.runner_case(found.backend, check_command(found), f"{SAXPY} {variant} kernel fp32 nondet",
                            case_dir(SAXPY, "n1x"))
@@ -795,7 +895,8 @@ def kernel_outcome(found, harness, tmp_path, op, variant, case):
     """Harness.check of the check runner's kernel variant (registered fp32 det) on case."""
     judge = harness.isolated(tmp_path / "judged", warmup=1, iters=2)
     line = f"{op} {variant} kernel fp32 det"
-    return outcome(judge.check, judge.runner_case(found.backend, check_command(found), line, case))
+    return outcome(judge.check, judge.runner_case(found.backend, check_command(found), line, case,
+                                                  described(found, check_command(found), op, variant)))
 
 
 def test_the_copy_of_the_guard_tests_passes(listed, harness, tmp_path):
@@ -818,6 +919,24 @@ GUARD_WRITES = {
     # out[n] = x[n]: x's marker copied over out's, which differs from it
     "copy_one_past_end": ("output 'out' (1000 elements)", "after the end of", 1000, 1, 0x7FC5A001, 0x7FC5A000),
 }
+# bk_tt's, its guards whole pages after the padded tile (1024 elements, 8192 a guard), a block one tile
+# (backends/tt/buffer.h): the first element of the guard after the end, one page there, the last element of the guard
+# before the start, one page there; the copy one page too far.
+TT_GUARD_WRITES = {
+    "write_after_end_1": ("output 'out' (1000 elements, stored as 1024)", "after the end of", 1024, 1, 0x7FC5A001, 0),
+    "write_after_end_block": ("output 'out' (1000 elements, stored as 1024)", "after the end of", 1024, 1024,
+                              0x7FC5A001, 0),
+    "write_before_start_1": ("output 'out' (1000 elements, stored as 1024)", "before the start of", -1, 1,
+                             0x7FC5A001, 0),
+    "write_before_start_block": ("output 'out' (1000 elements, stored as 1024)", "before the start of", -1, 1024,
+                                 0x7FC5A001, 0),
+    "write_after_input": ("input 'x' (1000 elements, stored as 1024)", "after the end of", 1024, 1, 0x7FC5A000, 0),
+    "write_after_scratch": ("scratch buffer 'scratch' (16 elements, stored as 1024)", "after the end of", 1024, 1,
+                            0x7FC5A002, 0),
+    "copy_one_past_end": ("output 'out' (1000 elements, stored as 1024)", "after the end of", 1024, 1024, 0x7FC5A001,
+                          0x7FC5A000),
+}
+GUARD_ELEMENTS = {"tt": 8192}  # of each guard; 4096 (common/include/bk/guard.h) for the others
 
 
 @pytest.mark.parametrize("variant", GUARD_WRITES)
@@ -829,16 +948,16 @@ def test_a_write_out_of_range_ends_the_run_by_the_guard(listed, tmp_path, varian
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
-    skip_on_vk(found, variant)
+    skip_not_on(found, variant)
     out = tmp_path / "out"
     done = run(check_command(found), RELU, variant, positive_relu_case(tmp_path / "cases"), out, "--warmup", "1",
                "--iters", "1")
-    buffer, side, index, changed, marker, holds = GUARD_WRITES[variant]
+    buffer, side, index, changed, marker, holds = (TT_GUARD_WRITES if found.backend == "tt" else GUARD_WRITES)[variant]
     lines = done.stderr.splitlines()
     assert done.returncode == 1 and len(lines) == 1, describe(done)
     assert lines[0] == (f"bk_{found.backend}: error: {RELU} {variant}: launch 1: the guard {side} {buffer} changed, a "
                         f"write out of range: index {index} holds {holds:#010x}, not the marker {marker:#010x}; "
-                        f"{changed} of its 4096 elements changed"), describe(done)
+                        f"{changed} of its {GUARD_ELEMENTS.get(found.backend, 4096)} elements changed"), describe(done)
     assert not out.exists()
 
 
@@ -860,6 +979,7 @@ def test_the_launches_measurement_mode_adds_are_checked_like_the_others(listed, 
         return
     if found.backend == "vk":
         pytest.skip("bk_vk: measurement mode adds no launch (its lead-in is busy work, backends/vulkan/busy.h)")
+    skip_not_on(found, "measure")
     case = positive_relu_case(tmp_path / "cases")
     plain = run(check_command(found), RELU, variant, case, tmp_path / "plain", "--warmup", "1", "--iters", "2")
     assert plain.returncode == 0, describe(plain)
@@ -889,7 +1009,7 @@ def test_a_read_out_of_range_fails_the_comparison_as_not_finite(listed, harness,
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
-    skip_on_vk(found, variant)
+    skip_not_on(found, variant)
     result, message = kernel_outcome(found, harness, tmp_path, RELU, variant, positive_relu_case(tmp_path / "cases"))
     assert result == "failed" and f"reason 'nonfinite_actual': 1 of {POSITIVE} elements over" in message, message
     assert f"worst at ({index},): actual nan" in message, message
@@ -908,10 +1028,13 @@ def test_saxpy_without_its_bound_check_ends_the_run_by_the_guard(listed, harness
                "--warmup", "1", "--iters", "1")
     lines = done.stderr.splitlines()
     assert done.returncode == 1 and len(lines) == 1, describe(done)
+    # bk_tt: 1031 elements are 2 tiles, its block 4: the 2 tiles after the end, 2048 elements of y's guard
+    tensor, index, changed, of = (("1031 elements, stored as 2048", 2048, 2048, 8192) if found.backend == "tt" else
+                                  ("1031 elements", 1031, 249, 4096))
     assert re.fullmatch(rf"bk_{found.backend}: error: {SAXPY} no_bound_check: launch 1: the guard after the end of "
-                        r"in-place tensor 'y' \(1031 elements\) changed, a write out of range: index 1031 holds "
-                        r"0x[0-9a-f]{8}, not the marker 0x7fc5a001; 249 of its 4096 elements changed", lines[0]), \
-        describe(done)
+                        rf"in-place tensor 'y' \({tensor}\) changed, a write out of range: index {index} holds "
+                        rf"0x[0-9a-f]{{8}}, not the marker 0x7fc5a001; {changed} of its {of} elements changed",
+                        lines[0]), describe(done)
 
 
 # --- the inputs: the check after the last launch ------------------------------------------------------------------
@@ -958,6 +1081,8 @@ def test_a_store_into_an_input_ends_the_run(listed, tmp_path, key):
     if iteration_command(found, tmp_path) is None:
         return
     variant, first, options, last = INPUT_STORES[key]
+    if key == "in-prepare":
+        skip_not_on(found, "prepare_store")
     out = tmp_path / "out"
     done = run(check_command(found), RELU, variant, store_case(tmp_path / "cases", first), out, *options)
     lines = done.stderr.splitlines()
@@ -1034,7 +1159,7 @@ def test_without_a_store_at_the_end_the_run_passes(listed, harness, tmp_path, va
 
 
 @pytest.mark.parametrize("op", [SAXPY, "op01_adam"])
-def test_a_store_into_an_in_place_tensor_is_not_an_input_overwrite(listed, tmp_path, op):
+def test_a_store_into_an_in_place_tensor_is_not_an_input_overwrite(listed, harness, tmp_path, op):
     """An in-place tensor is written on purpose and judged by the comparison of its output, not by the check of the
     inputs: op00_saxpy naive (y in place) on n1x exits 0, and so does add_one_in_place_every_launch, which adds 1 to
     p, m and v of op01_adam in every launch; its outputs are its inputs with element [0, 0] plus 1."""
@@ -1044,7 +1169,8 @@ def test_a_store_into_an_in_place_tensor_is_not_an_input_overwrite(listed, tmp_p
         return
     if op == SAXPY:
         saxpy_naive(found)
-        done = run(command, SAXPY, "naive", case_dir(SAXPY, "n1x"), tmp_path / "saxpy", *THREE_LAUNCHES)
+        source = case_to_run(found, harness, command, SAXPY, "naive", case_dir(SAXPY, "n1x"))
+        done = run(command, SAXPY, "naive", source, tmp_path / "saxpy", *THREE_LAUNCHES)
         assert done.returncode == 0 and done.stderr == "", describe(done)
         return
     case, out = adam_case(tmp_path / "cases"), tmp_path / "adam"
@@ -1063,6 +1189,7 @@ def test_skip_op_checks_the_inputs_after_the_last_reset(listed, tmp_path):
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
+    skip_not_on(found, "prepare_store")
     out = tmp_path / "out"
     done = run(check_command(found), RELU, "input_store_in_prepare", store_case(tmp_path / "cases", 1.5), out,
                *THREE_LAUNCHES, "--selftest", "skip-op")
@@ -1129,8 +1256,9 @@ def test_the_checks_after_each_launch_are_outside_the_timer(listed, tmp_path, va
                 elapsed = time.monotonic() - started
                 assert done.returncode == 0, describe(done)
                 timing = timing_of(out)
-                # The lead-in before the first launch (bk_vk), of varying length: not a launch's
-                seconds[iters] = min(seconds[iters], elapsed - timing["power_state"]["lead_in_ms"] / 1000)
+                # The lead-in before the first launch (bk_vk), of varying length: not a launch's (bk_tt has none)
+                lead_in_ms = timing.get("power_state", {}).get("lead_in_ms", 0)
+                seconds[iters] = min(seconds[iters], elapsed - lead_in_ms / 1000)
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
     per_launch_ms = (seconds[2 + EXTRA_LAUNCHES] - seconds[2]) / EXTRA_LAUNCHES * 1000

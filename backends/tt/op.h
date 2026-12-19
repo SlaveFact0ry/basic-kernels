@@ -17,9 +17,11 @@
 //   TMPDIR=<repository>/out/bk_tt_runtime/tmp
 //                                          the temporary files of the kernel compilers (the launcher creates it)
 //   TT_METAL_PROFILER_DIR, TT_METAL_LOGS_PATH
-//                                          for `run`, <out>/tt_profiler and <out>/tt_profiler/logs (<out> from --out,
-//                                          made absolute; the launcher creates nothing there); for every other
-//                                          command, <repository>/out/bk_tt_runtime/profiler and .../profiler/logs
+//                                          for `run`, <repository>/out/bk_tt_runtime/runs/<pid>/tt_profiler and
+//                                          .../logs (the launcher's process id), which the runner moves to
+//                                          <out>/tt_profiler when the run ends well and removes when it fails
+//                                          (run_files.h); for every other command, <repository>/out/bk_tt_runtime/
+//                                          profiler and .../profiler/logs
 //   TT_LOGGER_FILE=<repository>/out/bk_tt_runtime/logs/tt_metal.log
 //                                          the TT library's own log of the last command that logged (stdout
 //                                          otherwise; created when it first logs, which a run does while it opens the
@@ -48,16 +50,25 @@
 // another compiler without a word).
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <tt-metalium/base_types.hpp>
+#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/host_api.hpp>  // what a host file builds with: CreateProgram, CreateKernel, ...
+#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/program.hpp>
+#include <tt-metalium/tensor_accessor_args.hpp>
 #include <tt-metalium/tt_backend_api_types.hpp>
 #include <vector>
 
 #include "bk/case.h"
 #include "bk/registry.h"
 #include "bk/status.h"
+#include "bk/tensor.h"
 
 namespace bk::tt {
 
@@ -114,6 +125,9 @@ struct TensorPadding {
 //   .math_fidelity  required: LoFi, HiFi2, HiFi3 or HiFi4, the fidelity of its compute kernels, which the host file
 //                   passes to ComputeConfig (OpCtx::math_fidelity). No default: ComputeConfig's own default
 //                   (HiFi4) is never taken without a word. A variant without a compute kernel states one as well.
+//                   The runner reads the fidelity of every compute kernel back from the built programs
+//                   (tt::tt_metal::detail::collect_kernel_meta, in the public header program.hpp) and ends the run
+//                   with exit 1 before its first launch when one differs.
 //   .format         required: Float32 or Float16_b, the device format of every float32 tensor without its own.
 //                   The harness gives a Float16_b input only values that bfloat16 represents exactly (it rounds
 //                   them, and judges the outputs against the reference recomputed from them); bk_tt rounds
@@ -148,11 +162,87 @@ struct VariantInfo {
   std::vector<TensorPadding> padding;
 };
 
-// What a host file's build function is given. For now it gives the registered math fidelity; the tensors, buffers
-// and programs of a run come with bk_tt's iteration path, which is not there yet (bk_tt runs no kernel yet).
+// A tensor of the case on the device, or a scratch buffer (OpCtx::alloc): its tiles in a DRAM buffer of the card,
+// one page per tile, interleaved over the DRAM banks, with guard pages before and after them (backends/tt/buffer.h).
+// A kernel reaches the tiles through an interleaved address generator, TensorAccessor(args, address(), page size),
+// whose compile-time arguments come from TensorAccessorArgs(t.buffer()): page i of the tensor is tile i of its layout
+// (View above), i from 0 to num_tiles() - 1. address() is the first tile's, past the guard pages; the buffer's own
+// address (t.buffer().address()) is the start of the guard pages and is never what a kernel takes.
+//
+// Out of range. Up to 8 pages after the last tile, and up to 8 pages before the first (a page index that wraps below
+// 0, as the address generators' uint32 page index does), are guard pages: a read there reads NaN (a bfloat16 NaN for
+// Float16_b), and a write there ends the run with exit 1 when the runner checks the guards after the launch. Not
+// caught: a write into a tile's padding elements (they belong to no element of the tensor): an output's padding is
+// left out when it is downloaded, so such a write changes nothing the comparison sees; an input's padding is compared
+// with what was uploaded after the last launch, with the rest of the input (exit 1). Also not caught: an access more
+// than 8 pages away, which lands in another buffer or in none, and an access within a page at an offset past its
+// end, which lands in the page B pages further on in the same bank (B the device's DRAM banks).
+class Tensor {
+ public:
+  virtual const std::string& name() const = 0;
+  virtual Dtype dtype() const = 0;         // the case's: F32, or I32 for the labels
+  virtual const Shape& shape() const = 0;  // the case's
+  int64_t numel() const { return element_count(shape()); }
+
+  virtual DataFormat format() const = 0;   // its device format (VariantInfo: .formats, else .format or Int32)
+  virtual View view() const = 0;           // the registration's .view
+  virtual Shape padded_shape() const = 0;  // as the device holds it (View above)
+  virtual uint32_t num_tiles() const = 0;
+  virtual uint32_t tile_bytes() const = 0;  // a page: 4096 for Float32 and Int32, 2048 for Float16_b
+
+  // The address of its first tile, the base address a kernel's address generator takes.
+  virtual uint32_t address() const = 0;
+  // The device buffer, for TensorAccessorArgs (interleaved DRAM, page size tile_bytes()).
+  virtual const ::tt::tt_metal::distributed::MeshBuffer& buffer() const = 0;
+
+ protected:
+  ~Tensor() = default;
+};
+
+// What a host file's build function is given. A name that the case does not have, a param that is missing or of
+// another type, and alloc outside build are errors: the runner exits 1 with the reason, "<op> <variant>: " first.
 class OpCtx {
  public:
-  // The registration's .math_fidelity: what the host file passes as ComputeConfig's math_fidelity.
+  // An input by its manifest name. An in-place tensor (a name in the manifest's inputs and expected, CONTEXT §6) is
+  // an input and an output: in() and out() give the same buffer. A kernel must not write an input that is not in
+  // place: the runner compares every such input, padding included, with what it uploaded after the last launch, and a
+  // difference ends the run with exit 1 (common/include/bk/driver.h). Inputs are not restored between launches, so
+  // every later launch reads the changed values, and a store whose bytes a later store puts back is not detected.
+  virtual const Tensor& in(std::string_view name) const = 0;
+
+  // An output by its manifest name. At the start of every iteration an in-place output holds its input's tiles (its
+  // padding the registered padding value) and every other output holds 0xFF bytes in every tile (a NaN in Float32
+  // and in Float16_b): the op writes all of its outputs, and any initialisation they need (zero-filling before an
+  // accumulation) is part of the op, inside the timer. After every launch the runner downloads every output, outside
+  // the timer; a variant registered .deterministic = true must give the same bits in every launch as in the first
+  // (exit 1 otherwise).
+  virtual const Tensor& out(std::string_view name) = 0;
+
+  // A param of the manifest as float32 (an integer or a real number within its range) or as int64 (an integer).
+  virtual float param_f32(std::string_view name) const = 0;
+  virtual int64_t param_i64(std::string_view name) const = 0;
+
+  // A scratch buffer under name: a tensor of rank 1, bytes / (its element's bytes) elements of format, in tiles as a
+  // case's tensor is, zero-filled when created and then left as the op leaves it (no restore, no poison), with guard
+  // pages as a case's tensor has. Created in build only; the same name and size give the same buffer again.
+  virtual const Tensor& alloc(std::string_view name, size_t bytes, DataFormat format = DataFormat::Float32) = 0;
+
+  // The absolute path of a kernel source, relative to the runner's kernel directory (backends/tt/kernels/), e.g.
+  // c.kernel_path("dataflow/op00_saxpy_naive_read.cpp"), for CreateKernel.
+  virtual std::string kernel_path(std::string_view relative) const = 0;
+
+  // The open device, for the device's facts a host setting may need (its compute grid, its clock).
+  virtual ::tt::tt_metal::distributed::MeshDevice& device() = 0;
+
+  // Adds a program to the op body. Every iteration enqueues the programs in the order added, one after another on
+  // the device's command queue, then waits for them (Finish): the op body. Its device time is the sum of the programs'
+  // "DEVICE KERNEL DURATION [ns]" (the device profiler: from the first kernel's start to the last one's end, over
+  // every core of the program); what the device does between them, and the dispatch of each, is not in it.
+  virtual void add_program(::tt::tt_metal::Program program) = 0;
+
+  // The registration's .math_fidelity: what the host file passes as ComputeConfig's math_fidelity. The runner reads
+  // the fidelity of every compute kernel back from the programs once build returns, and a kernel of another fidelity
+  // ends the run with exit 1.
   virtual MathFidelity math_fidelity() const = 0;
 
  protected:
@@ -160,7 +250,8 @@ class OpCtx {
 };
 
 // The host function of a kernel variant: builds the op's programs (circular buffers, cores, kernels and their
-// arguments), once, outside the timer. NotImplemented ends the run like a stub (exit 2).
+// arguments), once, before the iterations and outside the timer; it runs nothing on the device. NotImplemented ends the
+// run like a stub (exit 2), also under --selftest skip-op, which still builds.
 using Build = Status (*)(OpCtx&);
 
 // The registration that BK_REGISTER_TT defines. Its constructor checks the TT fields (entry_problem).

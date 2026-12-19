@@ -244,7 +244,7 @@ class CudaBackend final : public Backend {
   }
 
   std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
-                                     const std::vector<HostTensor>& expected) override {
+                                     const std::vector<HostTensor>& expected, const RunArgs&) override {
     const Device device;  // declared first: closed after the buffers are freed
     RunBuffers buffers(case_, inputs);
     for (size_t i = 0; i < case_.expected().size(); ++i) {

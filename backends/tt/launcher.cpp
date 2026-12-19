@@ -9,8 +9,8 @@
 // It refuses to start (exit 1, "bk_tt: error: <reason>" as the last line of stderr) when a variable that changes the
 // card's settings beyond the process is set, when TT_METAL_RUNTIME_ROOT names another directory than the checkout the
 // build was configured with, and when that checkout has no runtime/sfpi. It creates the temporary directory and
-// nothing else: --out and its tt_profiler are the runner's to create, and a run that ends before its outputs (a stub,
-// a usage error) creates neither.
+// nothing else: a run's files of the TT runtime go to a directory of this process's under the runtime directory, which
+// the runner moves to <out>/tt_profiler when the run ends well (run_files.h); --out is the runner's to create.
 //
 // Built once per library it loads (backends/tt/CMakeLists.txt), with these definitions:
 //   BK_TT_LIBRARY       the library it loads: the runner, or a check's copy of it
@@ -18,6 +18,7 @@
 //   BK_TT_CACHE_DIR     TT_METAL_CACHE
 //   BK_TT_RUNTIME_DIR   the directory of the temporary files and of the profiler files of every command but run
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdlib>
@@ -106,14 +107,10 @@ int main(int argc, char** argv) {
     error("cannot create the temporary directory '" + temporary.string() + "': " + status.message());
     return 1;
   }
-  fs::path profiler = runtime / "profiler";
-  if (const std::string out = run_out(argc, argv); !out.empty()) {
-    profiler = fs::absolute(out, status) / "tt_profiler";
-    if (status) {
-      error("--out '" + out + "': " + status.message());
-      return 1;
-    }
-  }
+  // A run's files of the TT runtime go to a directory of this process's, which the runner moves to <out>/tt_profiler
+  // when the run ends well (run_files.h): a run that fails leaves nothing in --out.
+  const fs::path profiler =
+      run_out(argc, argv).empty() ? runtime / "profiler" : runtime / "runs" / std::to_string(getpid()) / "tt_profiler";
   const std::pair<const char*, std::string> environment[] = {
       {"TRACY_ONLY_LOCALHOST", "1"},
       {"TRACY_NO_SYS_TRACE", "1"},

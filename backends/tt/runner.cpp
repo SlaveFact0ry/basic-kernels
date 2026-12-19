@@ -5,10 +5,15 @@
 // kernels (kernels/) are compiled by the TT runtime when a run builds them, from BK_TT_KERNEL_DIR.
 //
 // info opens the device (device.h), and so do the runs of passthrough, passthrough_bf16 and zeros (run_direct): the
-// device buffers of buffer.h, the tiles of layout.h. A run on the iteration path (a kernel, or any kind under
-// --selftest skip-op) is not implemented in this runner yet: it ends with exit 1 without opening the device (a
-// kernel's run after the checks of its registration against the case). list, describe, a stub and the errors of the
-// command line, the registry and the case files need no device.
+// device buffers of buffer.h, the tiles of layout.h; and a run on the iteration path (iterations.h: a kernel, or any
+// kind under --selftest skip-op). list, describe, a stub and the errors of the command line, the registry and the case
+// files need no device.
+//
+// The device profiler, the timer of a kernel's run (tt_device_profiler), is on in a timed kernel run alone: its
+// variables are read when the TT runtime starts, as the device is first opened, so the runner sets them just before
+// (set_device_profiler), and clears them for every other command.
+#include <unistd.h>
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -17,18 +22,50 @@
 #include <ostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "bk/driver.h"
 #include "bk/error.h"
 #include "buffer.h"
 #include "device.h"
+#include "iterations.h"
 #include "launch.h"
 #include "layout.h"
 #include "op.h"
+#include "run_files.h"
 
 namespace bk::tt {
 namespace {
+
+// The device profiler's variables (rtoptions.cpp at the pinned commit): on, its records post-processed in C++, and read
+// in the middle of a run, which experimental::GetLatestProgramsPerfData needs to give each read's programs.
+constexpr const char* kProfilerVariables[] = {"TT_METAL_DEVICE_PROFILER", "TT_METAL_PROFILER_CPP_POST_PROCESS",
+                                              "TT_METAL_PROFILER_MID_RUN_DUMP"};
+
+// Sets them to 1 (on), or removes them, before the device is opened.
+void set_device_profiler(bool on) {
+  for (const char* name : kProfilerVariables) {
+    if (on) {
+      setenv(name, "1", 1);
+    } else {
+      unsetenv(name);
+    }
+  }
+}
+
+// A kernel's run with DPRINT or the watcher on: they add code to every kernel and change its time, and DPRINT writes
+// where the runner does not look. Any variable named TT_METAL_DPRINT* or TT_METAL_WATCHER* refuses it.
+void refuse_debug_tools(const Variant& variant) {
+  for (char** entry = environ; *entry != nullptr; ++entry) {
+    const std::string_view name = std::string_view(*entry).substr(0, std::string_view(*entry).find('='));
+    if (name.starts_with("TT_METAL_DPRINT") || name.starts_with("TT_METAL_WATCHER")) {
+      throw Error(variant.op + " " + variant.variant + ": " + std::string(name) +
+                  " is set: a kernel's run is refused with the TT runtime's DPRINT or watcher on (they add code to "
+                  "every kernel and change its time); unset it");
+    }
+  }
+}
 
 // The device format of a tensor of a run of the runner's own kinds: every float32 tensor Float32, or Float16_b for
 // passthrough_bf16 (describe), every int32 tensor Int32 (op.h, the labels).
@@ -41,6 +78,7 @@ class TtBackend final : public Backend {
  public:
   // Opens the device, reads its facts, closes it, then prints them (device.h).
   void info(std::ostream& out) override {
+    set_device_profiler(false);
     Device device;
     std::ostringstream facts;
     write_info(device, facts);
@@ -53,7 +91,7 @@ class TtBackend final : public Backend {
   // the order of the case, and per output that is not in place (buffer.h: zeros, guards), the inputs written, every
   // output buffer written with its expected values (passthrough, passthrough_bf16) or zeros, and read back.
   std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
-                                     const std::vector<HostTensor>& expected) override {
+                                     const std::vector<HostTensor>& expected, const RunArgs& args) override {
     std::vector<TensorLayout> input_layouts, output_layouts;
     std::vector<std::vector<std::byte>> input_tiles, output_tiles;
     for (size_t i = 0; i < case_.inputs().size(); ++i) {
@@ -68,6 +106,8 @@ class TtBackend final : public Backend {
                                                  : tilize(expected[i], output_layouts.back(), 0.0, entry.name));
     }
 
+    set_device_profiler(false);
+    RunFiles files(args.out_dir);  // declared before the device: removed after it is closed, unless kept
     Device device;
     std::vector<HostTensor> outputs;
     {
@@ -98,11 +138,12 @@ class TtBackend final : public Backend {
       }
     }
     device.close();
+    files.keep();
     return outputs;
   }
 
-  std::unique_ptr<Iterations> open_iterations(const Case& case_, const Variant& variant, const std::vector<HostTensor>&,
-                                              const RunArgs&) override {
+  std::unique_ptr<Iterations> open_iterations(const Case& case_, const Variant& variant,
+                                              const std::vector<HostTensor>& inputs, const RunArgs& args) override {
     if (variant.registration != nullptr) {  // a kernel: its registration against the case, before the device
       const auto& registration = dynamic_cast<const Registration&>(*variant.registration);
       std::string problems;
@@ -110,10 +151,10 @@ class TtBackend final : public Backend {
         problems += (problems.empty() ? "" : "; ") + problem;
       }
       if (!problems.empty()) throw Error(variant.op + " " + variant.variant + ": " + problems);
+      refuse_debug_tools(variant);
     }
-    throw Error(variant.op + " " + variant.variant +
-                ": a run on the iteration path (a kernel, or --selftest skip-op) is not implemented in this runner yet "
-                "(no device was opened)");
+    set_device_profiler(variant.registration != nullptr && args.selftest != Selftest::SkipOp);
+    return open_tt_iterations(case_, variant, inputs, args);
   }
 
   // kind; for every kind but stub, math_fidelity ("none" for the runner's own kinds, which have no compute kernel),
@@ -157,6 +198,7 @@ extern "C" int bk_tt_main(int argc, char** argv) {
                          .spec = false,
                          .drop_barrier = false,
                          .measure = false,  // --measure is a usage error: no performance state, no busy work here
-                         .describe = true},
+                         .describe = true,
+                         .power_state = false},  // no NVML: timing.json has no "measure", power_state, comparable
                         backend);
 }
