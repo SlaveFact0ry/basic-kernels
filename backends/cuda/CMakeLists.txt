@@ -43,7 +43,7 @@ target_link_libraries(bk_cuda PRIVATE bk_cuda_runner)
 set_target_properties(bk_cuda PROPERTIES LINKER_LANGUAGE CUDA)
 
 # The registry's start-up checks: bk_cuda with registrations it must refuse (checks/bad_registrations.cu) exits 1,
-# and bk_cuda itself starts. Run with `ctest --preset cuda`.
+# and bk_cuda itself starts. Run with `ctest --preset cuda`, which opens no device.
 add_executable(bk_cuda_bad_registrations checks/bad_registrations.cu)
 target_link_libraries(bk_cuda_bad_registrations PRIVATE bk_cuda_runner)
 set_target_properties(bk_cuda_bad_registrations PROPERTIES

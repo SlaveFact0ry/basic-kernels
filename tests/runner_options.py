@@ -16,8 +16,8 @@ repository on the command line, does not: pytest then reads no configuration, do
 stops with "unrecognized arguments". The same happens with --rootdir on the command line even when a test path
 is given (pytest then does not search the other arguments for its configuration). Write such a path as
 `--opt=PATH`, which is one argument and never taken for a test path, or name a test path in the repository
-(`uv run pytest tests --build-dir /elsewhere/build`, without --rootdir) or the configuration
-(`-c pyproject.toml`).
+(`uv run python scripts/with_device.py cuda,vk,tt -- uv run pytest tests --build-dir /elsewhere/build`, a device
+command like every session with the hardware runners, without --rootdir) or the configuration (`-c pyproject.toml`).
 
 A session without tests/conftest.py is refused (pytest_configure, a usage error, exit 4): the tests need it, as it
 runs the session's dump check of the cases before any test reads them and gives these options their meaning

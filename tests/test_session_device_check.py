@@ -11,7 +11,7 @@ nothing else) under --build-dir, no cases (so no dump check), and the card's sta
   handle of this user on the device node, or hugepage counters that cannot be read.
 Two ways into the runners are taken, both before any runner starts: the collection of test_runner_case (its
 parameters) and the fixture runner_lists behind `listed`, through tests/test_runner_iterations.py: the command that
-ran on a busy card in S6 (`pytest --backends=vk tests/test_runner_iterations.py`). The controls: a free card, and for
+once ran on a busy card (`pytest --backends=vk tests/test_runner_iterations.py`). The controls: a free card, and for
 the 3090 the display family on it as compute (rustdesk), start the runner's `list`.
 """
 

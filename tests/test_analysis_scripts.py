@@ -21,9 +21,10 @@ script in this process with a stand-in bk_tt and a stand-in device check).
   writes when it loads them, no root, no disassembler: exit 1, objdump never started. Otherwise every
   trisc<N>.elf.xip.elf of the kernel, of every build key and kernel hash, in sorted order, each under one "## trisc<N>
   (<role>): <path from the build directory>" line, objdump's file header left out; $TT_METAL_RUNTIME_ROOT before the
-  build's BK_TT_METAL_HOME; the root's path never printed, objdump's messages included. On the real build (skipped with
-  the reason when it has not compiled op00_saxpy_naive, as in CI): three headers per kernel directory, as many as the
-  cache's files, and trisc1's code has SFPU instructions.
+  build's BK_TT_METAL_HOME; the root's path never printed, objdump's messages included; ELFs of the kernel in the TT
+  runtime's default cache in HOME never shown or disassembled. On the real build (skipped with the reason when it has
+  not compiled op00_saxpy_naive, as in CI): three headers per kernel directory, as many as the cache's files, and
+  trisc1's code has SFPU instructions.
 - profile_tt.py: the record (RECORD_HEADER, the real record's header line) cut into launches of each program, the
   warm-up launches left out of every figure, the per-RISC columns (not the QUASAR ones), each timed launch's sum / 1e6
   against iters_ms by == (the first launch that differs named); a record or a timing.json not as described refused.
@@ -367,6 +368,29 @@ def test_tt_disasm_never_prints_the_root(tt_build):
     assert unknown.returncode == 1 and "CMakeCache.txt has no BK_TT_METAL_HOME" in unknown.stderr
     for done in (failed, missing, unknown):
         assert str(tt_build.root) not in done.stdout + done.stderr and str(empty) not in done.stdout + done.stderr
+
+
+def test_tt_disasm_reads_the_build_cache_only(tt_build):
+    """HOME holds op00_saxpy_naive's ELFs in the TT runtime's default cache (<HOME>/.cache/tt-metal-cache/<build
+    key>/kernels/...) and under the build cache's naming (<HOME>/.cache/tt-metal-cache<build key>/kernels/...): only
+    the build's six ELFs are shown and disassembled, a build without a cache still has none, and no path of HOME is
+    printed."""
+    home = tt_build.tmp_path / "home"
+    for key, kernel_hash in (("tt-metal-cache/2047", "3333"), ("tt-metal-cache2047", "4444")):
+        decoy = home / ".cache" / key / "kernels" / SAXPY_KERNEL / kernel_hash / "trisc0" / "trisc0.elf.xip.elf"
+        decoy.parent.mkdir(parents=True)
+        decoy.write_text("not an ELF: a decoy in the home directory's default cache\n")
+    done, calls = tt_build("--build-dir", tt_build.build, SAXPY_KERNEL, HOME=str(home))
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines()[0].endswith(f"/tt-cache: 6 TRISC ELF file(s) of {SAXPY_KERNEL} "
+                                                "(riscv-tt-elf-objdump -d, the SFPI toolchain's)"), done.stdout
+    headers = [line for line in done.stdout.splitlines() if line.startswith("## ")]
+    assert len(headers) == 6 and all(line.split(": ", 1)[1].startswith("tt-cache/") for line in headers), headers
+    assert len(calls) == 6 and all(call.startswith(f"objdump -d {tt_build.build}/tt-cache/") for call in calls), calls
+    nothing, calls = tt_build("--build-dir", tt_build.tmp_path / "nothing", SAXPY_KERNEL, HOME=str(home))
+    assert nothing.returncode == 1 and calls == [] and "tt-cache is not there" in nothing.stderr, nothing.stderr
+    for run in (done, nothing):
+        assert str(home) not in run.stdout + run.stderr
 
 
 def test_tt_disasm_on_the_real_build():

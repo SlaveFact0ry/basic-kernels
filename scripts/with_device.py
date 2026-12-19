@@ -9,10 +9,12 @@ Usage: uv run python scripts/with_device.py BACKEND[,BACKEND...] [--wait MINUTES
     --poll       the time between two checks while waiting, in seconds (default 30)
     COMMAND      what to run, after `--`, as given: no shell reads it
 
-Never put this script in a pipeline or before `&&`: `with_device.py … | head && cmd` and `with_device.py … && cmd`
-run `cmd` whatever the check said; the command goes after `--`. Two limits: a command that opens a backend not named
-is not checked for it, and no lock is held, so two invocations started together can both pass (the check is of that
-moment).
+The command goes after `--`: it is the only command checked. A pipeline around this script loses its verdict: in
+`with_device.py … | head && cmd` the shell reads head's status, so `cmd` runs even when this script exited 75. A
+command chained after it is not a checked command: in `with_device.py … && cmd` the shell stops at 75, but after a
+check that passed `cmd` starts once COMMAND has ended, with no check of its own. Two limits: a command that opens a
+backend not named is not checked for it, and no lock is held, so two invocations started together can both pass (the
+check is of that moment).
 
 It runs the check of scripts/device_check.py (check_backends: the same rules as `device_check.py BACKEND...`) for
 every named backend and prints its lines to stderr, prefixed "with_device: ". When every backend is available it
@@ -109,7 +111,7 @@ def main(argv=None):
     try:
         backends, wait_s, poll_s, command = parse(sys.argv[1:] if argv is None else argv)
     except UsageError as error:
-        shown = [part.strip() for part in __doc__.split("\n\n") if part.startswith(("Usage:", "Never put"))]
+        shown = [part.strip() for part in __doc__.split("\n\n") if part.startswith(("Usage:", "The command goes"))]
         print("\n\n".join(shown) + f"\n\nwith_device.py: error: {error}", file=sys.stderr)
         return EXIT_USAGE
     if not wait_until_available(backends, wait_s, poll_s):

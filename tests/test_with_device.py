@@ -12,11 +12,14 @@ The stand-in nvidia-smi (write_nvidia_smi) answers the three queries of scripts/
 - The display family of a correctness run (Xorg, gnome-shell, rustdesk, any type) is available.
 - --wait: checks again every --poll seconds and starts the command once the card is free; gives up (75) when the
   wait has passed.
-- Usage errors (no `--`, an empty command, an unknown backend) exit 64 before any check; a command that cannot be
-  started exits 127.
+- Usage errors (no `--`, an empty command, an unknown backend) exit 64 before any check, printing the usage and the
+  rule that the command goes after `--`; a command that cannot be started exits 127.
+- Why the command goes after `--`: a pipeline around the wrapper loses its 75, so a command after `&&` runs; `&&`
+  straight after the wrapper stops at 75; a command chained after it starts with no check of its own.
 """
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -78,17 +81,19 @@ def write_nvidia_smi(directory):
 
 @pytest.fixture
 def wrapper(tmp_path):
-    """run(card, *arguments) -> (completed process, log lines): with_device.py with the stand-in nvidia-smi first on
-    PATH and card (lines of the state file) as the card's state."""
+    """run(card, *arguments, shell=None) -> (completed process, log lines): with_device.py with the stand-in nvidia-smi
+    first on PATH and card (lines of the state file) as the card's state; given shell, `sh -c shell` instead, in which
+    "$1" "$2" start the wrapper."""
     smi = write_nvidia_smi(tmp_path / "path")
     state, log = tmp_path / "gpu-state", tmp_path / "calls.log"
 
-    def run(card, *arguments, timeout=60):
+    def run(card, *arguments, timeout=60, shell=None):
         state.write_text("\n".join(card) + "\n")
         for path in (log, state.with_name(state.name + ".checks")):
             path.unlink(missing_ok=True)
-        done = subprocess.run([sys.executable, str(WITH_DEVICE), *map(str, arguments)], capture_output=True,
-                              text=True, timeout=timeout, cwd=tmp_path,
+        command = ([sys.executable, str(WITH_DEVICE), *map(str, arguments)] if shell is None
+                   else ["sh", "-c", shell, "sh", sys.executable, str(WITH_DEVICE)])
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout, cwd=tmp_path,
                               env={**os.environ, "PATH": f"{smi.parent}{os.pathsep}{os.environ['PATH']}",
                                    "BK_STANDIN_GPU": str(state), "BK_STANDIN_LOG": str(log)})
         return done, log.read_text().splitlines() if log.exists() else []
@@ -159,6 +164,7 @@ def test_a_usage_error_checks_nothing_and_starts_nothing(wrapper, arguments, mes
     done, calls = wrapper(DESKTOP, *arguments)
     assert done.returncode == 64 and calls == [], done.stderr
     assert done.stderr.splitlines()[0].startswith("Usage: uv run python scripts/with_device.py BACKEND[,BACKEND...]")
+    assert "\nThe command goes after `--`: it is the only command checked." in done.stderr, done.stderr
     assert done.stderr.splitlines()[-1].startswith(f"with_device.py: error: {message}"), done.stderr
 
 
@@ -172,3 +178,21 @@ def test_no_shell_reads_the_command(wrapper, tmp_path):
     done, _ = wrapper(DESKTOP, "cuda", "--", "echo", "a", "&&", "touch", str(tmp_path / "ran"), "|", "head")
     assert done.returncode == 0 and done.stdout == f"a && touch {tmp_path / 'ran'} | head\n", done.stdout
     assert not (tmp_path / "ran").exists()
+
+
+def test_only_the_command_after_the_separator_is_checked(wrapper, tmp_path):
+    """Why the command goes after `--`. On a busy card a pipeline around the wrapper loses its 75 (the status is cat's)
+    and the command after `&&` runs; `&&` straight after the wrapper stops at 75. On a card that is free at the check
+    and that the wrapped command makes busy, the command chained after the wrapper starts all the same: the log has one
+    check, the wrapper's."""
+    busy = [*DESKTOP, ANOTHER_PROGRAM]
+    piped, chained, later = (shlex.quote(str(tmp_path / name)) for name in ("piped", "chained", "later"))
+    done, _ = wrapper(busy, shell=f'"$1" "$2" vk -- true | cat && touch {piped}')
+    assert done.returncode == 0 and (tmp_path / "piped").exists(), done.stderr
+    done, _ = wrapper(busy, shell=f'"$1" "$2" vk -- true && touch {chained}')
+    assert done.returncode == 75 and not (tmp_path / "chained").exists(), done.stderr
+    make_busy = shlex.quote(f'echo "{ANOTHER_PROGRAM}" >> "$BK_STANDIN_GPU"')
+    done, calls = wrapper(DESKTOP, shell=f'"$1" "$2" vk -- sh -c {make_busy} && touch {later}')
+    assert done.returncode == 0 and (tmp_path / "later").exists(), done.stderr
+    assert (tmp_path / "gpu-state").read_text().splitlines()[-1] == ANOTHER_PROGRAM
+    assert len([call for call in calls if call.startswith("nvidia-smi --query-gpu")]) == 1, calls
