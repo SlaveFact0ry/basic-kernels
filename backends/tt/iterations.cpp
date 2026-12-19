@@ -336,7 +336,7 @@ class TtIterations final : public Iterations {
 
   // The kernels of every program compiled before the first launch, outside the timer and the host wall clock (the
   // first enqueue would compile them otherwise); what the compilers say goes to compile.log (device.h,
-  // CompilerOutput). A failed compile is an Error with its log, and the file's path.
+  // CompilerOutput). A failed compile is an Error of one line: the compiler's first diagnostic and the log's path.
   int compile() {
     CompilerOutput compilers;
     try {
@@ -344,10 +344,9 @@ class TtIterations final : public Iterations {
         ::tt::tt_metal::detail::CompileProgram(&device_.mesh(), program);
       }
     } catch (const std::exception& error) {
-      const std::string log = compilers.save(false);
-      throw Error(tt_message(error) + (log.empty() ? "" : " (the compilers' messages: " + log + ")"));
+      throw Error(compilers.failed(error, "the kernels did not build", kKernelDir));
     }
-    compilers.save(true);
+    compilers.save();
     return 0;
   }
 

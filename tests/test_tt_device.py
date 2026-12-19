@@ -22,6 +22,12 @@ opens, and the kernels as the runner compiles its programs, as on a cold cache; 
 on stderr, and the messages are in <out>/tt_profiler/logs/compile.log, the firmware's (brisc, ncrisc, trisc) among
 them.
 
+A kernel that does not compile. The check variant kernel_does_not_build builds a compute kernel with an error of its
+own (checks/device/broken_compute.cpp, a call of a function declared nowhere): the run ends before its first launch
+with exit 1 and one short line, the compiler's first error with its file relative to the kernel directory and the path
+of <repository>/out/bk_tt_runtime/logs/compile.log, the only path on the line; that log holds the compiler's
+diagnostic; nothing is under --out and nothing under the runtime's runs/; the card is free again.
+
 A store into an input's padding. The tiles of an input that is not in place, padding included, are compared with
 the tiles uploaded after the last launch: a kernel that writes |x| (the right output on a case whose x has no negative
 element) and stores 1.0 into x's padding (the last tile's bottom right element of a 1000-element x), in every launch
@@ -40,6 +46,8 @@ open the device: the session's device check comes first.
 import json
 import os
 import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -239,3 +247,28 @@ def test_a_build_of_the_firmware_and_the_kernels_says_nothing_on_stderr(listed, 
     log = (out / "tt_profiler" / "logs" / "compile.log").read_text()
     built = {line.split()[1].rstrip(",") for line in log.splitlines() if line.startswith("Building ")}
     assert {"brisc", "ncrisc", "trisc0"} <= built, sorted(built)
+
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+RUNTIME = REPOSITORY / "out" / "bk_tt_runtime"  # BK_TT_RUNTIME_DIR (cmake/BkTTMetalium.cmake)
+
+
+def test_a_kernel_that_does_not_build_ends_the_run_with_one_short_line(listed, registry_backend, tmp_path):
+    command = check_runner(listed, registry_backend)
+    runs = RUNTIME / "runs"
+    before = sorted(runs.iterdir()) if runs.is_dir() else []
+    out = tmp_path / "out"
+    done = run(command, "kernel_does_not_build", case_files.cases_dir() / RELU / "relu2_b100", out)
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    log = RUNTIME / "logs" / "compile.log"
+    assert lines[0] == (f"bk_tt: error: {RELU} kernel_does_not_build: the kernels did not build: broken_compute.cpp:6: "
+                        "error: 'this_function_is_declared_nowhere' was not declared in this scope (the compilers' "
+                        f"messages: {log})"), describe(done)
+    assert "/" not in lines[0].replace(str(log), ""), "a path other than the log's on the line"
+    assert "broken_compute.cpp:6:22: error: 'this_function_is_declared_nowhere'" in log.read_text()
+    assert not out.exists()
+    assert (sorted(runs.iterdir()) if runs.is_dir() else []) == before
+    device_check = subprocess.run([sys.executable, str(REPOSITORY / "scripts" / "device_check.py"), "tt"],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+    assert device_check.returncode == 0, device_check.stdout  # the card was released

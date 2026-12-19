@@ -8,6 +8,7 @@
 #pragma once
 
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -35,18 +36,25 @@ class Device {
 };
 
 // What the TT runtime's compilers say while it builds (the firmware as the device opens, the kernels of a run's
-// programs before its first launch): the runtime prints it to std::cerr (tt_metal/jit_build/build.cpp at the pinned
-// commit), with the machine's paths, unless caught. Constructed, it catches std::cerr; save() stops and appends what
-// was caught to compile.log, in the logs directory of the command (TT_METAL_LOGS_PATH: a run's goes to
-// <out>/tt_profiler/logs when the run ends well) when the build succeeded, else in the runtime's own (TT_LOGGER_FILE's,
-// out/bk_tt_runtime/logs), and returns that file's path (empty when nothing was caught), for an error message to name.
+// programs before its first launch): the runtime prints a compiler's messages to std::cerr when the build succeeds,
+// and carries them inside its exception when it fails (tt_metal/jit_build/build.cpp at the pinned commit), with the
+// machine's paths either way. Constructed, it catches std::cerr; then one of:
+// - save(): after a build that succeeded, appends what was caught to compile.log in the command's logs directory
+//   (TT_METAL_LOGS_PATH; a run's goes to <out>/tt_profiler/logs when the run ends well);
+// - failed(error, what, sources): after a build that threw error, writes what was caught and error's whole message to
+//   compile.log in the runtime's own logs directory (TT_LOGGER_FILE's, out/bk_tt_runtime/logs; the file replaced) and
+//   returns the line to report: what (e.g. "the kernels did not build"), the compiler's first diagnostic
+//   ("<file>:<line>: error: <message>", the file relative to sources when it is there, else by its name alone; or the
+//   kernel the runtime names), and "(the compilers' messages: <that file>)".
 class CompilerOutput {
  public:
   CompilerOutput();
-  ~CompilerOutput();  // stops catching, if save() has not
+  ~CompilerOutput();  // stops catching, if neither call has
   CompilerOutput(const CompilerOutput&) = delete;
   CompilerOutput& operator=(const CompilerOutput&) = delete;
-  std::string save(bool built);
+  void save();
+  std::string failed(const std::exception& error, const std::string& what, const std::filesystem::path& sources = {});
+  std::string stop();  // std::cerr as it was; what was caught (for a failure that is not a build's: dropped)
 
  private:
   std::ostringstream caught_;

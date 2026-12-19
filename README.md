@@ -74,24 +74,27 @@ the driver holds while a process has the card open) names a live holder of any u
 `/dev/tenstorrent/*` open, or when more 1 GiB hugepages are in use than the driver's files hold; it reads the lock file
 only.
 
-The launcher refuses to start, before any TT library is loaded, when `TT_METAL_TDP_LIMIT_WATTS` is set (with it the runtime
-changes the card's power limit until the chip is reset), when `TT_METAL_RUNTIME_ROOT` names another directory than the
-configured checkout, and when the checkout has no `runtime/sfpi`. `bk_tt describe [<op> --variant <v>]` prints what a
-variant's registration says about its device tensors (math fidelity, formats, view, padding values:
-`backends/tt/op.h`), without the device; the tests read the formats from it. `bk_tt info` opens the card and prints
-its architecture, current AI clock, grids, DRAM channels and sizes. Every run but a stub's uses the card: each tensor in
-a DRAM buffer of its tiles (its registered format, view and padding value; Float32, or Float16_b for
-`passthrough_bf16`, for the runner's own kinds; Int32 for the labels), with guard pages before and after it
-(`backends/tt/buffer.h`). A kernel's host file builds its programs once (`backends/tt/op.h`, `OpCtx`); every iteration
-restores and poisons the outputs from the host, enqueues the programs and waits for them, and is timed by the device
-profiler (`tt_device_profiler`: the programs' kernel durations summed; `backends/tt/iterations.h`). A kernel's run is
-refused before the device opens when a `TT_METAL_DPRINT*` or `TT_METAL_WATCHER*` variable is set, and before its first
-launch when its programs times its launches exceed 1000 or a compute kernel's math fidelity is not the registered one.
-What the TT runtime's compilers say (the firmware's, built as the device opens on a cold cache, and the kernels') goes
-to `compile.log`, not to stderr: in the run's `tt_profiler/logs/` (`out/bk_tt_runtime/profiler/logs/` for other
-commands), or in `out/bk_tt_runtime/logs/` when the build fails, whose one-line error names that file. bk_tt's `timing.json` has neither
-`measure` nor `power_state`. After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks, the guard
-rules and the host layout's comparisons with TT-Metalium's own tilize and bfloat16 conversions, without the device.
+The launcher refuses to start, before any TT library is loaded, when `TT_METAL_TDP_LIMIT_WATTS` is set (with it
+the runtime changes the card's power limit until the chip is reset), when `TT_METAL_RUNTIME_ROOT` names another
+directory than the configured checkout, and when the checkout has no `runtime/sfpi`.
+`bk_tt describe [<op> --variant <v>]` prints what a variant's registration says about its device tensors (math
+fidelity, formats, view, padding values: `backends/tt/op.h`), without the device; the tests read the formats from it.
+`bk_tt info` opens the card and prints its architecture, current AI clock, grids, DRAM channels and sizes. Every run
+but a stub's uses the card: each tensor in a DRAM buffer of its tiles (its registered format, view and padding value;
+Float32, or Float16_b for `passthrough_bf16`, for the runner's own kinds; Int32 for the labels), with guard pages
+before and after it (`backends/tt/buffer.h`). A kernel's host file builds its programs once (`backends/tt/op.h`,
+`OpCtx`); every iteration restores and poisons the outputs from the host, enqueues the programs and waits for them,
+and is timed by the device profiler (`tt_device_profiler`: the programs' kernel durations summed;
+`backends/tt/iterations.h`). A kernel's run is refused before the device opens when a `TT_METAL_DPRINT*` or
+`TT_METAL_WATCHER*` variable is set, and before its first launch when its programs times its launches exceed 1000 or a
+compute kernel's math fidelity is not the registered one. What the TT runtime's compilers say (the firmware's, built as
+the device opens on a cold cache, and the kernels') goes to `compile.log`, not to stderr: in the run's
+`tt_profiler/logs/` (`out/bk_tt_runtime/profiler/logs/` for other commands). A build that fails ends the command with
+exit 1 and one line, the compiler's first error (`the kernels did not build: <file>:<line>: error: <message>`, the file
+relative to the kernel directory) and the path of `out/bk_tt_runtime/logs/compile.log`, which holds all the compilers
+said. bk_tt's `timing.json` has neither `measure` nor `power_state`. After a build, `ctest --preset tt` runs its
+start-up checks of the registry, the launcher's checks, the guard rules and the host layout's comparisons with
+TT-Metalium's own tilize and bfloat16 conversions, without the device.
 
 A TT kernel variant is registered in its host file (`backends/tt/op.h` has the details):
 
@@ -185,7 +188,7 @@ basic-kernels/
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
-│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/ (device/: its kernels), launcher.cpp, runner.cpp, layout.cpp, device.cpp, buffer.cpp, iterations.cpp, run_files.cpp}  # -> bk_tt
+│   └── tt/     {kernels/, host/, checks/, launcher.cpp, runner.cpp, iterations.cpp, buffer.cpp, ...}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
 ├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
 ├── notes/                    # per-op logs

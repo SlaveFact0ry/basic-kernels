@@ -253,7 +253,12 @@ class OpCtx {
 
 // The host function of a kernel variant: builds the op's programs (circular buffers, cores, kernels and their
 // arguments), once, before the iterations and outside the timer; it runs nothing on the device. NotImplemented ends the
-// run like a stub (exit 2), also under --selftest skip-op, which still builds.
+// run like a stub (exit 2), also under --selftest skip-op, which still builds. Once it returns, the runner compiles the
+// programs' kernels (not under --selftest skip-op). A kernel that does not compile ends the run there with exit 1 and
+// one line: "<op> <variant>: the kernels did not build: <file>:<line>: error: <message> (the compilers' messages:
+// <repository>/out/bk_tt_runtime/logs/compile.log)", the compiler's first error, its file relative to the kernel
+// directory (backends/tt/kernels/); the log holds all the compilers said. What they say of kernels that compile goes to
+// compile.log in the run's tt_profiler/logs, never to stderr.
 using Build = Status (*)(OpCtx&);
 
 // The registration that BK_REGISTER_TT defines. Its constructor checks the TT fields (entry_problem).

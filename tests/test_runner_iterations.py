@@ -510,9 +510,14 @@ TAIL_SIZES = {"tail_n1031": 1031, "tail_n97": 97, "tail_n1": 1, "tail_n1000": 10
 
 def saxpy_case(root, name, n):
     """root/op00_saxpy/name: x and y random float32 of n elements, a = 2.5, the fp32 expected y = a * x + y in float32
-    (NumPy, two roundings) and the fp64 one in float64."""
+    (NumPy, two roundings) and the fp64 one in float64. The elements after the last whole 1024 (bk_tt's tile, four of
+    bk_cuda's blocks of 256) have |x| of 8 or more (still so once bk_tt's derived case rounds x to bfloat16): a kernel
+    that leaves them out leaves y there off by |a * x| >= 20, far beyond every backend's limit (TT_BF16's is about
+    0.024 + 0.0088 |e|), so each size decides."""
     rng = np.random.default_rng(n)
     x, y, a = rng.standard_normal(n).astype(np.float32), rng.standard_normal(n).astype(np.float32), np.float32(2.5)
+    tail = x[n // 1024 * 1024:]
+    tail += np.copysign(np.float32(8), tail)
     fp64 = np.float64(a) * x.astype(np.float64) + y.astype(np.float64)
     return write_case(root, SAXPY, name, {"x": x, "y": y}, {"y": [n]}, {"a": 2.5}, values={"y": (a * x + y, fp64)})
 

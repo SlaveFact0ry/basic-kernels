@@ -129,6 +129,15 @@ Status fidelity_not_registered(OpCtx& c) {
   return Status::Ok;
 }
 
+// A compute kernel that does not compile (device/broken_compute.cpp): the run ends before its first launch.
+Status kernel_does_not_build(OpCtx& c) {
+  Program program = CreateProgram();
+  CreateKernel(program, c.kernel_path("broken_compute.cpp"), CoreCoord{0, 0},
+               ComputeConfig{.math_fidelity = kFidelity});
+  c.add_program(std::move(program));
+  return Status::Ok;
+}
+
 // --- The timed interval -------------------------------------------------------------------------------------------
 
 Status spin_2ms(OpCtx& c) {
@@ -350,6 +359,7 @@ BK_CHECK(op01_relu_fwd, alloc_in_prepare, alloc_in_prepare, true);
 BK_CHECK(op01_relu_fwd, unknown_tensor, unknown_tensor, true);
 BK_CHECK(op01_relu_fwd, unknown_tensor_in_prepare, unknown_tensor, true);
 BK_CHECK(op01_relu_fwd, fidelity_not_registered, fidelity_not_registered, true);
+BK_CHECK(op01_relu_fwd, kernel_does_not_build, kernel_does_not_build, true);
 BK_CHECK(op01_relu_fwd, spin_2ms, spin_2ms, true);
 BK_CHECK(op01_relu_fwd, spin_1ms_then_2ms, spin_1ms_then_2ms, true);
 BK_CHECK(op00_saxpy, empty_launch, empty_launch, true);
