@@ -327,7 +327,7 @@ NVML_REFRESH_MS = 1000  # common/include/bk/power_state.h, kNvmlRefresh
 
 
 @pytest.mark.parametrize("mode", ["off", "measure"])
-def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tmp_path, mode):
+def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tmp_path, mode, conftest_module):
     """What the runner did on the card, from timing.json's "measure" and power_state, on op00_saxpy naive with
     --warmup 0 --iters 2 (a few milliseconds of launches). Measurement mode off (the default, as in every run of the
     harness): nothing before the timed launches and nothing between them (lead-in "off", no stretch, no extra
@@ -335,8 +335,13 @@ def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tm
     (common/include/bk/power_state.h, kNvmlRefresh), do not count and the run is not comparable. With --measure: a
     lead-in that reached the reference memory clock or timed out, lasting until that window has passed, so that every
     one of the 3 samples counts; bk_vk's lead-in is stretches of its own work, also one between the two launches;
-    bk_cuda's is warm-up launches it adds. Neither depends on the state the driver chose. bk_tt records none of it
-    (no NVML card): its timing.json has neither "measure" nor power_state, and --measure is a usage error."""
+    bk_cuda's is warm-up launches it adds. Neither depends on the state the driver chose. With --measure the run also
+    records the processes on the card before its first timed launch and after its last (common/include/bk/
+    power_state.h): on the free card exactly the baseline, Xorg and gnome-shell as graphics, so no processes_reason,
+    and the run is comparable when its lead-in reached the state; without it no list. A session may run while another
+    display-family process is on the card (rustdesk: the correctness rule, scripts/device_check.py); then this test
+    skips, naming it, since such a measured run is rightly not comparable. bk_tt records none of it (no NVML card): its
+    timing.json has neither "measure" nor power_state, and --measure is a usage error."""
     found = listed()
     command = iteration_command(found, tmp_path)
     if command is None:
@@ -361,6 +366,7 @@ def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tm
     if mode == "off":
         assert (power["lead_in"], power["lead_in_ms"], power["busy_stretches"], power["extra_warmup_launches"]) == (
             "off", 0, 0, 0), power
+        assert (power["processes_before"], power["processes_after"], power["processes_reason"]) == (None, None, None)
         assert (power["samples"], power["counted"], timing["comparable"]) == (3, 0, False), power
         assert power["reason"].startswith("the state at the timed launches was not observed: 3 of 3 samples"), power
         return
@@ -371,6 +377,15 @@ def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tm
         assert power["busy_stretches"] >= 2 and power["extra_warmup_launches"] == 0, power
     else:
         assert power["busy_stretches"] == 0 and power["extra_warmup_launches"] > 0, power
+    others = [process for when in ("before", "after") for process in power[f"processes_{when}"] or []
+              if conftest_module.outside_baseline(process)]
+    if others:
+        pytest.skip(f"processes besides the baseline were on the card, so the run is rightly not comparable: {others}")
+    for when in ("before", "after"):
+        names = sorted(process["name"] for process in power[f"processes_{when}"])
+        assert names == sorted(conftest_module.PROCESS_BASELINE), power[f"processes_{when}"]
+    assert power["processes_reason"] is None, power
+    assert timing["comparable"] is (power["lead_in"] == "reached"), timing
 
 
 @pytest.mark.parametrize("how", ["direct", "skip-op"])
@@ -395,7 +410,8 @@ def test_measure_on_a_run_that_times_nothing_does_nothing(listed, tmp_path, how)
 
 def test_the_harness_runs_without_measurement_mode(listed, harness, tmp_path):
     """Harness.check, as every correctness run of these tests, never passes --measure: a kernel run it makes records
-    "measure" false, no lead-in, no stretch of busy work and no added warm-up launch."""
+    "measure" false, no lead-in, no stretch of busy work, no added warm-up launch and no list of the processes on the
+    card."""
     found = listed()
     if iteration_command(found, tmp_path) is None:
         return
@@ -411,6 +427,7 @@ def test_the_harness_runs_without_measurement_mode(listed, harness, tmp_path):
     power = timing["power_state"]
     assert timing["measure"] is False, timing
     assert (power["lead_in"], power["busy_stretches"], power["extra_warmup_launches"]) == ("off", 0, 0), power
+    assert (power["processes_before"], power["processes_after"], power["processes_reason"]) == (None, None, None)
 
 
 # The timed interval from above, against the runner's own work on the card (backends/vulkan/busy.h, measurement mode)

@@ -47,8 +47,12 @@ The session:
    as `uv run pytest tests/test_dump.py`. Each requested backend's runner file is looked for. Then, before any
    runner is started, scripts/device_check.py checks the hardware backends (cuda, vk, tt) whose runner is there,
    once, read only (CONTEXT §1.7); a backend whose runner is missing starts nothing and is not checked, and fake
-   is never checked. If a device is busy or the check cannot run, the session stops (exit 2, interrupted) with
-   the check's output, and no runner is started. Then each runner's `list` is called, and for bk_tt
+   is never checked. If a device is busy (scripts/device_check.py's rules: for the RTX 3090 any process on it
+   outside the display family, Xorg, gnome-shell and rustdesk) or its state cannot be read, or the check cannot run,
+   the session stops (exit 2, interrupted) with the check's output, and no runner is started, not even `list`
+   (tests/test_session_device_check.py). The check is of that moment: a process that takes the card later in the
+   session is not seen; start a session through scripts/with_device.py, which checks just before it starts. Then
+   each runner's `list` is called, and for bk_tt
    (DESCRIBED_BACKENDS) after it the argument-less `describe` (describe_problem), never for the other runners. The
    results (Discovery) are kept on the config; the session fixture runner_lists hands the same results to
    tests/test_registry.py. The device check runs just before the first runner starts, not when the session
@@ -306,8 +310,14 @@ SPEC_BACKENDS = ("vk",)  # timing.json has "spec", {"<shader>": {"<id>": value}}
 POWER_STATE_BACKENDS = ("cuda", "vk")
 POWER_KEYS = ("reason", "max_mem_clock_mhz", "max_core_clock_mhz", "min_mem_clock_ratio", "samples", "counted",
               "before", "after", "mem_clock_mhz_min", "mem_clock_mhz_max", "core_clock_mhz_min", "core_clock_mhz_max",
-              "lead_in", "lead_in_ms", "busy_stretches", "extra_warmup_launches")
+              "lead_in", "lead_in_ms", "busy_stretches", "extra_warmup_launches", "processes_before", "processes_after",
+              "processes_reason")
 SAMPLE_KEYS = ("pstate", "mem_clock_mhz", "core_clock_mhz", "counted")
+PROCESS_KEYS = ("name", "type", "used_memory_mib")  # one process on the card, measurement mode (bk/power_state.h)
+PROCESS_TYPES = ("graphics", "compute", "compute+graphics")
+# bk/power_state.h's kBaselineProcesses (with its basis there): the processes, graphics only, a measured run may share
+# the card with and stay comparable. Not the correctness runs' display family (scripts/device_check.py).
+PROCESS_BASELINE = ("Xorg", "gnome-shell")
 LEAD_IN = re.compile(r"reached|timed out|unavailable \(.+\)|off")  # what the lead-in did (common/include/bk/driver.h)
 MIN_MEM_CLOCK_RATIO = 0.97  # bk/power_state.h's kMinMemClockRatio (PROVISIONAL there, with its basis)
 SPEC_ID = re.compile(r"0|[1-9][0-9]{0,9}")  # a specialization constant id in decimal (at most 2**32 - 1, spec_problems)
@@ -1105,10 +1115,14 @@ def power_problems(power, comparable, iters, measure):
     when every sample was read; the lowest and highest clocks null exactly when no sample counts, and a counted before
     or after between them; lead_in "reached", "timed out" or "unavailable (...)", lead_in_ms a number >= 0,
     busy_stretches and extra_warmup_launches ints >= 0, and with measure (timing.json's "measure", a bool) false the
-    lead-in "off", 0 ms, no stretch and no extra launch, with it true a lead-in that is not "off"; and "comparable"
-    true exactly when reason is null (every sample read and counted) and
-    the lowest memory clock is at least the ratio times the maximum, recomputed here. Only the memory clock decides:
-    the core clocks are recorded, not certified."""
+    lead-in "off", 0 ms, no stretch and no extra launch, with it true a lead-in that is not "off"; processes_before and
+    processes_after null or lists of exactly PROCESS_KEYS (name null or a name without "/", type one of PROCESS_TYPES,
+    used_memory_mib null or an int >= 0) and processes_reason null or a text: all three null with measure false, and
+    with it true processes_reason null exactly when both lists were read and hold only PROCESS_BASELINE processes
+    of type graphics, recomputed here; and "comparable" true exactly when reason is null (every sample read and
+    counted), the lowest memory clock is at least the ratio times the maximum, and, with measure true,
+    processes_reason is null, recomputed here. Only the memory clock decides: the core clocks are recorded, not
+    certified."""
     if not isinstance(power, dict) or sorted(power) != sorted(POWER_KEYS):
         return [f'timing.json "power_state" is {power!r}, not an object of exactly {", ".join(POWER_KEYS)}']
     problems = []
@@ -1140,6 +1154,7 @@ def power_problems(power, comparable, iters, measure):
                         f'{power["busy_stretches"]!r}, extra_warmup_launches {power["extra_warmup_launches"]!r}')
     elif measure and power["lead_in"] == "off":
         problems.append('timing.json "measure" is true, but "power_state" "lead_in" is "off"')
+    problems += process_problems(power, measure)
     samples, counted = power["samples"], power["counted"]
     if not (_is_count(samples) and 0 <= samples <= iters + 1 and _is_count(counted) and 0 <= counted <= samples):
         problems.append(f'timing.json "power_state" "samples" {samples!r} and "counted" {counted!r}: ints, '
@@ -1182,11 +1197,67 @@ def power_problems(power, comparable, iters, measure):
                                 f'are not within "{kind}_clock_mhz_min" {low} and "{kind}_clock_mhz_max" {high}')
     low = power["mem_clock_mhz_min"]
     expected = (reason is None and samples == counted == iters + 1 and low is not None
-                and power["max_mem_clock_mhz"] is not None and low >= MIN_MEM_CLOCK_RATIO * power["max_mem_clock_mhz"])
+                and power["max_mem_clock_mhz"] is not None and low >= MIN_MEM_CLOCK_RATIO * power["max_mem_clock_mhz"]
+                and not (measure and power["processes_reason"] is not None))
     if not isinstance(comparable, bool) or comparable != expected:
         problems.append(f'timing.json "comparable" is {comparable!r}; recomputed from "power_state" it is {expected} '
-                        f'(every timed sample read and counted, and the lowest memory clock {low} at least '
-                        f'{MIN_MEM_CLOCK_RATIO} of the maximum {power["max_mem_clock_mhz"]})')
+                        f'(every timed sample read and counted, the lowest memory clock {low} at least '
+                        f'{MIN_MEM_CLOCK_RATIO} of the maximum {power["max_mem_clock_mhz"]}, and in measurement mode '
+                        f'no "processes_reason": {power["processes_reason"]!r})')
+    return problems
+
+
+def outside_baseline(process):
+    """Whether a recorded process (PROCESS_KEYS) is outside PROCESS_BASELINE: not named exactly so, or not graphics
+    only."""
+    return not (process["name"] in PROCESS_BASELINE and process["type"] == "graphics")
+
+
+def process_problems(power, measure):
+    """The ways "processes_before", "processes_after" and "processes_reason" break the schema (power_problems)."""
+    problems, lists = [], {key: power[key] for key in ("processes_before", "processes_after")}
+    for key, processes in lists.items():
+        if processes is None:
+            continue
+        if not isinstance(processes, list):
+            problems.append(f'timing.json "power_state" "{key}" is {processes!r}, not null or a list')
+            continue
+        for process in processes:
+            if not isinstance(process, dict) or sorted(process) != sorted(PROCESS_KEYS):
+                problems.append(f'timing.json "power_state" "{key}" holds {process!r}, not an object of exactly '
+                                f'{", ".join(PROCESS_KEYS)}')
+            elif not (process["name"] is None or (isinstance(process["name"], str) and process["name"]
+                                                  and "/" not in process["name"])):
+                problems.append(f'timing.json "power_state" "{key}" holds the name {process["name"]!r}, not null or '
+                                "an executable's name (no path)")
+            elif process["type"] not in PROCESS_TYPES:
+                problems.append(f'timing.json "power_state" "{key}" holds the type {process["type"]!r}, not one of '
+                                f'{", ".join(PROCESS_TYPES)}')
+            elif not (process["used_memory_mib"] is None or (_is_count(process["used_memory_mib"])
+                                                             and process["used_memory_mib"] >= 0)):
+                problems.append(f'timing.json "power_state" "{key}" holds the memory {process["used_memory_mib"]!r}, '
+                                "not null or an int >= 0")
+    why = power["processes_reason"]
+    if not (why is None or (isinstance(why, str) and why)):
+        problems.append(f'timing.json "power_state" "processes_reason" is {why!r}, not null or a text')
+    if problems or not isinstance(measure, bool):
+        return problems
+    if not measure:
+        if (lists["processes_before"], lists["processes_after"], why) != (None, None, None):
+            problems.append('timing.json "measure" is false, but "power_state" records processes on the card: '
+                            f'{lists["processes_before"]!r}, {lists["processes_after"]!r}, {why!r}')
+        return problems
+    unread = [key for key, processes in lists.items() if processes is None]
+    outside = [process for processes in lists.values() if processes for process in processes
+               if outside_baseline(process)]
+    if (unread or outside) and why is None:
+        problems.append('timing.json "power_state" has no "processes_reason", but '
+                        + (f'{" and ".join(unread)} not read' if unread else
+                           f'processes outside the baseline ({", ".join(PROCESS_BASELINE)}, graphics) are on the card: '
+                           f'{outside!r}'))
+    elif not (unread or outside) and why is not None:
+        problems.append(f'timing.json "power_state" "processes_reason" is {why!r}, but both lists were read and hold '
+                        f'only the baseline ({", ".join(PROCESS_BASELINE)}, graphics)')
     return problems
 
 def spec_problems(spec, kind):

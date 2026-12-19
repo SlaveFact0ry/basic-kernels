@@ -135,14 +135,39 @@ verdict depends on it.
 
 `bk_cuda run ... --measure` and `bk_vk run ... --measure` turn on measurement mode, which `timing.json` records as
 `measure` with what the mode did in `power_state`: before the first timed launch a lead-in of up to 6 s until a fresh
-sample shows that state (`bk_cuda`: a time-based warm-up, more launches of the op itself; `bk_vk`: copies of its own
-on a second queue, which it also keeps up between its launches), all outside the timed interval, so a measured run
-takes longer: about 1 s for `bk_cuda`, 3 to 5 s for `bk_vk`. On a run that times nothing (`passthrough`,
+sample shows that state (`bk_cuda`: a time-based warm-up, more launches of the op itself; `bk_vk`: copies of its own on
+a second queue, which it also keeps up between its launches), all outside the timed interval, so a measured run takes
+longer: about 1 s for `bk_cuda`, 3 to 5 s for `bk_vk`. A measured run also records the processes on the card before its
+first timed launch and after its last (`processes_before`, `processes_after`: each one's name, type and memory, the
+runner's own left out). It is not comparable for any of three things: a memory clock below 0.97 of the maximum at a
+timed launch, a timed sample not observed, or a process on the card besides the baseline, `Xorg` and `gnome-shell` as
+graphics (`processes_reason` names it, or says why a list could not be read). That baseline is narrower than the display
+family a correctness run may share the card with ("Device commands", below). On a run that times nothing (`passthrough`,
 `passthrough_bf16`, `zeros`, any kind under `--selftest skip-op`) `--measure` is accepted and does nothing: its
 `timing.json` has no `measure`. Without it (the default, and every correctness run of the tests) the runners do only the
 launches asked for, and since their first samples then come within a second of the start, such runs are mostly not
-comparable. `scripts/timer_check.py` runs in measurement mode and shows the state, with the core clocks, beside each
-figure; given two backends it compares their runs of the same case.
+comparable. `scripts/timer_check.py` runs in measurement mode and shows the state, with the core clocks and the
+processes on the card, beside each figure; given two backends it compares their runs of the same case.
+
+## Device commands
+
+Every command that uses the RTX 3090 or the Tenstorrent card (a test session with a hardware runner, a runner's `run`
+or `info`, `scripts/timer_check.py`) is started through `scripts/with_device.py`. It runs the read-only check of
+`scripts/device_check.py` for the backends named (comma-separated) and starts the command only when every one is
+available; otherwise it prints the check and exits 75 without starting it. It decides by itself, not through a shell's
+`&&` or a pipe, and the command's exit status is its own:
+
+```bash
+uv run python scripts/with_device.py cuda -- uv run pytest --backends=cuda
+uv run python scripts/with_device.py cuda,vk,tt -- uv run pytest     # the default backends use every device
+uv run python scripts/with_device.py vk --wait 30 -- uv run python scripts/timer_check.py vk
+```
+
+`--wait MINUTES` checks again every 30 s (`--poll`) until the devices are free or the time has passed. For these runs
+the RTX 3090 is free when the only processes on it are the desktop's, the display family `Xorg`, `gnome-shell` and
+`rustdesk` (graphics or compute; matched on the executable's name), and the p150a when its chip lock is free and no
+handle or extra hugepage is in use (below). A test session also checks once, just before its first runner starts,
+and stops (exit 2) when a device is not available; `scripts/timer_check.py` checks before each of its runs.
 
 ## CPU-only checks
 

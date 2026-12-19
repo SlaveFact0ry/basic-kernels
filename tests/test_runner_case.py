@@ -694,6 +694,38 @@ TIMING_FAILURES = {
                                         "busy_stretches 3"),
     "measure-on-with-the-lead-in-off": (KERNEL, "cuda", "write_timing(**power(lead_in='off'))",
                                         '"measure" is true, but "power_state" "lead_in" is "off"'),
+    "processes-missing": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {key: value for key, value in "
+                                          "POWER.items() if key != 'processes_reason'}})", "not an object of exactly"),
+    "process-without-type": (KERNEL, "cuda", "write_timing(**power(processes_before=[{'name': 'Xorg', "
+                                             "'used_memory_mib': 167}]))",
+                             "not an object of exactly name, type, used_memory_mib"),
+    "process-name-a-path": (KERNEL, "cuda", "write_timing(**power(processes_after=[{**XORG, 'name': "
+                                            "'/usr/lib/xorg/Xorg'}, SHELL]))", "not null or an executable's name"),
+    "process-type-unknown": (KERNEL, "cuda", "write_timing(**power(processes_after=[{**XORG, 'type': 'G'}, SHELL]))",
+                             "holds the type 'G', not one of graphics, compute, compute+graphics"),
+    "process-memory-negative": (KERNEL, "cuda", "write_timing(**power(processes_after=[{**XORG, "
+                                                "'used_memory_mib': -1}]))", "holds the memory -1"),
+    "processes-reason-empty": (KERNEL, "cuda", "write_timing(**power(processes_reason=''))",
+                               '"processes_reason" is \'\', not null or a text'),
+    "measure-off-with-processes": (KERNEL, "cuda", "write_timing(**{**CUDA, 'measure': False, 'comparable': False, "
+                                                   "'power_state': {**OFF, 'processes_before': DESKTOP}})",
+                                   '"measure" is false, but "power_state" records processes on the card'),
+    # the owner's rule: anything besides Xorg and gnome-shell as graphics makes a measured run not comparable
+    "foreign-process-without-a-reason": (KERNEL, "cuda", "write_timing(**power(processes_after=[*DESKTOP, "
+                                                         "RUSTDESK]))",
+                                         'has no "processes_reason", but processes outside the baseline'),
+    "foreign-process-yet-comparable": (KERNEL, "cuda", "write_timing(**power(processes_after=[*DESKTOP, RUSTDESK], "
+                                                       "processes_reason='rustdesk (compute, 260 MiB) after'))",
+                                       "recomputed from \"power_state\" it is False"),
+    "baseline-name-as-compute": (KERNEL, "cuda", "write_timing(**power(processes_before=[{**XORG, 'type': "
+                                                 "'compute+graphics'}, SHELL]))", 'has no "processes_reason"'),
+    "baseline-name-extended": (KERNEL, "cuda", "write_timing(**power(processes_before=[{**XORG, 'name': 'Xorg2'}, "
+                                               "SHELL]))", 'has no "processes_reason"'),
+    "list-not-read-without-a-reason": (KERNEL, "cuda", "write_timing(**power(processes_before=None))",
+                                       'has no "processes_reason", but processes_before not read'),
+    "reason-with-the-baseline-alone": (KERNEL, "cuda", "write_timing(**{**power(processes_reason='made up'), "
+                                                       "'comparable': False})",
+                                       "but both lists were read and hold only the baseline"),
     "reason-empty": (KERNEL, "cuda", "write_timing(**{**CUDA, 'power_state': {**UNREAD, 'reason': ''}, "
                                      "'comparable': False})", '"reason" is \'\', not null or a text'),
     "vk-without-spec": (KERNEL, "vk", "write_timing(**VK)", "missing 'spec'"),
@@ -718,10 +750,15 @@ DEVICE_TIMINGS = '''
 P2 = {"pstate": 2, "mem_clock_mhz": 9501, "core_clock_mhz": 1695, "counted": True}
 P3 = {"pstate": 3, "mem_clock_mhz": 5001, "core_clock_mhz": 780, "counted": True}
 P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210, "counted": False}  # a stale idle reading
+XORG = {"name": "Xorg", "type": "graphics", "used_memory_mib": 167}
+SHELL = {"name": "gnome-shell", "type": "graphics", "used_memory_mib": 9}
+RUSTDESK = {"name": "rustdesk", "type": "compute", "used_memory_mib": 260}
+DESKTOP = [XORG, SHELL]  # the baseline: what is always on the card
 POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
          "samples": 5, "counted": 5, "before": P2, "after": P2, "mem_clock_mhz_min": 9501, "mem_clock_mhz_max": 9501,
          "core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695, "lead_in": "reached", "lead_in_ms": 1203.5,
-         "busy_stretches": 0, "extra_warmup_launches": 412}
+         "busy_stretches": 0, "extra_warmup_launches": 412, "processes_before": DESKTOP, "processes_after": DESKTOP,
+         "processes_reason": None}
 CUDA = {"backend": "cuda", "timer": "cudaEvent", "iters_ms": [1.0, 2.0, 4.0, 3.0], "median_ms": 2.5,
         "host_wall_ms": 2.75, "measure": True, "power_state": POWER, "comparable": True}
 VK = {**CUDA, "backend": "vk", "timer": "vk_timestamp"}
@@ -729,7 +766,8 @@ UNREAD = {**POWER, "reason": "NVML (libnvidia-ml.so.1, part of the NVIDIA driver
           "max_mem_clock_mhz": None, "max_core_clock_mhz": None, "samples": 0, "counted": 0, "before": None,
           "after": None, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None, "core_clock_mhz_min": None,
           "core_clock_mhz_max": None, "lead_in": "unavailable (NVML cannot be loaded)", "lead_in_ms": 0.0,
-          "busy_stretches": 0, "extra_warmup_launches": 0}
+          "busy_stretches": 0, "extra_warmup_launches": 0, "processes_before": None, "processes_after": None,
+          "processes_reason": "the processes on the card could not be read before the first timed launch: NVML ..."}
 # a run on an idle card without a lead-in: its first sample is NVML's stale idle reading
 COLD = {**POWER, "reason": "the state at the timed launches was not observed: 1 of 5 samples were taken within 1000 "
                            "ms of the reader's opening, when NVML can still report the state from before the run",
@@ -738,7 +776,8 @@ COLD = {**POWER, "reason": "the state at the timed launches was not observed: 1 
 # measurement mode off (the harness's runs): nothing done before the timed launches, and here none of them counted
 OFF = {**COLD, "reason": "the state at the timed launches was not observed: 5 of 5 samples ...", "counted": 0,
        "after": P8, "mem_clock_mhz_min": None, "mem_clock_mhz_max": None, "core_clock_mhz_min": None,
-       "core_clock_mhz_max": None, "lead_in": "off"}
+       "core_clock_mhz_max": None, "lead_in": "off", "processes_before": None, "processes_after": None,
+       "processes_reason": None}
 def power(**changes):
     return {**CUDA, "power_state": {**POWER, **changes}}
 '''
@@ -750,6 +789,14 @@ def test_the_harness_ratio_is_the_runners(conftest_module):
     header = (Path(__file__).resolve().parent.parent / "common" / "include" / "bk" / "power_state.h").read_text()
     (value,) = re.findall(r"inline constexpr double kMinMemClockRatio = ([0-9.]+);", header)
     assert float(value) == conftest_module.MIN_MEM_CLOCK_RATIO
+
+
+def test_the_harness_process_baseline_is_the_runners(conftest_module):
+    """The harness recomputes "processes_reason" and "comparable" with PROCESS_BASELINE, the runners'
+    kBaselineProcesses (common/include/bk/power_state.h): one list, the owner's."""
+    header = (Path(__file__).resolve().parent.parent / "common" / "include" / "bk" / "power_state.h").read_text()
+    (names,) = re.findall(r"inline constexpr std::array<std::string_view, \d+> kBaselineProcesses\{([^}]*)\};", header)
+    assert tuple(re.findall(r'"([^"]*)"', names)) == conftest_module.PROCESS_BASELINE == ("Xorg", "gnome-shell")
 
 
 @pytest.mark.parametrize("line, backend, timing, says", TIMING_FAILURES.values(), ids=TIMING_FAILURES.keys())
@@ -774,8 +821,17 @@ def test_a_timing_json_out_of_the_schema_fails(throwaway, line, backend, timing,
              "after={**P2, 'mem_clock_mhz': 6800}, mem_clock_mhz_min=6800, mem_clock_mhz_max=6800))"),
     # measurement mode off, as in every run of the harness: not comparable, nothing done before the timed launches
     ("cuda", "write_timing(**{**CUDA, 'measure': False, 'power_state': OFF, 'comparable': False})"),
+    # a measured run with rustdesk on the card as compute after its last launch: not comparable, the reason says why
+    ("cuda", "write_timing(**{**power(processes_after=[*DESKTOP, RUSTDESK], processes_reason='processes on the card "
+             "besides the baseline (Xorg and gnome-shell, graphics only): rustdesk (compute, 260 MiB) after the last "
+             "timed launch'), 'comparable': False})"),
+    # the lists could not be read: null, with the reason, not comparable
+    ("cuda", "write_timing(**{**power(processes_before=None, processes_after=None, processes_reason='the processes "
+             "on the card could not be read before the first timed launch: x; after the last timed launch: x'), "
+             "'comparable': False})"),
 ], ids=["cuda", "vk", "vk-no-pipeline", "vk-not-comparable", "cuda-state-not-read", "cuda-pstate-unknown",
-        "cuda-first-sample-not-counted", "vk-lead-in-timed-out-but-comparable", "cuda-another-card", "cuda-mode-off"])
+        "cuda-first-sample-not-counted", "vk-lead-in-timed-out-but-comparable", "cuda-another-card", "cuda-mode-off",
+        "cuda-foreign-process", "cuda-processes-not-read"])
 def test_a_device_timer_that_keeps_the_schema(throwaway, backend, timing):
     """A kernel's timing.json with its backend's timer: no timing.json problem. The run passes where
     tests/tolerances.py has the backend's key (cuda), and fails on "no tolerance" alone where it has none yet (vk)."""
@@ -1278,7 +1334,7 @@ def test_a_busy_device_stops_the_session_before_the_runner_starts(stand_ins, tes
     assert calls[:2] == DEVICE_CHECK_CALLS and not any(call.startswith("bk_cuda") for call in calls)
     output = done.stdout + done.stderr
     assert "not every device is available; the session is stopped, no runner was started" in output
-    assert "busy: compute process" in output and " passed" not in output
+    assert "busy: on NVIDIA GeForce RTX 3090, outside the display family" in output and " passed" not in output
 
 
 BACKEND_MODULES = ("tests/test_registry.py", "tests/test_runner_cli.py", "tests/test_runner_bad_cases.py",

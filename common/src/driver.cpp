@@ -170,6 +170,10 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
     if (!power) return;  // a runner that records no state (Runner::power_state)
     if (const std::optional<PowerSample> now = power->sample()) samples.push_back(*now);
   };
+  // Measurement mode: the processes on the card before the first timed launch and after the last (power_state.h),
+  // read outside the timed interval.
+  std::optional<ProcessLists> processes;
+  if (args.measure && power) processes.emplace();
   std::vector<double> wall_ms;
   const int64_t count = int64_t{args.warmup} + args.iters;
   // Every launch of the run, the warm-up launches the lead-in adds included: the number the checks give a launch.
@@ -185,6 +189,7 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
     if (args.measure && !skip_op && i == args.warmup) {
       lead = lead_in(*device, *power, warmup_launch);
       if (lead.not_implemented) return std::nullopt;
+      if (processes) processes->before = power->processes();
     }
     device->finish_busy();  // nothing of the work between launches runs at the reset or in the timed interval
     device->reset();
@@ -196,6 +201,7 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
     if (status == Status::NotImplemented) return std::nullopt;
     if (i >= args.warmup) {
       sample();  // after this timed launch
+      if (processes && i + 1 == count) processes->after = power->processes();
       timing.iters_ms.push_back(device->device_ms());
       wall_ms.push_back(std::chrono::duration<double, std::milli>(stop - start).count());
     }
@@ -213,7 +219,7 @@ std::optional<RunOutputs> iterate(Backend& backend, const Case& case_, const Var
     timing.host_wall_ms = median(wall_ms);
     if (power) {  // "measure" and power_state with comparable, for a runner that records the card's state
       timing.power = power_record(samples, static_cast<size_t>(args.iters) + 1, power->max_mem_clock_mhz(),
-                                  power->max_core_clock_mhz(), power->reason());
+                                  power->max_core_clock_mhz(), power->reason(), processes);
       timing.measure = args.measure;
       timing.power->lead_in = lead.outcome;
       timing.power->lead_in_ms = lead.ms;

@@ -50,6 +50,19 @@ std::string json_sample(const std::optional<PowerSample>& sample) {
 }
 
 // timing.json's "power_state" and "comparable" (bk/power_state.h), each member on a line of its own.
+// A list of processes on the card (power_state.h, GpuProcess): [{"name", "type", "used_memory_mib"}, ...], or null.
+std::string json_processes(const std::optional<std::vector<GpuProcess>>& processes) {
+  if (!processes) return "null";
+  std::string text = "[";
+  for (const GpuProcess& process : *processes) {
+    text += std::string(text.size() > 1 ? ", " : "") +
+            "{\"name\": " + (process.name ? json_string(*process.name) : std::string("null")) +
+            ", \"type\": " + json_string(process.type()) + ", \"used_memory_mib\": " +
+            (process.used_memory_mib ? std::to_string(*process.used_memory_mib) : std::string("null")) + "}";
+  }
+  return text + "]";
+}
+
 std::string json_power(const PowerRecord& power) {
   std::string text = ",\n  \"power_state\": {";
   const auto member = [&text](const char* key, const std::string& value) {
@@ -71,6 +84,10 @@ std::string json_power(const PowerRecord& power) {
   member("lead_in_ms", json_number(power.lead_in_ms));
   member("busy_stretches", std::to_string(power.busy_stretches));
   member("extra_warmup_launches", std::to_string(power.extra_warmup_launches));
+  member("processes_before", json_processes(power.processes_before));
+  member("processes_after", json_processes(power.processes_after));
+  member("processes_reason",
+         power.processes_reason.empty() ? std::string("null") : json_string(power.processes_reason));
   return text + "\n  },\n  \"comparable\": " + (power.comparable ? "true" : "false");
 }
 

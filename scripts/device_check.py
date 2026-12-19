@@ -6,15 +6,23 @@ Usage: uv run python scripts/device_check.py BACKEND [BACKEND ...]
 Prints one verdict line per backend, followed by its notes and limits.
 Exit status: 0 when every requested backend is available, 1 otherwise.
 
+To run a command on a device only when it is free, use scripts/with_device.py, which runs this check (check_backends)
+and starts the command only when every named backend is available; the pytest session (tests/conftest.py) and
+scripts/timer_check.py run the same check before their first runner starts.
+
 The check only reads: `nvidia-smi` queries, /proc, /sys, device-node metadata, the
 directory listing of the 1 GiB hugepage mount and the bytes of the Tenstorrent driver's
 chip lock file. It never opens the Tenstorrent device, never takes, writes or maps the
 lock, never resets a card, never stops a process and never starts GPU work.
 
 Rules:
-- RTX 3090: busy when `nvidia-smi --query-compute-apps` lists a process, that is a process
-  with a compute context (type C or C+G). Graphics-only processes (type G, such as the
-  display server) are listed but not counted.
+- RTX 3090: available for a correctness run only when every process on it is one of the display
+  family (DISPLAY_FAMILY: Xorg, gnome-shell, rustdesk), whatever type `nvidia-smi` gives it
+  (graphics-only G, compute C, or C+G); any other process on the card, or one whose name cannot
+  be read, makes it busy. The processes are those `nvidia-smi -q -d PIDS` lists (with their
+  type and memory) together with those `nvidia-smi --query-compute-apps` lists (gpu_processes);
+  a process's name is the last component of the executable path `nvidia-smi` reports for it,
+  compared with the names of DISPLAY_FAMILY exactly.
 - p150a: busy when
   - the chip lock of the Tenstorrent user mode driver (UMD) names a live holder, of any
     user. The driver takes this lock, TT_UMD_LOCK.CHIP_IN_USE_0_PCIe in /dev/shm, for as
@@ -103,8 +111,49 @@ def query_gpu_names() -> list[str]:
     return [line.strip() for line in output.splitlines() if line.strip()]
 
 
-def query_compute_processes() -> list[str]:
-    """Describe each process with a compute context (type C or C+G) on any NVIDIA GPU."""
+# The display family (the owner's list): the desktop's own processes on the RTX 3090, which a correctness run may
+# share the card with, whatever type nvidia-smi gives them. Matched on the executable's name exactly (GpuProcess.name).
+# Measurement mode has its own, narrower baseline (common/include/bk/power_state.h): Xorg and gnome-shell, graphics
+# only.
+DISPLAY_FAMILY = ("Xorg", "gnome-shell", "rustdesk")
+
+# What nvidia-smi prints in place of a name it cannot give (its "N/A" and bracketed notes such as "[Not Found]").
+UNREADABLE_NAMES = ("", "N/A")
+
+
+@dataclass(frozen=True)
+class GpuProcess:
+    """A process on the RTX 3090 as nvidia-smi lists it. name: the last component of the executable path nvidia-smi
+    reports ("" when it gives none: N/A or a bracketed note); kind: "G" (graphics only), "C" (compute) or "C+G", as
+    nvidia-smi gives it; used_memory_mib: None when nvidia-smi gives no number."""
+
+    pid: int
+    name: str
+    kind: str
+    used_memory_mib: int | None
+
+    def text(self) -> str:
+        memory = "?" if self.used_memory_mib is None else str(self.used_memory_mib)
+        return f"{self.name or '(name not readable)'} (pid {self.pid}, {self.kind}, {memory} MiB)"
+
+
+def process_name(reported: str) -> str:
+    """The executable's name in what nvidia-smi reports as a process's name (a path): its last component, or "" when
+    nvidia-smi gives no name."""
+    reported = reported.strip()
+    if reported in UNREADABLE_NAMES or reported.startswith("["):
+        return ""
+    return os.path.basename(reported)
+
+
+def _mib(text: str) -> int | None:
+    number = text.strip().removesuffix("MiB").strip()
+    return int(number) if number.isdigit() else None
+
+
+def query_compute_processes() -> list[GpuProcess]:
+    """Each process with a compute context (type C or C+G) on any NVIDIA GPU, from --query-compute-apps (its type
+    there is "C": the query does not tell C from C+G)."""
     output = run_nvidia_smi(
         "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"
     )
@@ -115,14 +164,14 @@ def query_compute_processes() -> list[str]:
         # The process name sits between the first and the last field and may contain ", ".
         pid, _, rest = line.partition(", ")
         name, _, used_memory = rest.rpartition(", ")
-        if not (pid and name and used_memory):
+        if not (pid.strip().isdigit() and used_memory):
             raise CheckError(f"unexpected nvidia-smi --query-compute-apps line: {line!r}")
-        processes.append(f"pid {pid} ({os.path.basename(name)}, {used_memory} MiB)")
+        processes.append(GpuProcess(int(pid), process_name(name), "C", _mib(used_memory)))
     return processes
 
 
-def query_graphics_only_processes() -> list[str]:
-    """Describe each graphics-only process (type G) listed by `nvidia-smi -q -d PIDS`."""
+def query_listed_processes() -> list[GpuProcess]:
+    """Each process `nvidia-smi -q -d PIDS` lists, of every type, with its type and memory."""
     output = run_nvidia_smi("-q", "-d", "PIDS")
     records: list[dict[str, str]] = []
     for line in output.splitlines():
@@ -134,11 +183,32 @@ def query_graphics_only_processes() -> list[str]:
             records.append({})
         if records:
             records[-1][key] = value.strip()
-    return [
-        f"pid {record['Process ID']} ({os.path.basename(record.get('Name', '?'))})"
-        for record in records
-        if record.get("Type") == "G"
-    ]
+    processes = []
+    for record in records:
+        pid = record.get("Process ID", "")
+        if not pid.isdigit():
+            raise CheckError(f"unexpected nvidia-smi -q -d PIDS process: {record!r}")
+        processes.append(GpuProcess(int(pid), process_name(record.get("Name", "")), record.get("Type", "?"),
+                                    _mib(record.get("Used GPU Memory", ""))))
+    return processes
+
+
+def gpu_processes() -> list[GpuProcess]:
+    """What is on the RTX 3090: every process `nvidia-smi -q -d PIDS` lists, and any compute process that only
+    --query-compute-apps lists, by pid. CheckError when either query fails. The verdict is check_nvidia_gpu's."""
+    compute = query_compute_processes()  # first, as before -q: the order nvidia-smi is asked in stays the same
+    listed = {process.pid: process for process in query_listed_processes()}
+    for process in compute:
+        if process.pid not in listed:
+            listed[process.pid] = process
+        elif not listed[process.pid].name and process.name:
+            listed[process.pid] = GpuProcess(process.pid, process.name, listed[process.pid].kind,
+                                             listed[process.pid].used_memory_mib)
+    return list(listed.values())
+
+
+def in_display_family(process: GpuProcess) -> bool:
+    return process.name in DISPLAY_FAMILY
 
 
 def check_nvidia_gpu() -> Verdict:
@@ -146,23 +216,21 @@ def check_nvidia_gpu() -> Verdict:
         gpu_names = query_gpu_names()
         if not gpu_names:
             return Verdict(False, "nvidia-smi lists no GPU")
-        compute_processes = query_compute_processes()
+        processes = gpu_processes()
     except CheckError as error:
         return Verdict(False, f"cannot read the GPU state: {error}")
 
     gpus = ", ".join(gpu_names)
-    if compute_processes:
-        listed = "; ".join(compute_processes)
-        verdict = Verdict(False, f"busy: compute process on {gpus}: {listed}")
+    others = [process for process in processes if not in_display_family(process)]
+    family = ", ".join(DISPLAY_FAMILY)
+    if others:
+        verdict = Verdict(False, f"busy: on {gpus}, outside the display family ({family}): "
+                                 + "; ".join(process.text() for process in others))
+    elif processes:
+        verdict = Verdict(True, f"only display-family processes on {gpus}")
     else:
-        verdict = Verdict(True, f"no compute process on {gpus}")
-
-    try:
-        graphics_processes = query_graphics_only_processes()
-        listed = "; ".join(graphics_processes) if graphics_processes else "none"
-        verdict.notes.append(f"graphics-only (type G) processes, not counted: {listed}")
-    except CheckError as error:
-        verdict.notes.append(f"graphics-only (type G) processes could not be listed: {error}")
+        verdict = Verdict(True, f"no process on {gpus}")
+    verdict.notes.append("on the card: " + ("; ".join(process.text() for process in processes) or "nothing"))
     return verdict
 
 
@@ -339,28 +407,42 @@ class ArgumentParser(argparse.ArgumentParser):
         self.exit(EXIT_NOT_AVAILABLE, f"{self.prog}: error: {message}\n")
 
 
+@dataclass
+class Report:
+    """The check of several backends: whether every one is available, and the lines main prints."""
+
+    available: bool
+    lines: list[str]
+
+
+def check_backends(backends: list[str]) -> Report:
+    """Check each backend (unique, in the given order; cuda and vk share the 3090, which is queried once)."""
+    gpu_verdict = None
+    available, lines = True, []
+    for backend in dict.fromkeys(backends):
+        if backend in GPU_BACKENDS:
+            if gpu_verdict is None:
+                gpu_verdict = check_nvidia_gpu()
+            verdict = gpu_verdict
+        elif backend == TT_BACKEND:
+            verdict = check_tt()
+        else:
+            raise ValueError(f"unknown backend {backend!r} (known: {', '.join(BACKENDS)})")
+        lines.append(f"{backend}: {'available' if verdict.available else 'NOT AVAILABLE'}: {verdict.reason}")
+        lines += [f"{backend}:   {note}" for note in verdict.notes]
+        available = available and verdict.available
+    return Report(available, lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(description="Read-only check that the shared devices are free.")
     parser.add_argument(
         "backends", nargs="+", choices=BACKENDS, metavar="BACKEND", help="cuda, vk or tt"
     )
     arguments = parser.parse_args(argv)
-
-    gpu_verdict = None  # cuda and vk share the 3090: query it once
-    all_available = True
-    for backend in dict.fromkeys(arguments.backends):  # unique, in the given order
-        if backend in GPU_BACKENDS:
-            if gpu_verdict is None:
-                gpu_verdict = check_nvidia_gpu()
-            verdict = gpu_verdict
-        else:
-            verdict = check_tt()
-        status = "available" if verdict.available else "NOT AVAILABLE"
-        print(f"{backend}: {status}: {verdict.reason}")
-        for note in verdict.notes:
-            print(f"{backend}:   {note}")
-        all_available = all_available and verdict.available
-    return EXIT_AVAILABLE if all_available else EXIT_NOT_AVAILABLE
+    report = check_backends(arguments.backends)
+    print("\n".join(report.lines))
+    return EXIT_AVAILABLE if report.available else EXIT_NOT_AVAILABLE
 
 
 if __name__ == "__main__":

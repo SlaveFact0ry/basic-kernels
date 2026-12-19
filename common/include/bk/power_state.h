@@ -16,6 +16,13 @@
 // pstate and the clocks come from separate NVML calls, which NVML refreshes at different moments: within one sample
 // they can disagree for up to one refresh (P0 with 405 MHz was seen); only the memory clock decides. "comparable"
 // qualifies the times only: no comparison of outputs depends on it.
+//
+// In measurement mode a run also records the processes on the card, before its first timed launch and after its last
+// (processes_before, processes_after: name, type, memory; the runner's own process is left out), and is not
+// comparable when either list holds a process outside kBaselineProcesses or could not be read (processes_reason). So
+// a measured run is not comparable for any of three things: a memory clock below kMinMemClockRatio of the maximum, a
+// timed sample not observed (missing, or too soon to count), a process on the card besides the baseline. A run
+// without --measure reads no list (the three keys null) and its "comparable" is decided by the clocks alone.
 #pragma once
 
 #include <array>
@@ -26,6 +33,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bk {
@@ -50,6 +58,46 @@ inline constexpr double kMinMemClockRatio = 0.97;
 // at the reference state; NVML's first change came 0.28 to 0.60 s after the process started, and with 0.6 s here one
 // 10 s run still counted a 405 MHz reading. Two grid steps.
 inline constexpr std::chrono::milliseconds kNvmlRefresh{1000};
+
+// The processes that may be on the card during a measured run without making it not comparable (the owner's
+// baseline): the desktop's display server and shell, which are always on this card as graphics-only processes. Any
+// other process at either sample makes the run not comparable, a display-family process there as compute (rustdesk,
+// or Xorg with a compute context) included. A correctness run's rule is a different one, wider on purpose
+// (scripts/device_check.py, DISPLAY_FAMILY: Xorg, gnome-shell and rustdesk, of any type, may share the card).
+// Matched on the executable's name exactly (GpuProcess::name). tests/conftest.py mirrors it as PROCESS_BASELINE.
+inline constexpr std::array<std::string_view, 2> kBaselineProcesses{"Xorg", "gnome-shell"};
+
+// A process on the card as NVML lists it. name: the last component of what nvmlSystemGetProcessName gives, the
+// process's argv[0] without its arguments (measured, driver 580.196.11), so no path or command line is kept; nullopt
+// when NVML cannot name it. graphics, compute: whether NVML lists it among the card's graphics or compute processes.
+// used_memory_mib: the GPU memory it uses, nullopt when NVML gives no number.
+struct GpuProcess {
+  std::optional<std::string> name;
+  bool graphics = false;
+  bool compute = false;
+  std::optional<unsigned long long> used_memory_mib;
+
+  std::string type() const;  // "graphics", "compute" or "compute+graphics"
+};
+
+// The processes on the card at one moment, or, as why, the reason they could not be read.
+struct ProcessList {
+  std::optional<std::vector<GpuProcess>> processes;
+  std::string why;
+};
+
+// The lists of a measured run: before its first timed launch and after its last.
+struct ProcessLists {
+  ProcessList before, after;
+};
+
+// Whether process is one of kBaselineProcesses: graphics only, and named exactly so.
+bool in_baseline(const GpuProcess& process);
+
+// Why the processes on the card make a measured run not comparable: a list that could not be read, or the processes
+// outside kBaselineProcesses in either list (named with their type and memory, and when they were seen); empty when
+// both lists were read and hold only baseline processes.
+std::string processes_reason(const ProcessLists& lists);
 
 // One reading of the card's state.
 struct PowerSample {
@@ -94,15 +142,20 @@ struct PowerRecord {
   double lead_in_ms = 0;
   int busy_stretches = 0;
   int64_t extra_warmup_launches = 0;
+  // Measurement mode only: the processes on the card before the first timed launch and after the last (nullopt: not
+  // read, or the mode is off), and processes_reason (empty: none, or the mode is off).
+  std::optional<std::vector<GpuProcess>> processes_before, processes_after;
+  std::string processes_reason;
   bool comparable = false;
 };
 
-// The record of a timed run from the samples read, in order (`timed` of them expected), the card's maximum clocks and
-// the reason the reading stopped (empty: none). comparable: every sample was read and counts, and the lowest memory
-// clock is at least kMinMemClockRatio of the maximum.
+// The record of a timed run from the samples read, in order (`timed` of them expected), the card's maximum clocks,
+// the reason the reading stopped (empty: none) and, in measurement mode, the processes on the card (nullopt with the
+// mode off). comparable: every sample was read and counts, the lowest memory clock is at least kMinMemClockRatio of
+// the maximum, and, in measurement mode, processes_reason is empty.
 PowerRecord power_record(const std::vector<PowerSample>& samples, size_t timed,
                          std::optional<unsigned> max_mem_clock_mhz, std::optional<unsigned> max_core_clock_mhz,
-                         const std::string& reason);
+                         const std::string& reason, const std::optional<ProcessLists>& processes = std::nullopt);
 
 // NVML with the handle of the card that uuid names, and the card's maximum clocks. It never throws: when the library
 // cannot be loaded, the card is not found or a call fails, reason() says why and no sample is read after that.
@@ -123,6 +176,11 @@ class PowerReader {
 
   // Whether a sample taken now would count.
   bool counting() const { return sample_counts(opened_, std::chrono::steady_clock::now()); }
+
+  // The processes on the card now, the runner's own left out (nvmlDeviceGetComputeRunningProcesses_v3 and
+  // nvmlDeviceGetGraphicsRunningProcesses_v3, by pid, and nvmlSystemGetProcessName): those of every user, as NVML lists
+  // them; or why they cannot be read.
+  ProcessList processes();
 
  private:
   struct Nvml;

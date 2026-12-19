@@ -42,13 +42,20 @@ P8 = {"pstate": 8, "mem_clock_mhz": 405, "core_clock_mhz": 210, "counted": False
 POWER = {"reason": None, "max_mem_clock_mhz": 9751, "max_core_clock_mhz": 2100, "min_mem_clock_ratio": 0.97,
          "samples": 101, "counted": 101, "before": P2, "after": P2, "mem_clock_mhz_min": 9501,
          "mem_clock_mhz_max": 9501, "core_clock_mhz_min": 1695, "core_clock_mhz_max": 1695, "lead_in": "reached",
-         "lead_in_ms": 1203.5, "busy_stretches": 412, "extra_warmup_launches": 0}
+         "lead_in_ms": 1203.5, "busy_stretches": 412, "extra_warmup_launches": 0,
+         "processes_before": [{"name": "Xorg", "type": "graphics", "used_memory_mib": 167},
+                              {"name": "gnome-shell", "type": "graphics", "used_memory_mib": 9}],
+         "processes_after": [{"name": "Xorg", "type": "graphics", "used_memory_mib": 167},
+                             {"name": "gnome-shell", "type": "graphics", "used_memory_mib": 9}],
+         "processes_reason": None}
+DESKTOP_TEXT = "Xorg (graphics, 167 MiB), gnome-shell (graphics, 9 MiB)"
+ON_THE_CARD = f"on the card: before {DESKTOP_TEXT}; after {DESKTOP_TEXT}"
 P3_RUN = {**POWER, "before": P3, "after": P2, "mem_clock_mhz_min": 5001, "core_clock_mhz_min": 780,
           "lead_in": "timed out", "lead_in_ms": 6001.25}
 P2_LINE = ("comparable true; before P2 9501/1695 MHz, after P2 9501/1695 MHz; over the 101 of 101 samples that count, "
            "memory clock 9501 to 9501 MHz, SM clock 1695 to 1695 MHz; card maximum 9751/2100 MHz, comparable from "
            "0.97 of the card's maximum memory clock; lead-in reached in 1.2 s, 412 stretches of busy work, 0 warm-up "
-           "launches added")
+           f"launches added; {ON_THE_CARD}")
 
 
 def timing(case, times=None, **changes):
@@ -111,15 +118,29 @@ STATES = {
                     "card state, n4x: comparable false; before P3 5001/780 MHz, after P2 9501/1695 MHz; over the 101 "
                     "of 101 samples that count, memory clock 5001 to 9501 MHz, SM clock 780 to 1695 MHz; card maximum "
                     "9751/2100 MHz, comparable from 0.97 of the card's maximum memory clock; lead-in timed out in "
-                    "6.0 s, 412 stretches of busy work, 0 warm-up launches added"),
+                    f"6.0 s, 412 stretches of busy work, 0 warm-up launches added; {ON_THE_CARD}"),
     "not-observed": (({**POWER, "reason": "the state at the timed launches was not observed: 1 of 101 samples ...",
                        "counted": 100, "before": P8, "lead_in": "unavailable (none)", "lead_in_ms": 0.0,
                        "busy_stretches": 0}, False),
                      "card state, n4x: comparable false; before P8 405/210 MHz (not counted), after P2 9501/1695 "
                      "MHz; over the 100 of 101 samples that count, memory clock 9501 to 9501 MHz, SM clock 1695 to "
                      "1695 MHz; card maximum 9751/2100 MHz, comparable from 0.97 of the card's maximum memory clock; "
-                     "lead-in unavailable (none) in 0.0 s, 0 stretches of busy work, 0 warm-up launches added; the "
-                     "state at the timed launches was not observed: 1 of 101 samples ..."),
+                     "lead-in unavailable (none) in 0.0 s, 0 stretches of busy work, 0 warm-up launches added; "
+                     f"{ON_THE_CARD}; the state at the timed launches was not observed: 1 of 101 samples ..."),
+    # measurement mode's process rule: rustdesk on the card as compute after the last timed launch (bk/power_state.h)
+    "another-process": (({**POWER, "processes_after": [*POWER["processes_after"],
+                                                       {"name": "rustdesk", "type": "compute", "used_memory_mib": 260}],
+                          "processes_reason": "processes on the card besides the baseline (Xorg and gnome-shell, "
+                                              "graphics only): rustdesk (compute, 260 MiB) after the last timed "
+                                              "launch"}, False),
+                        P2_LINE.replace("comparable true", "card state, n4x: comparable false").replace(
+                            f"after {DESKTOP_TEXT}", f"after {DESKTOP_TEXT}, rustdesk (compute, 260 MiB)")
+                        + "; processes on the card besides the baseline (Xorg and gnome-shell, graphics only): "
+                          "rustdesk (compute, 260 MiB) after the last timed launch"),
+    # a run without --measure records no list (and is mostly not comparable)
+    "no-list": (({**POWER, "processes_before": None, "processes_after": None}, False),
+                "card state, n4x: " + P2_LINE.replace("comparable true", "comparable false").replace(
+                    ON_THE_CARD, "no processes recorded (only in measurement mode)")),
     "flag-as-written": ((POWER, "yes"), f"card state, n4x: {P2_LINE.replace('comparable true', 'comparable \"yes\"')}"),
     "nothing-recorded": (None, 'card state, n4x: no "comparable" recorded (the run wrote no power_state)'),
 }
@@ -309,7 +330,7 @@ def test_a_busy_device_stops_the_check_before_any_runner_starts(stand_ins, tmp_p
     assert done.returncode == 1, done.stdout + done.stderr
     assert calls and all(call.startswith("nvidia-smi ") for call in calls)  # the device check ran, no runner did
     assert "the device is not available, so the run of n1x was not started" in done.stderr
-    assert "busy: compute process" in done.stderr and done.stdout == ""
+    assert "busy: on NVIDIA GeForce RTX 3090, outside the display family" in done.stderr and done.stdout == ""
     assert not (tmp_path / "out").exists()
 
 

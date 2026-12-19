@@ -2,9 +2,11 @@
 // bk_power_record: samples of the reference state (P2, 9501 of 9751 MHz), one sample at a lower state in the middle
 // of a run (before and after at P2: the run is not comparable), the threshold itself, cards with other maxima, samples
 // that do not count (too soon after the reader opened: the run is not comparable), the core clocks, a run whose
-// samples stopped, and a state that could not be read; and the decisions of measurement mode's lead-in (lead_in_step:
-// unavailable, reached, timed out, go on). Exit 0 when every case holds; exit 1 naming each that does not. Opens no
-// device.
+// samples stopped, and a state that could not be read; the decisions of measurement mode's lead-in (lead_in_step:
+// unavailable, reached, timed out, go on); and measurement mode's processes on the card (in_baseline, processes_reason
+// and power_record with the lists): the baseline alone, another process before or after, a display-family process
+// there as compute, a name that is only like a baseline name, a list that could not be read, and a run without the
+// lists. Exit 0 when every case holds; exit 1 naming each that does not. Opens no device.
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -14,9 +16,18 @@
 
 namespace {
 
+using bk::GpuProcess;
 using bk::PowerSample;
+using bk::ProcessList;
+using bk::ProcessLists;
 
 const PowerSample kP2{2, 9501, 1695}, kP3{3, 5001, 780}, kP0{0, 9751, 1860};
+
+// name, graphics, compute, MiB
+const GpuProcess kXorg{"Xorg", true, false, 167}, kShell{"gnome-shell", true, false, 9};
+const GpuProcess kRustdesk{"rustdesk", false, true, 260}, kPython{"python3", false, true, 1024};
+
+ProcessList listed(std::vector<GpuProcess> processes) { return {std::move(processes), ""}; }
 
 int failed = 0;
 
@@ -81,6 +92,47 @@ int main() {
          "no state read: everything null, not comparable");
 
   expect(bk::kMinMemClockRatio == 0.97, "kMinMemClockRatio is 0.97 (tests/conftest.py's MIN_MEM_CLOCK_RATIO too)");
+
+  // Measurement mode's processes on the card.
+  expect(bk::kBaselineProcesses.size() == 2 && bk::kBaselineProcesses[0] == "Xorg" &&
+             bk::kBaselineProcesses[1] == "gnome-shell",
+         "kBaselineProcesses is Xorg and gnome-shell (tests/conftest.py's PROCESS_BASELINE too)");
+  expect(bk::in_baseline(kXorg) && bk::in_baseline(kShell), "Xorg and gnome-shell, graphics only: in the baseline");
+  expect(!bk::in_baseline({"Xorg", true, true, 167}), "Xorg with a compute context: not in the baseline");
+  expect(!bk::in_baseline({"Xorg2", true, false, 1}) && !bk::in_baseline({"gnome-shell-x", true, false, 1}) &&
+             !bk::in_baseline({"org", true, false, 1}),
+         "names only like a baseline name: not in the baseline (matched exactly)");
+  expect(!bk::in_baseline({std::nullopt, true, false, 1}), "a process NVML cannot name: not in the baseline");
+  const ProcessLists desktop{listed({kXorg, kShell}), listed({kXorg, kShell})};
+  expect(bk::processes_reason(desktop).empty(), "the baseline before and after: no reason");
+  const auto measured = bk::power_record({kP2, kP2}, 2, 9751, 2100, "", desktop);
+  expect(measured.comparable && measured.processes_reason.empty() && measured.processes_before &&
+             measured.processes_before->size() == 2 && measured.processes_after,
+         "the baseline and P2 samples: comparable, both lists recorded");
+  const auto rustdesk = bk::power_record({kP2, kP2}, 2, 9751, 2100, "",
+                                         ProcessLists{listed({kXorg, kShell}), listed({kXorg, kShell, kRustdesk})});
+  expect(!rustdesk.comparable && rustdesk.reason.empty(), "rustdesk as compute after: not comparable, clocks fine");
+  expect(rustdesk.processes_reason ==
+             "processes on the card besides the baseline (Xorg and gnome-shell, graphics "
+             "only): rustdesk (compute, 260 MiB) after the last timed launch",
+         "rustdesk as compute after: the reason names it, its type, memory and when");
+  const auto python = bk::processes_reason({listed({kXorg, kPython}), listed({kXorg, kPython})});
+  expect(python ==
+             "processes on the card besides the baseline (Xorg and gnome-shell, graphics only): python3 "
+             "(compute, 1024 MiB) before the first timed launch; python3 (compute, 1024 MiB) after the last "
+             "timed launch",
+         "another program before and after: named at both");
+  const auto not_listed = bk::power_record(
+      {kP2, kP2}, 2, 9751, 2100, "",
+      ProcessLists{{std::nullopt, "nvmlDeviceGetComputeRunningProcesses_v3: x"}, listed({kXorg, kShell})});
+  expect(!not_listed.comparable && !not_listed.processes_before && not_listed.processes_after &&
+             not_listed.processes_reason ==
+                 "the processes on the card could not be read before the first timed launch: "
+                 "nvmlDeviceGetComputeRunningProcesses_v3: x",
+         "a list not read: null, the reason says why, not comparable");
+  const auto plain = bk::power_record({kP2, kP2}, 2, 9751, 2100, "");
+  expect(plain.comparable && !plain.processes_before && !plain.processes_after && plain.processes_reason.empty(),
+         "without --measure no list: comparable by the clocks alone");
 
   // The lead-in's decisions (lead_in_step), a 6 s timeout: no sample; a counted P2 sample; a P3 sample, or a P2 one
   // that does not count yet, before and at the timeout (timed out exactly when the time reaches it).

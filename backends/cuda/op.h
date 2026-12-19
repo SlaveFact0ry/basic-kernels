@@ -124,11 +124,16 @@ class OpCtx {
 // warm-up: the same reset, launch and checks as a requested warm-up launch, outside the timers, numbered on after them
 // in the checks' messages) until a reading counts and shows the reference memory clock, or 6 s pass; power_state's
 // extra_warmup_launches says how many it added (common/include/bk/driver.h). A launch therefore runs more often than
-// --warmup + --iters in that mode. The flag certifies the memory clock, not the core clock: a kernel bound by
-// arithmetic rather than by memory can still take a different time than its counterpart on another backend while both
-// are comparable (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only
-// about every half second, so a drop to a lower state that lasts less than one refresh, between readings or within one,
-// is not seen, and such a run can still be recorded comparable.
+// --warmup + --iters in that mode. In measurement mode the run also records the processes on the card before its first
+// timed launch and after its last (processes_before, processes_after: each process's name, type and memory, the
+// runner's own left out), so a measured run is not comparable for any of three things: a memory clock below 0.97 of the
+// maximum, a timed sample not observed, or a process on the card besides the baseline, Xorg and gnome-shell as graphics
+// (processes_reason names it, or says the list could not be read; common/include/bk/power_state.h). Without --measure
+// no list is read. The flag certifies the memory clock, not the core clock: a kernel bound by arithmetic rather than by
+// memory can still take a different time than its counterpart on another backend while both are comparable
+// (common/include/bk/power_state.h). Nor does it rule out a short drop: NVML's readings refresh only about every half
+// second, so a drop to a lower state that lasts less than one refresh, between readings or within one, is not seen, and
+// such a run can still be recorded comparable.
 struct Entry {
   Status (*prepare)(OpCtx&) = nullptr;
   Status (*launch)(OpCtx&) = nullptr;

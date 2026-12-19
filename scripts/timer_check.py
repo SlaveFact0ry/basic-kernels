@@ -71,8 +71,10 @@ Usage: uv run python scripts/timer_check.py BACKEND [BACKEND] [--build-dir DIR].
                  cannot be looked up (a symbolic link loop, a name too long), or a directory it would write in that
                  this user may not write in.
 
-Before each of the two runs, scripts/device_check.py BACKEND (CONTEXT §1.7): when the device is not available, that
-run and the ones after it are not started and the check's output is printed as the reason. (A missing runner or
+Before each of the two runs, the device check of scripts/device_check.py BACKEND (CONTEXT §1.7; its function
+check_backends, the one scripts/with_device.py runs, so the script needs no wrapper of its own and checks again
+before every run): when the device is not available, that run and the ones after it are not started and the check's
+output is printed as the reason. (A missing runner or
 case and a refused output directory are reported before the first check, as the tests do: a check that would
 start nothing reads no device.) Each run is the runner's default, --warmup 10 --iters 100, with --measure for
 bk_cuda and bk_vk.
@@ -83,6 +85,7 @@ command, exit code and last stderr lines are printed).
 """
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -116,7 +119,6 @@ OP, VARIANT = "op00_saxpy", "naive"
 CASE_N, CASE_4N = "n1x", "n4x"  # N and 4N elements (ref/case_spec.py, SAXPY_N)
 WARMUP, ITERS = 10, 100  # the runner's defaults (CONTEXT §7)
 
-DEVICE_CHECK_TIMEOUT_S = 300  # device_check.py runs up to three nvidia-smi queries of at most 30 s each
 RUN_TIMEOUT_S = 600  # the tests' --runner-timeout
 STDERR_TAIL_LINES = 20
 DIGITS = 4  # decimals of the times in ms: 0.1 us, finer than the 1.024 us step of most times seen (module docstring)
@@ -214,13 +216,14 @@ def state_line(case, power, comparable):
     """The card's state of one run as its timing.json records it, "comparable" exactly as written: the samples before
     the first timed launch and after the last (memory/SM clock), the memory and the SM clock over the samples that
     count (only the memory clock decides "comparable": bk/power_state.h), the card's maximum, what measurement mode
-    did (the lead-in, the stretches of busy work, the warm-up launches added), and the reason when there is one."""
+    did (the lead-in, the stretches of busy work, the warm-up launches added), the processes on the card before the
+    first timed launch and after the last (measurement mode: processes_line), and the reasons when there are any."""
     if comparable is ABSENT:
         return f"card state, {case}: no \"comparable\" recorded (the run wrote no power_state)"
     head = f"card state, {case}: comparable {json.dumps(comparable)}"
     if not isinstance(power, dict):
         return f"{head}; power_state {json.dumps(power)}"
-    reason = f"; {power['reason']}" if power.get("reason") is not None else ""
+    reasons = "".join(f"; {power[key]}" for key in ("reason", "processes_reason") if power.get(key) is not None)
     return (f"{head}; before {_sample(power.get('before'))}, after {_sample(power.get('after'))}; over the "
             f"{power.get('counted')} of {power.get('samples')} samples that count, memory clock "
             f"{_range(power, 'mem')}, "
@@ -228,7 +231,24 @@ def state_line(case, power, comparable):
             f"{power.get('max_core_clock_mhz')} MHz, comparable from {power.get('min_mem_clock_ratio')} of the card's "
             f"maximum memory clock; lead-in {power.get('lead_in')} in {_seconds(power.get('lead_in_ms'))}, "
             f"{power.get('busy_stretches')} stretches of busy work, {power.get('extra_warmup_launches')} warm-up "
-            f"launches added{reason}")
+            f"launches added; {processes_line(power)}{reasons}")
+
+
+def processes_line(power):
+    """The processes on the card a run recorded (measurement mode, bk/power_state.h): "on the card: before <list>;
+    after <list>", each process as "<name> (<type>, <MiB> MiB)", "not read" for a list that could not be, or that no
+    list was recorded (a run without --measure)."""
+    lists = {when: power.get(f"processes_{when}") for when in ("before", "after")}
+    if all(processes is None for processes in lists.values()) and power.get("processes_reason") is None:
+        return "no processes recorded (only in measurement mode)"
+
+    def text(processes):
+        if processes is None:
+            return "not read"
+        return ", ".join(f"{process.get('name') or '(name not readable)'} ({process.get('type')}, "
+                         f"{process.get('used_memory_mib')} MiB)" for process in processes) or "none"
+
+    return f"on the card: before {text(lists['before'])}; after {text(lists['after'])}"
 
 
 def _seconds(ms):
@@ -346,14 +366,22 @@ def report(backend, timer, paths, found):
             + " | ".join(steps(case) for case in found.finest_step)]
 
 
+def _device_check():
+    """scripts/device_check.py as a module: the check scripts/with_device.py and the pytest session run."""
+    spec = importlib.util.spec_from_file_location("device_check", DEVICE_CHECK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def device_available(backend):
-    """scripts/device_check.py BACKEND: (available, its output)."""
+    """The device check of backend, scripts/device_check.py's check_backends (the function scripts/with_device.py
+    runs): (available, its lines). A check that fails to run counts as not available."""
     try:
-        done = subprocess.run([sys.executable, str(DEVICE_CHECK), backend], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=DEVICE_CHECK_TIMEOUT_S)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        return False, f"scripts/device_check.py could not run: {error}"
-    return done.returncode == 0, (done.stdout + done.stderr).rstrip()
+        report = _device_check().check_backends([backend])
+    except Exception as error:  # noqa: BLE001 - whatever stops the check, the run must not start
+        return False, f"scripts/device_check.py could not run: {type(error).__name__}: {error}"
+    return report.available, "\n".join(report.lines)
 
 
 def refuse_unusable(out_dir):

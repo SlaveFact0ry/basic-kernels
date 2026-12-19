@@ -1,10 +1,12 @@
 #include "bk/power_state.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <map>
 
 #ifdef BK_NVML_H
 #include <nvml.h>
@@ -25,13 +27,50 @@ LeadInStep lead_in_step(const std::optional<PowerSample>& now, std::optional<uns
   return elapsed >= timeout ? LeadInStep::TimedOut : LeadInStep::GoOn;
 }
 
+std::string GpuProcess::type() const {
+  if (compute && graphics) return "compute+graphics";
+  return compute ? "compute" : "graphics";
+}
+
+bool in_baseline(const GpuProcess& process) {
+  return process.graphics && !process.compute && process.name &&
+         std::find(kBaselineProcesses.begin(), kBaselineProcesses.end(), *process.name) != kBaselineProcesses.end();
+}
+
+std::string processes_reason(const ProcessLists& lists) {
+  const std::pair<const ProcessList*, const char*> moments[] = {{&lists.before, "before the first timed launch"},
+                                                                {&lists.after, "after the last timed launch"}};
+  std::string unread, outside;
+  for (const auto& [list, when] : moments) {
+    if (!list->processes) {
+      unread += std::string(unread.empty() ? "" : "; ") + when + ": " + list->why;
+      continue;
+    }
+    for (const GpuProcess& process : *list->processes) {
+      if (in_baseline(process)) continue;
+      const std::string memory = process.used_memory_mib ? std::to_string(*process.used_memory_mib) : "?";
+      outside += std::string(outside.empty() ? "" : "; ") + process.name.value_or("(name not readable)") + " (" +
+                 process.type() + ", " + memory + " MiB) " + when;
+    }
+  }
+  std::string reason;
+  if (!unread.empty()) reason = "the processes on the card could not be read " + unread;
+  if (!outside.empty()) {
+    std::string baseline;
+    for (std::string_view name : kBaselineProcesses) baseline += (baseline.empty() ? "" : " and ") + std::string(name);
+    reason += (reason.empty() ? "" : "; ") + std::string("processes on the card besides the baseline (") + baseline +
+              ", graphics only): " + outside;
+  }
+  return reason;
+}
+
 bool sample_counts(std::chrono::steady_clock::time_point opened, std::chrono::steady_clock::time_point taken) {
   return taken - opened >= kNvmlRefresh;
 }
 
 PowerRecord power_record(const std::vector<PowerSample>& samples, size_t timed,
                          std::optional<unsigned> max_mem_clock_mhz, std::optional<unsigned> max_core_clock_mhz,
-                         const std::string& reason) {
+                         const std::string& reason, const std::optional<ProcessLists>& processes) {
   PowerRecord record;
   record.max_mem_clock_mhz = max_mem_clock_mhz;
   record.max_core_clock_mhz = max_core_clock_mhz;
@@ -57,7 +96,13 @@ PowerRecord power_record(const std::vector<PowerSample>& samples, size_t timed,
         " of " + std::to_string(record.samples) + " samples were taken within " + std::to_string(kNvmlRefresh.count()) +
         " ms of the reader's opening, when NVML can still report the state from before the run";
   }
-  record.comparable = record.reason.empty() && max_mem_clock_mhz && record.counted > 0 &&
+  if (processes) {
+    record.processes_before = processes->before.processes;
+    record.processes_after = processes->after.processes;
+    record.processes_reason = processes_reason(*processes);
+  }
+  record.comparable = record.reason.empty() && record.processes_reason.empty() && max_mem_clock_mhz &&
+                      record.counted > 0 &&
                       comparable(*record.mem_clock_mhz_min, *max_mem_clock_mhz, record.min_mem_clock_ratio);
   return record;
 }
@@ -76,6 +121,10 @@ struct PowerReader::Nvml {
   decltype(&nvmlDeviceGetPerformanceState) pstate = nullptr;
   decltype(&nvmlDeviceGetClockInfo) clock = nullptr;
   decltype(&nvmlDeviceGetMaxClockInfo) max_clock = nullptr;
+  // For the processes on the card (measurement mode): looked up when the reader opens; missing, the lists say so.
+  decltype(&nvmlDeviceGetComputeRunningProcesses_v3) compute_processes = nullptr;
+  decltype(&nvmlDeviceGetGraphicsRunningProcesses_v3) graphics_processes = nullptr;
+  decltype(&nvmlSystemGetProcessName) process_name = nullptr;
 };
 
 namespace {
@@ -115,6 +164,9 @@ PowerReader::PowerReader(const std::optional<DeviceUuid>& uuid) : nvml_(std::mak
     reason_ = "libnvidia-ml.so.1 lacks a function the reader calls";
     return;
   }
+  find(n.library, "nvmlDeviceGetComputeRunningProcesses_v3", n.compute_processes);
+  find(n.library, "nvmlDeviceGetGraphicsRunningProcesses_v3", n.graphics_processes);
+  find(n.library, "nvmlSystemGetProcessName", n.process_name);
   if (failed(n.init(), "nvmlInit_v2")) return;
   n.initialized = true;
   // The handle of the card the runner computes on, by its UUID; never written anywhere.
@@ -154,6 +206,66 @@ std::optional<PowerSample> PowerReader::sample() {
   return sample;
 }
 
+namespace {
+
+// The processes one of NVML's running-process queries lists for device, or the NVML error. Asked with room for a few
+// more than it last reported, since the list can grow between two calls.
+nvmlReturn_t running_processes(decltype(&nvmlDeviceGetComputeRunningProcesses_v3) query, nvmlDevice_t device,
+                               std::vector<nvmlProcessInfo_t>& infos) {
+  unsigned count = 0;
+  nvmlReturn_t result = query(device, &count, nullptr);
+  for (int attempt = 0; attempt < 4 && (result == NVML_ERROR_INSUFFICIENT_SIZE || result == NVML_SUCCESS); ++attempt) {
+    if (result == NVML_SUCCESS && count == 0) break;
+    infos.resize(count + 8);
+    count = static_cast<unsigned>(infos.size());
+    result = query(device, &count, infos.data());
+    if (result == NVML_SUCCESS) break;
+  }
+  infos.resize(result == NVML_SUCCESS ? count : 0);
+  return result;
+}
+
+constexpr unsigned kProcessNameBytes = 256;  // NVML crops a longer name to this length (nvml.h)
+
+}  // namespace
+
+ProcessList PowerReader::processes() {
+  if (!reason_.empty()) return {std::nullopt, reason_};
+  Nvml& n = *nvml_;
+  if (n.compute_processes == nullptr || n.graphics_processes == nullptr || n.process_name == nullptr) {
+    return {std::nullopt, "libnvidia-ml.so.1 lacks a running-process query or nvmlSystemGetProcessName"};
+  }
+  std::map<unsigned, GpuProcess> by_pid;
+  const std::pair<decltype(n.compute_processes), bool> queries[] = {{n.compute_processes, true},
+                                                                    {n.graphics_processes, false}};
+  for (const auto& [query, compute] : queries) {
+    std::vector<nvmlProcessInfo_t> infos;
+    if (const nvmlReturn_t result = running_processes(query, n.device, infos); result != NVML_SUCCESS) {
+      return {std::nullopt, std::string(compute ? "nvmlDeviceGetComputeRunningProcesses_v3"
+                                                : "nvmlDeviceGetGraphicsRunningProcesses_v3") +
+                                ": " + n.error_string(result)};
+    }
+    for (const nvmlProcessInfo_t& info : infos) {
+      if (info.pid == static_cast<unsigned>(getpid())) continue;  // the runner's own process
+      GpuProcess& process = by_pid[info.pid];
+      (compute ? process.compute : process.graphics) = true;
+      if (info.usedGpuMemory != static_cast<unsigned long long>(NVML_VALUE_NOT_AVAILABLE)) {
+        process.used_memory_mib = std::max(process.used_memory_mib.value_or(0), info.usedGpuMemory >> 20);
+      }
+    }
+  }
+  std::vector<GpuProcess> processes;
+  for (auto& [pid, process] : by_pid) {
+    std::array<char, kProcessNameBytes> name{};
+    if (n.process_name(pid, name.data(), name.size()) == NVML_SUCCESS && name[0] != '\0') {
+      const std::string text(name.data());
+      process.name = text.substr(text.find_last_of('/') + 1);  // the executable's name, not its path
+    }
+    processes.push_back(process);
+  }
+  return {std::move(processes), ""};
+}
+
 #else  // built without nvml.h: the state is never read
 
 struct PowerReader::Nvml {};
@@ -167,6 +279,8 @@ PowerReader::~PowerReader() = default;
 bool PowerReader::failed(int, const char*) { return true; }
 
 std::optional<PowerSample> PowerReader::sample() { return std::nullopt; }
+
+ProcessList PowerReader::processes() { return {std::nullopt, reason_}; }
 
 #endif
 
