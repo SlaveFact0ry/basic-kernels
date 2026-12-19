@@ -9,7 +9,7 @@
 
 하네스는 커널의 합격·불합격을 판정하는 도구입니다. 하네스가 틀리면 모든 결과가 함께 틀립니다. 그래서 단계마다 하네스 자체를 검증하고, 결과를 보고한 뒤 멈춥니다.
 
-이 파일은 저장소 루트에 `CONTEXT.md`로 두고, 수정하지 않습니다. 고칠 곳이 보이면 보고서에 적습니다.
+이 파일은 저장소 루트에 `CONTEXT.md`로 둡니다. §1 밖의 서술 문장은 단계 끝에 한 커밋으로 현재 구현에 맞추고 그 diff를 보고서에 싣습니다. §1과 그 밖의 규칙 문장은 사람에게 먼저 묻고 승인을 받은 뒤에만 고칩니다.
 
 ---
 
@@ -47,7 +47,7 @@
 아래는 알려진 사실입니다. S0에서 실제 값을 확인해 보고합니다.
 
 - **머신**: Ubuntu 22.04, 커널 6.8. RTX 3090(sm_86)과 Tenstorrent p150a가 같은 본체에 있습니다. 사람은 SSH로 접속합니다.
-- **NVIDIA**: 드라이버 580 open 커널 모듈, CUDA 12.4 툴킷. apt의 NVIDIA 저장소 우선순위는 핀되어 있습니다.
+- **NVIDIA**: 드라이버 580 open 커널 모듈, CUDA 12.4 툴킷(`scripts/profile_cuda.sh`가 쓰는 Nsight Compute `ncu` 포함). apt의 NVIDIA 저장소 우선순위는 핀되어 있습니다.
 - **Vulkan**: 3090에서 실행합니다. Vulkan 1.3, `vulkan_raii.hpp`(Vulkan-Hpp), `glslc`, `VK_LAYER_KHRONOS_validation`이 필요합니다. Ubuntu 22.04의 apt 패키지에는 `glslc`가 없어서, 사람이 준비한 Vulkan SDK의 `glslc`를 환경 변수 `VULKAN_SDK`로 받습니다. C++ 헤더·로더와 validation 레이어는 시스템 패키지(1.3.204)의 것을 씁니다. 기본 CMake는 3.22입니다. 부족한 것은 설치하지 말고 보고합니다.
 - **TT-Metalium**: tt-vggt 포크가 쓰는 것과 같은 고정 커밋을 씁니다. 경로와 커밋은 S0에서 찾아 보고하고, 사람이 확인한 뒤에 씁니다. 연결은 `find_package(TT-Metalium)`이고, 경로는 `TT_METAL_HOME`으로 받습니다.
 - **Python**: uv 환경 하나. numpy, pytest. PyTorch(CPU)는 레퍼런스 교차 검증과 bfloat16 반올림 검사(`tests/test_bf16_case.py`)용 개발 의존성입니다. threadpoolctl도 개발 의존성으로, 덤프가 BLAS를 한 스레드로 고정하고 BLAS 라이브러리를 기록하는 데 씁니다.
@@ -58,7 +58,7 @@
 
 ```text
 basic-kernels/
-├── CONTEXT.md                # this file (read-only)
+├── CONTEXT.md                # this file (rules change only with the owner's approval)
 ├── README.md                 # stub: one-paragraph description, build, CPU-only checks, layout
 ├── THIRD_PARTY_NOTICES.md    # MIT and Apache-2.0 notices for copied code, MNIST source (not redistributed)
 ├── CMakeLists.txt            # options: BK_CUDA, BK_VULKAN, BK_TT (all OFF by default)
@@ -82,21 +82,21 @@ basic-kernels/
 │   ├── fp32_bounds.py        # float32 error bounds of the fp32 expected outputs (--check)
 │   └── bf16_case.py          # rounding to bfloat16, derived cases of bk_tt variants with Float16_b inputs
 ├── cases/                    # generated, gitignored
-├── out/                      # runner outputs, gitignored
+├── out/                      # runner outputs and the scripts' (profile_cuda/, profile_tt/, timer_check/), gitignored
 ├── common/include/bk/        # tensor.h, npy_io.h, case.h, timer.h, cli.h, registry.h, ops.def, driver.h, status.h, error.h, div_up.h, guard.h, power_state.h
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, checks/, op.h, op.cu, device.*, runner.cu}  # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, op.h, run_buffers.*, busy.*, runner.cpp}  # -> bk_vk
-│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, op.*, layout.*, buffer.*, device.*, iterations.*, run_files.*, launch.h, launcher.cpp, kernel_dir.cpp, runner.cpp}  # -> bk_tt (launcher), libbk_tt_runner.so
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, checks/device/, op.*, layout.*, buffer.*, device.*, iterations.*, run_files.*, launch.h, launcher.cpp, kernel_dir.cpp, runner.cpp}  # -> bk_tt (launcher), libbk_tt_runner.so
 ├── bench/                    # human-owned microbenchmarks: cuda/, vulkan/, tt/
-├── tests/                    # conftest.py, runner_options.py, tolerances.py, compare.py, case_files.py, fake_runner.py, fp32_candidates*, tt_bf16_candidates_tolerances.md, test_*.py
+├── tests/                    # conftest.py, runner_options.py, tolerances.py, compare.py, case_files.py, fake_runner.py, fp32_candidates*, tt_bf16_candidates_tolerances.md, tt_float32_path.py, test_*.py
 ├── notes/                    # human-owned per-op logs
-└── scripts/
+└── scripts/                  # device_check.py, with_device.py, timer_check.py, timing_table.py, sass_dump.sh, profile_cuda.sh, tt_disasm.sh, profile_tt.py, fetch_mnist.sh, check_upstream.py, check_public.sh
 ```
 
 - **이름 규칙**: 바이너리는 `bk_cuda`, `bk_vk`, `bk_tt`, CMake 옵션은 `BK_*`, C++ 네임스페이스는 `bk`입니다. `ref/dlfs/`는 책 코드의 복사본이라 이름을 그대로 둡니다.
-- **파일 이름**: `op번호_이름_변형`입니다(예: `op05_col2im_atomic`). 변형 하나가 파일 하나이고, 세 백엔드·테스트·노트가 같은 이름을 씁니다.
-- **소유**: `kernels/`, `shaders/`, `host/`, `bench/`, `notes/` 안의 op별 파일은 사람이 씁니다. 에이전트는 디렉터리, 빌드 규칙, 등록 장치, `op00_saxpy`, 그리고 `backends/*/checks/`의 검사용 셰이더와 변형(일부러 틀린 것 포함)만 만듭니다. 검사용 변형은 `bk_cuda`·`bk_vk`에 등록하지 않고 검사용 바이너리에만 넣으며, 사람의 디렉터리와 분리해 둡니다.
+- **파일 이름**: `op번호_이름_변형`입니다(예: `op05_col2im_atomic`). 변형마다 자기 파일을 둡니다(CUDA는 커널 파일과 호스트 설정 파일, Vulkan은 셰이더와 호스트 설정 파일, TT는 compute 커널·dataflow 커널·호스트 설정 파일). 그 파일들의 이름은 이 이름으로 시작하고, 세 백엔드·테스트·노트가 같은 이름을 씁니다.
+- **소유**: `kernels/`, `shaders/`, `host/`, `bench/`, `notes/` 안의 op별 파일은 사람이 씁니다. 에이전트는 디렉터리, 빌드 규칙, 등록 장치, `op00_saxpy`, 그리고 `backends/*/checks/`의 검사용 셰이더와 변형(일부러 틀린 것 포함)만 만듭니다. 검사용 변형은 `bk_cuda`·`bk_vk`·`bk_tt`에 등록하지 않고 검사용 바이너리(TT는 러너 라이브러리의 검사용 사본과 그 시작 프로그램)에만 넣으며, 사람의 디렉터리와 분리해 둡니다.
 - **host/ 파일의 크기**: 사람이 쓰는 op별 호스트 설정 파일이 짧게 끝나도록 골격을 설계합니다. `op00_saxpy`의 호스트 파일이 그 본보기입니다.
 
 ## 4. 레퍼런스 (`ref/`)
@@ -150,7 +150,7 @@ basic-kernels/
 | `op05_col2im` | col2im | CUDA·Vulkan | 사람 |
 | `int_gemm_nn`, `int_maxpool_fwd`, `int_maxpool_bwd`, `int_bias_add` | 통합 학습에만 필요 | 전부 | 미정(스텁만) |
 
-**변형**은 사람이 커널을 쓰면서 정합니다(예: `op05_col2im`의 `atomic`, `gather`). 레지스트리는 (op, variant) 문자열 쌍으로 함수를 찾습니다. 모든 op, 모든 백엔드에 기본 변형 두 개를 둡니다.
+**변형**은 사람이 커널을 쓰면서 정합니다(예: `op05_col2im`의 `atomic`, `gather`). 레지스트리는 (op, variant) 문자열 쌍으로 함수를 찾습니다. 모든 op, 모든 백엔드에 기본 변형 두 개(`passthrough`, `zeros`)를 두고, TT에는 `passthrough_bf16`을 더해 셋을 둡니다.
 
 - **`passthrough`**: 기대 출력(float32)을 기기에 올렸다가 그대로 내려받습니다. 커널 없이 만듭니다(CUDA `cudaMemcpy`, Vulkan 버퍼 복사, TT 버퍼 쓰기·읽기). 결과는 비트 단위로 같아야 합니다. TT는 Float32 타일 형식으로 왕복시켜 tilize/untilize 경로를 함께 검증하고, `passthrough_bf16`으로 BF16 변환 오차를 참고용으로 보고합니다. `passthrough_bf16`은 모든 float32 텐서를 기기에서 Float16_b로 두고 파생 케이스(§6)에서 돌며, 출력은 하네스가 bfloat16으로 반올림한 기대 출력과 비트 단위로 같아야 하고, 원래 fp32 기대 출력에 대한 오차는 판정하지 않고 테스트 요약에 적습니다.
 - **`zeros`**: 0을 내보냅니다. 반드시 불합격이 나와야 합니다.
@@ -178,7 +178,7 @@ basic-kernels/
   - `int_gemm_nn`: a=col(B·576×25), b=col_W(25×30) → c=col·col_W(B·576×30)(conv 순전파 곱); a=X(B×4320), b=W2(4320×100) → c=X·W2(B×100); a=X(B×100), b=W3(100×10) → c=X·W3(B×10)
   - `int_bias_add`: (B·576×30), (B×100), (B×10)에 bias 더하기
   - `int_maxpool_fwd`, `int_maxpool_bwd`: x (B,30,24,24), 창 2×2, stride 2. 최댓값이 동점인 창 포함
-- 성능 측정용 큰 케이스는 사람이 나중에 spec에 추가합니다. 추가하기 쉬운 구조로만 만들어 둡니다.
+- 성능 측정용 큰 케이스는 사람이 나중에 spec에 추가합니다. 추가하기 쉬운 구조로만 만들어 둡니다. 그 전까지 `scripts/timer_check.py`는 두 백엔드의 시간을 `op00_saxpy`의 `n4x`(4N = 2²²원소, 덤프에서 가장 큰 텐서)에서만 비교합니다(`LARGE_CASE`, §9).
 - 경로는 `cases/<op>/<case>/`이고, `manifest.json` 형식은 아래와 같습니다.
   ```json
   {
@@ -219,21 +219,21 @@ bk_tt describe [<op> --variant <v>]    # what each registration says about its d
 
 `<backend>`는 `cuda`, `vk`, `tt`입니다. `--spec`(반복 가능)과 `--selftest drop-barrier`는 `bk_vk`만 받습니다(아래 Vulkan 절). `--measure`(측정 모드, 아래 시간 측정)는 `bk_cuda`·`bk_vk`만 받습니다. `--selftest`는 하네스 점검용이고, `skip-op`은 op 본문을 빼고 반복만 돌립니다. `describe`는 `bk_tt`만의 명령(다른 러너에서는 모르는 명령, 종료 코드 1)으로, 기기를 열지 않고 변형마다 기기 텐서에 대해 정해진 것(kind, math fidelity, 모든 텐서의 형식(형식을 등록하지 않은 int32 텐서는 Int32), 보기, 등록한 패딩 값)을 `<op> <variant> <key>: <value>` 줄로 출력하고(`<op> --variant <v>`를 주면 그 변형만 `<key>: <value>` 줄로), 하네스는 여기서 텐서의 형식을 읽습니다.
 
-- **`list`**: 등록된 (op, variant)마다 `op variant kind precision determinism` 한 줄을 정렬해 출력합니다. kind는 `stub`, `passthrough`, `passthrough_bf16`, `zeros`, `kernel` 중 하나이고, determinism은 `det` 또는 `nondet`입니다. precision과 determinism은 허용 오차 표의 키입니다(§8).
+- **`list`**: 등록된 (op, variant)마다 `op variant kind precision determinism` 한 줄을 정렬해 출력합니다. kind는 `stub`, `passthrough`, `passthrough_bf16`, `zeros`, `kernel` 중 하나이고, determinism은 `det` 또는 `nondet`입니다. precision과 determinism은 허용 오차 표의 키입니다(§8). 다만 `bk_tt`의 precision은 표시용으로, 변형의 텐서 중 하나라도 Float16_b면 `bf16`, 아니면 `fp32`이고, 출력마다 그 출력의 등록 형식(`describe`)이 키의 precision을 정합니다(Float32 → `fp32`, Float16_b → `bf16`). precision이 형식과 모순되면 `bk_tt`가 거부하고(종료 코드 1, 아래) 하네스도 그 변형의 테스트를 실행 전에 실패시킵니다.
 - **출력**: 기대 출력 이름마다 `<name>.npy`(float32, manifest의 shape. 4차원은 NCHW, 2차원은 행 우선 행렬, §6)와 `timing.json`을 씁니다. `nondet`으로 등록된 커널 변형의 실행은 출력마다 `<name>.min.npy`·`<name>.max.npy`(모든 반복에 걸친 원소별 최솟값·최댓값)도 씁니다(op 본문을 빼는 `--selftest skip-op`은 제외). 출력을 쓰는 실행은 시작할 때 이 실행이 쓸 출력 파일과, 쓰지 않더라도 같은 이름의 `<name>.min.npy`·`<name>.max.npy`를 먼저 지우고, `timing.json`은 모든 출력을 쓴 뒤 마지막에 씁니다. 러너는 출력 디렉터리에 이 파일들 말고는 쓰지 않습니다. 다만 `bk_tt`는 잘 끝난 실행에서 TT 런타임이 그 실행에 쓴 파일(디바이스 프로파일러의 기록과 로그)을 `tt_profiler/` 디렉터리로 옮겨 둡니다.
   ```json
   {"backend": "cuda", "op": "...", "variant": "...", "case": "...",
    "timer": "cudaEvent", "warmup": 10, "iters_ms": [0.0, 0.0, 0.0], "median_ms": 0.0,
    "host_wall_ms": 0.0}
   ```
-  기기 타이머로 잰 실행의 `iters_ms`에는 시간을 잰 반복마다 기기 시간이 하나씩, `--iters`개 들어갑니다. 기기 타이머로 잰 `bk_cuda`·`bk_vk` 실행은 `host_wall_ms` 뒤에 `measure`(측정 모드를 켰는지), `power_state`(첫 시간 잰 반복 앞과 시간 잰 반복마다 뒤에 NVML로 읽은 카드의 pstate와 메모리·코어 클록, 측정 모드가 한 일), `comparable`(그 표본이 모두 실행 시작 뒤의 상태를 보일 만큼 늦게 읽혔고 메모리 클록이 카드 최대의 0.97(임시 값) 이상인지)을 더합니다(`common/include/bk/power_state.h`). `comparable`은 시간에 붙는 표시로 코어 클록은 보증하지 않으며, 출력의 판정은 이것과 무관합니다. 시간을 재지 않는 실행과 `bk_tt`의 `timing.json`에는 이 세 키가 없습니다. `bk_vk`는 마지막 키로 `spec`을 더합니다. 실행이 만든 파이프라인의 셰이더마다 specialization constant의 id와 값이고(`{"<shader>": {"<id>": <value>}}`), 파이프라인을 만들지 않은 실행은 `{}`입니다. 다른 러너의 `timing.json`에는 `spec`이 없습니다.
-- **종료 코드**: 0 성공, 2 not implemented, 1 오류(사용법 오류 포함). not implemented는 stderr의 마지막 줄로 `BK_NOT_IMPLEMENTED op=<op> variant=<v>`를 쓰고, `timing.json`은 쓰지 않습니다. 사용법 오류(꼴이 틀린 옵션 값, 그 러너가 받지 않는 옵션 포함)는 변형의 kind와 상관없이 1이고, 사용법이 맞는 명령으로 `stub`을 실행하면 2입니다. 다음도 1입니다: 보호 구간이 바뀜, 결정적(`det`) 커널 변형의 출력이 첫 반복과 다름, 제자리가 아닌 입력이 바뀜(반복 경로의 실행 끝에 한 번, 올린 값과 바이트 단위로 비교하며 `bk_tt`는 입력 타일의 패딩까지 비교), `bk_vk`에서 기다리지 않은 제출, 제출하지 않은 커맨드 버퍼, 호스트 파일의 `run` 한 번에 커맨드 버퍼 65개 이상, `BK_VK_VALIDATION=1`에서 나온 validation 메시지, 기기를 여는 명령에서 잘못된 `BK_VK_VALIDATION` 값, 구조가 깨져 드라이버에 넘기기 전에 거부한 SPIR-V 모듈. `bk_tt`에서는 다음도 1입니다: Float16_b 텐서에 bfloat16으로 정확히 나타낼 수 없는 값(기기를 열기 전), 등록한 math fidelity와 다른 compute 커널(첫 실행 전), 시간 잰 커널 실행에서 프로그램 수 × 실행 수(`--warmup` + `--iters`)가 1000(임시 값)을 넘음(첫 실행 전), 커널 실행에 `TT_METAL_DPRINT*`·`TT_METAL_WATCHER*` 변수가 있음(기기를 열기 전). 시작 프로그램은 TT 라이브러리를 불러오기 전에 다음도 1로 거부합니다: 카드 설정을 프로세스가 끝난 뒤까지 바꾸는 변수(`TT_METAL_TDP_LIMIT_WATTS`)가 있음, `TT_METAL_RUNTIME_ROOT`가 configure 때의 체크아웃과 다른 디렉터리를 가리킴, 체크아웃에 `runtime/sfpi`가 없음.
-- **시간 측정**은 기기 쪽 타이머로 하고, 호스트↔기기 전송과 레이아웃 변환은 뺍니다. 대조용으로 호스트 벽시계 시간(기기 완료 대기 포함)도 함께 적습니다. 반복마다의 출력 내려받기와 검사(보호 구간, 결정성, 최솟값·최댓값), 실행 끝의 입력 검사, 카드 상태 표본 읽기, 측정 모드가 더한 일은 두 시간 모두에서 뺍니다. 측정 모드(`--measure`)는 첫 시간 잰 반복 바로 앞에, NVML 표본이 기준 메모리 클록을 보일 때까지(최대 6초, 임시 값) lead-in을 합니다. `bk_cuda`는 같은 op의 warm-up 실행을 더하고(시간 기준 warm-up, 더한 실행도 같은 검사를 거침), `bk_vk`는 둘째 큐에서 러너 자신의 버퍼 복사를 하며 이것을 실행 사이에도 계속합니다(`backends/vulkan/busy.h`). 측정 모드는 기본으로 꺼져 있고 pytest의 정확성 세션은 이 옵션을 주지 않으며, 꺼져 있으면 실행 앞·사이에 러너 자신의 일이 없고 실행 수는 정확히 `--warmup`과 `--iters`입니다.
+  기기 타이머로 잰 실행의 `iters_ms`에는 시간을 잰 반복마다 기기 시간이 하나씩, `--iters`개 들어갑니다. 기기 타이머로 잰 `bk_cuda`·`bk_vk` 실행은 `host_wall_ms` 뒤에 `measure`(측정 모드를 켰는지), `power_state`(첫 시간 잰 반복 앞과 시간 잰 반복마다 뒤에 NVML로 읽은 카드의 pstate와 메모리·코어 클록, 측정 모드가 한 일), `comparable`(그 표본이 모두 실행 시작 뒤의 상태를 보일 만큼 늦게 읽혔고 메모리 클록이 카드 최대의 0.97(임시 값) 이상인지)을 더합니다(`common/include/bk/power_state.h`). 측정 모드의 실행은 `power_state`에 첫 시간 잰 반복 앞과 마지막 시간 잰 반복 뒤의 카드 프로세스 목록(`processes_before`·`processes_after`, 프로세스마다 이름·종류·메모리이고 러너 자신은 빼며 pid는 적지 않음)도 적고, 어느 목록에든 그래픽 전용 `Xorg`·`gnome-shell`(`kBaselineProcesses`) 밖의 프로세스가 있거나 목록을 읽지 못하면 그 내용을 `processes_reason`에 적고 `comparable`을 false로 둡니다. 측정 모드가 아닌 실행에서는 `processes_before`·`processes_after`·`processes_reason`이 `null`이고 `comparable`은 앞의 표본·클록 조건만으로 정해집니다. `comparable`은 시간에 붙는 표시로 코어 클록은 보증하지 않으며, 출력의 판정은 이것과 무관합니다. 시간을 재지 않는 실행과 `bk_tt`의 `timing.json`에는 `measure`·`power_state`·`comparable` 세 키가 없습니다. `bk_vk`는 마지막 키로 `spec`을 더합니다. 실행이 만든 파이프라인의 셰이더마다 specialization constant의 id와 값이고(`{"<shader>": {"<id>": <value>}}`), 파이프라인을 만들지 않은 실행은 `{}`입니다. 다른 러너의 `timing.json`에는 `spec`이 없습니다.
+- **종료 코드**: 0 성공, 2 not implemented, 1 오류(사용법 오류 포함). not implemented는 stderr의 마지막 줄로 `BK_NOT_IMPLEMENTED op=<op> variant=<v>`를 쓰고, `timing.json`은 쓰지 않습니다. 사용법 오류(꼴이 틀린 옵션 값, 그 러너가 받지 않는 옵션 포함)는 변형의 kind와 상관없이 1이고, 사용법이 맞는 명령으로 `stub`을 실행하면 2입니다. 다음도 1입니다: 보호 구간이 바뀜, 결정적(`det`) 커널 변형의 출력이 첫 반복과 다름, 제자리가 아닌 입력이 바뀜(반복 경로의 실행 끝에 한 번, 올린 값과 바이트 단위로 비교하며 `bk_tt`는 입력 타일의 패딩까지 비교), `bk_vk`에서 기다리지 않은 제출, 제출하지 않은 커맨드 버퍼, 호스트 파일의 `run` 한 번에 커맨드 버퍼 65개 이상, `BK_VK_VALIDATION=1`에서 나온 validation 메시지, 기기를 여는 명령에서 잘못된 `BK_VK_VALIDATION` 값, 구조가 깨져 드라이버에 넘기기 전에 거부한 SPIR-V 모듈. `bk_tt`에서는 다음도 1입니다: Float16_b 텐서에 bfloat16으로 정확히 나타낼 수 없는 값(기기를 열기 전), 형식과 모순되는 등록의 precision(형식만으로 정해지면 시작할 때 모든 명령에서, 케이스의 텐서가 있어야 정해지면 그 케이스를 읽은 뒤 기기를 열기 전), 등록한 math fidelity와 다른 compute 커널(첫 실행 전), 시간 잰 커널 실행에서 프로그램 수 × 실행 수(`--warmup` + `--iters`)가 1000(임시 값)을 넘음(첫 실행 전), 커널 실행에 `TT_METAL_DPRINT*`·`TT_METAL_WATCHER*` 변수가 있음(기기를 열기 전). 시작 프로그램은 TT 라이브러리를 불러오기 전에 다음도 1로 거부합니다: 카드 설정을 프로세스가 끝난 뒤까지 바꾸는 변수(`TT_METAL_TDP_LIMIT_WATTS`)가 있음, `TT_METAL_RUNTIME_ROOT`가 configure 때의 체크아웃과 다른 디렉터리를 가리킴, 체크아웃에 `runtime/sfpi`가 없음.
+- **시간 측정**은 기기 쪽 타이머로 하고, 호스트↔기기 전송과 레이아웃 변환은 뺍니다. 대조용으로 호스트 벽시계 시간(기기 완료 대기 포함)도 함께 적습니다. 반복마다의 출력 내려받기와 검사(보호 구간, 결정성, 최솟값·최댓값), 실행 끝의 입력 검사, 카드 상태 표본과 프로세스 목록 읽기, 측정 모드가 더한 일은 두 시간 모두에서 뺍니다. 측정 모드(`--measure`)는 첫 시간 잰 반복 바로 앞에, NVML 표본이 기준 메모리 클록을 보일 때까지(최대 6초, 임시 값) lead-in을 하고, lead-in 바로 뒤와 마지막 시간 잰 반복 뒤에 카드의 프로세스 목록을 NVML로 읽습니다. `bk_cuda`는 같은 op의 warm-up 실행을 더하고(시간 기준 warm-up, 더한 실행도 같은 검사를 거침), `bk_vk`는 둘째 큐에서 러너 자신의 버퍼 복사를 하며 이것을 실행 사이에도 계속합니다(`backends/vulkan/busy.h`). 측정 모드는 기본으로 꺼져 있고 pytest의 정확성 세션은 이 옵션을 주지 않으며, 꺼져 있으면 실행 앞·사이에 러너 자신의 일이 없고 실행 수는 정확히 `--warmup`과 `--iters`입니다.
   - CUDA: `cudaEvent`
   - Vulkan: 타임스탬프 쿼리(`timer`는 `vk_timestamp`). `timestampPeriod`와 큐의 `timestampValidBits`를 읽어서 씁니다. 한 반복의 기기 시간은 호스트 파일의 제출마다 그 커맨드 버퍼의 처음과 끝에 쓴 타임스탬프 사이 구간을 더한 값입니다(제출 사이의 시간은 빠지고, 겹쳐 실행된 제출은 둘 다 셉니다). 호스트 벽시계 시간은 반복마다 호스트 파일의 `run` 호출 전체를 잽니다. 반복 전에 시간 밖에서 준비 실행을 한 번 합니다(아래 래퍼).
   - TT: 디바이스 프로파일러(`timer`는 `tt_device_profiler`). 고정 커밋에서 켜는 방법과 출력 형식은 소스에서 확인합니다. 지금 빌드로 쓸 수 없으면 재빌드하지 말고 보고합니다. 한 반복의 기기 시간은 op 본문의 프로그램마다 프로파일러가 기록한 `DEVICE KERNEL DURATION [ns]`(그 프로그램의 모든 코어에서 첫 커널 시작부터 마지막 커널 끝까지)를 더한 값이고, 프로그램 사이의 시간과 디스패치는 빠집니다. 호스트 벽시계 시간은 프로그램을 차례로 넣고 모두 끝나기를 기다리는 구간이고, 커널 컴파일과 프로파일러 기록 읽기는 두 시간 밖입니다. 프로파일러는 시간 잰 커널 실행에서만 켭니다.
   - 반복 측정을 하지 않는 실행(커널이 아닌 변형, 그리고 `--selftest skip-op`): `timer`는 `none`, `iters_ms`는 `[]`, `median_ms`와 `host_wall_ms`는 `null`
-- **TT 레이아웃**: .npy(row-major)와 타일 레이아웃 사이의 변환은 호스트에서 합니다(`backends/tt/layout.h`). 텐서는 32×32 타일로 자른 행렬이고, 등록의 보기(`.view`)가 기본값 `LastTwo`면 마지막 두 차원을 행렬로, 앞 차원을 행렬의 개수로 보며, `Flat`이면 앞 차원을 행으로 접은 행렬 하나로 봅니다(1차원 텐서는 두 보기 모두 (⌈N/32⌉, 32) 행렬). 행렬의 행과 열을 32 배수로 채우는 패딩도 같이 처리하는데, 패딩 값은 텐서마다 등록하고(`.padding`, 기본 0, 그 텐서의 형식에서 정확한 값), 내려받을 때는 패딩을 빼고 manifest의 shape로 되돌립니다. 기기 형식은 텐서마다 Float32, Float16_b, Int32(레이블) 중 하나이고(`.format`, `.formats`), `bk_tt`는 반올림하지 않으므로 Float16_b 텐서에는 bfloat16으로 정확히 나타낼 수 있는 값만 받습니다.
+- **TT 레이아웃**: .npy(row-major)와 타일 레이아웃 사이의 변환은 호스트에서 합니다(`backends/tt/layout.h`). 텐서는 32×32 타일로 자른 행렬이고, 등록의 보기(`.view`)가 기본값 `LastTwo`면 마지막 두 차원을 행렬로, 앞 차원을 행렬의 개수로 보며, `Flat`이면 앞 차원을 행으로 접은 행렬 하나로 봅니다(1차원 텐서는 두 보기 모두 (⌈N/32⌉, 32) 행렬). 행렬의 행과 열을 32 배수로 채우는 패딩도 같이 처리하는데, 패딩 값은 텐서마다 등록하고(`.padding`, 기본 0, 그 텐서의 형식에서 정확한 값), 내려받을 때는 패딩을 빼고 manifest의 shape로 되돌립니다. 기기 형식은 텐서마다 Float32, Float16_b, Int32(레이블) 중 하나이고(`.format`, `.formats`), `bk_tt`는 반올림하지 않으므로 Float16_b 텐서에는 bfloat16으로 정확히 나타낼 수 있는 값만 받습니다. Float32 텐서를 compute 커널에서 다루는 레지스터 설정 셋을 측정했습니다. `ComputeConfig`에 `fp32_dest_acc_en = true`를 주고 Float32 입력의 CB를 `unpack_to_dest_mode`의 `UnpackToDestFp32`로 두면 `copy_tile`·`pack_tile`은 모든 비트를 그대로 두고, SFPU의 `add_binary_tile`·`mul_binary_tile`·`mul_unary_tile`은 피연산자와 결과가 정규수인 원소에서 IEEE binary32(가장 가까운 값, 동률은 짝수)와 비트 단위로 같습니다. `fp32_dest_acc_en`만 주면 피연산자의 유효 숫자가 10비트(TF32)로 잘리고, 기본값이면 피연산자가 7비트(bfloat16)로 잘리고 결과도 bfloat16이 됩니다(이 둘은 피연산자와 결과의 편향 지수가 32~223인 원소에서 고정, `SOURCE_REGISTER_EXPONENTS`). FPU 연산(`add_tiles`, `matmul_tiles` 등)은 측정하지 않았습니다(`backends/tt/op.h`: 많아야 TF32를 담는 소스 레지스터에서 피연산자를 읽음). 관찰한 조건(펌웨어 번들 19.11.0, KMD 2.9.0), 남는 차이(subnormal, 0인 곱의 부호, NaN)와 호스트 파일의 줄은 `backends/tt/op.h`의 "A Float32 tensor computed in float32"에 있고 `tests/test_tt_device.py`가 고정합니다.
 
 ### Vulkan 호스트 래퍼 (`backends/vulkan/vk/`)
 
@@ -275,12 +275,13 @@ bk_tt describe [<op> --variant <v>]    # what each registration says about its d
   - |a − e|/한도가 가장 큰 원소의 다차원 인덱스
   - 허용 오차를 넘은 원소 수
   - NaN이나 Inf가 하나라도 있으면 실패
-- **`tolerances.py`**: (backend, 정밀도, 결정성) 키마다 (op, 출력)별 허용 오차 표를 `PROVISIONAL` 블록에 둡니다. 형식은 원소마다 |a − e| ≤ atol + rtol·|e|(isclose)이고, BN 출력은 fp64 기대 출력, 나머지는 fp32 기대 출력과 비교합니다. atomic처럼 덧셈 순서가 바뀌는 변형은 비결정으로 표시합니다. 지금 cuda·vk의 비결정(`nondet`) 키는 결정(`det`) 키와 같은 표(`FP32`)를 가리킵니다. 결정적 변형은 모든 반복의 출력이 첫 반복과 비트 단위로 같아야 하고(러너가 검사), 비결정 변형은 `<name>.min.npy`·`<name>.max.npy`(§7)도 같은 허용 오차로 판정해, 마지막 반복만이 아니라 모든 반복의 출력을 봅니다. 값은 `PROVISIONAL`이고, 알려진 약점을 블록에 함께 적습니다. TT 키에는 별도 표를 둡니다. TT 키는 둘입니다: `("tt", "fp32", "det")`는 `FP32`와 같은 값을 가진 별도 표 `TT_FP32`(끝까지 float32로 계산하는 TT 커널용)이고, `("tt", "bf16", "det")`는 bfloat16 텐서를 쓰는 커널의 표 `TT_BF16`입니다. `TT_BF16`은 입력을 bfloat16으로 반올림하고 float32로 계산해 출력을 한 번 반올림하는 numpy 모델에 `FP32`의 규칙을 적용한 값으로, 그 모델이 math fidelity와 SFPU 근사를 빠뜨려 보정되지 않은 값입니다. 모델은 출력을 가장 가까운 값으로, 동률은 짝수로 반올림하는데, 기기의 pack은 `op00_saxpy`(float32 대상 레지스터, 펌웨어 번들 19.11.0, KMD 2.9.0)에서 가장 가까운 값으로, 동률은 0에서 먼 쪽으로 반올림하는 것이 관찰되었습니다(`tests/test_tt_device.py`가 고정). 둘은 정확한 동률에서만 다르고 둘 다 반올림 전 레퍼런스에서 bfloat16 ulp의 절반 안에 있으므로, 규칙의 값은 달라지지 않습니다. TT의 비결정 키는 아직 없습니다. Float16_b 입력을 등록한 `bk_tt` 변형의 출력은 파생 케이스(§6)의 기대 출력, 곧 반올림한 입력으로 다시 계산한 레퍼런스와 비교합니다.
+- **`tolerances.py`**: (backend, 정밀도, 결정성) 키마다 (op, 출력)별 허용 오차 표를 `PROVISIONAL` 블록에 둡니다. 형식은 원소마다 |a − e| ≤ atol + rtol·|e|(isclose)이고, BN 출력은 fp64 기대 출력, 나머지는 fp32 기대 출력과 비교합니다. atomic처럼 덧셈 순서가 바뀌는 변형은 비결정으로 표시합니다. 지금 cuda·vk의 비결정(`nondet`) 키는 결정(`det`) 키와 같은 표(`FP32`)를 가리킵니다. 결정적 변형은 모든 반복의 출력이 첫 반복과 비트 단위로 같아야 하고(러너가 검사), 비결정 변형은 `<name>.min.npy`·`<name>.max.npy`(§7)도 같은 허용 오차로 판정해, 마지막 반복만이 아니라 모든 반복의 출력을 봅니다. 값은 `PROVISIONAL`이고, 알려진 약점을 블록에 함께 적습니다. TT 키에는 별도 표를 둡니다. TT 키는 둘이고, 하네스는 `bk_tt` 변형의 출력마다 그 출력의 등록 형식으로 키를 고릅니다(§7 `list`): Float32 출력은 `("tt", "fp32", "det")`, 곧 `FP32`와 같은 값을 가진 별도 표 `TT_FP32`(끝까지 float32로 계산한 출력용, 측정한 레지스터 설정은 §7 TT 레이아웃)로, Float16_b 출력은 `("tt", "bf16", "det")`의 표 `TT_BF16`으로 판정합니다. `TT_BF16`은 입력을 bfloat16으로 반올림하고 float32로 계산해 출력을 한 번 반올림하는 numpy 모델에 `FP32`의 규칙을 적용한 값으로, 그 모델이 math fidelity와 SFPU 근사를 빠뜨려 보정되지 않은 값입니다. 모델은 출력을 가장 가까운 값으로, 동률은 짝수로 반올림하는데, 기기의 pack은 `op00_saxpy`(float32 대상 레지스터, 펌웨어 번들 19.11.0, KMD 2.9.0)에서 가장 가까운 값으로, 동률은 0에서 먼 쪽으로 반올림하는 것이 관찰되었습니다(`tests/test_tt_device.py`가 고정). 둘은 정확한 동률에서만 다르고 둘 다 반올림 전 레퍼런스에서 bfloat16 ulp의 절반 안에 있으므로, 규칙의 값은 달라지지 않습니다. `TT_BF16`의 Adam 항목(p, m, v)도 이 모델, 곧 모든 텐서를 bfloat16으로 둔 경우의 값입니다. p, m, v를 Float32로 등록한 Adam 변형의 그 출력은 `TT_FP32`로 판정되고, 이때 `tests/fp32_candidates.py`의 must-fail Adam 계산은 시드 0~4, B = 100·128에서 g가 Float16_b든 Float32든 모두 잡힙니다(`tests/test_tt_formats.py`). TT의 비결정 키는 아직 없습니다. Float16_b 입력을 등록한 `bk_tt` 변형의 출력은 파생 케이스(§6)의 기대 출력, 곧 반올림한 입력으로 다시 계산한 레퍼런스와 비교합니다.
   - 한도를 넓히는 변경은 차이의 원인을 적은 `notes/` 항목을 가리켜야 하고, 바꾼 뒤에도 틀린 답 테스트와 후보 테스트(그럴듯한 틀린 계산)가 모두 통과해야 합니다.
   - 변형별 예외 한도(override)는 올바르지만 덜 정확한 알고리즘을 변형으로 등록할 때 그 변형에만 씁니다. 이유 문자열이 반드시 있어야 하고, 테스트 요약에 목록으로 나옵니다.
+  - 테스트 요약의 절 "tt kernels: the must-fail computations their registered formats' limits do not catch"는 세션이 판정한 `bk_tt` 커널마다 그 형식과 출력별 키를 보이고, 그 등록 형식의 모델(Float16_b 입력만 반올림해 레퍼런스를 다시 계산하고, Float16_b 출력만 한 번 반올림하고, 출력마다 자기 형식의 표로 판정)에서 그 한도가 잡지 못하는 must-fail 계산(`tests/fp32_candidates.py`, 시드 0~4, B = 100·128)을 비와 놓친 인스턴스 수와 함께, 없으면 `uncaught: none`을 적습니다. 판정하지 않는 정보입니다.
 - **건너뜀**: 러너나 케이스가 없으면 실패입니다. `--allow-missing-backend`를 줄 때만 skip하고, skip 개수를 요약에 보이게 합니다. 백엔드에 뜻이 없는 테스트(`bk_vk`·`bk_tt` 전용 테스트를 다른 백엔드로 돌릴 때, Vulkan이나 TT에 해당하지 않는 반복 테스트 등)와, 저장소 밖의 디렉터리가 필요한데 pytest와 시스템의 임시 디렉터리가 모두 pytest 프로젝트 안에 있을 때의 테스트는 사유를 보이며 skip합니다. 기본 백엔드는 `cuda,vk,tt`이고, 러너가 없을 때의 실패 메시지는 하드웨어 없이 돌리는 명령 `uv run pytest --backends=fake`를 알려 줍니다.
 - **환경이 다를 때**: 고정해 둔 측정값과 정확히 비교하는 두 테스트는 환경(numpy 버전, BLAS 등)이 측정 때 기록한 환경과 다르면, 다른 항목을 보이며 skip합니다.
-- **세션과 실행**: pytest 세션은 시작할 때 케이스 디렉터리를 `ref.dump --check`와 같이 검사하고, 위반이 있으면 테스트를 돌리지 않고 멈춥니다. 러너를 처음 띄우기 바로 전에는 `scripts/device_check.py`가 요청한 하드웨어 백엔드의 기기를 읽기만 해서 확인하고(3090: compute 프로세스, p150a: 드라이버의 칩 잠금, 이 사용자가 연 기기 노드, 1 GiB hugepage 사용), 사용 중이거나 확인할 수 없으면 러너를 띄우지 않고 멈춥니다. 러너에게는 실행마다 빈 출력 디렉터리를 줍니다.
+- **세션과 실행**: pytest 세션은 시작할 때 케이스 디렉터리를 `ref.dump --check`와 같이 검사하고, 위반이 있으면 테스트를 돌리지 않고 멈춥니다. 러너를 처음 띄우기 바로 전에는 `scripts/device_check.py`가 요청한 하드웨어 백엔드의 기기를 읽기만 해서 한 번 확인하고(3090: 화면 계열 `Xorg`·`gnome-shell`·`rustdesk`(종류 무관, `DISPLAY_FAMILY`) 밖의 프로세스나 이름을 읽을 수 없는 프로세스, p150a: 드라이버의 칩 잠금, 이 사용자가 연 기기 노드, 드라이버의 파일이 쥔 것보다 많은 1 GiB hugepage 사용이나 예약), 사용 중이거나 확인할 수 없으면 러너를 띄우지 않고 멈춥니다(종료 코드 2). 이 점검은 그 순간의 것이라 그 뒤에 카드를 잡는 프로세스는 보지 못합니다. `scripts/with_device.py`(래퍼)는 같은 점검을 이름을 준 백엔드마다 돌려, 모두 사용 가능할 때만 명령을 시작하고 아니면 시작하지 않고 종료 코드 75로 끝납니다. 판단은 셸의 `&&`나 파이프가 아니라 래퍼가 하고, 사용법과 한계(이름을 주지 않은 백엔드는 점검하지 않음, 잠금이 없어 함께 시작한 둘이 모두 통과할 수 있음)는 README "Device commands"에 있습니다. 러너에게는 실행마다 빈 출력 디렉터리를 줍니다.
 - **not implemented**(종료 코드 2)는 stderr의 마지막 줄이 `BK_NOT_IMPLEMENTED op=<op> variant=<v>`일 때만 xfail입니다. 그 줄이 없는 종료 코드 2는 실패입니다.
 - **틀린 답 테스트** (`test_harness_negative.py`): 기대 출력을 아래처럼 망가뜨리면 `compare()`가 반드시 실패해야 합니다. 만들 수 없는 조합(원소가 하나인 출력의 전치와 밀기)은 해당 없음으로 목록에 적습니다. 러너가 범위 밖 읽기·쓰기와 제자리가 아닌 입력의 덮어쓰기를 잡는지는 `tests/test_runner_iterations.py`가 백엔드마다 같은 이름의 검사 변형으로 확인하고, `bk_tt`에 등록한 보기와 패딩 값이 기기의 타일에 그대로 닿는지, 등록과 다른 math fidelity의 거부, 입력 타일의 패딩에 쓴 것의 검출은 `tests/test_tt_device.py`가 확인합니다.
   - 원소 하나에 허용 오차의 10배 오차
@@ -302,7 +303,7 @@ bk_tt describe [<op> --variant <v>]    # what each registration says about its d
 | S4 CUDA | `common/`, cnpy, `bk_cuda` 골격, 레지스트리, 모든 op의 스텁·`passthrough`·`zeros`, `op00_saxpy` | `bk_cuda list` 출력. passthrough 전부 통과, zeros 전부 실패, 스텁 xfail. saxpy 통과와 타이머 점검 |
 | S5 Vulkan | 래퍼, glslc 규칙, `bk_vk`(`info` 포함), `op00_saxpy` | S4와 같은 기준. `bk_vk info` 출력 제출. `BK_VK_VALIDATION=1`에서 saxpy가 validation 메시지 없이 실행 |
 | S6 TT | `bk_tt` 골격(기기, DRAM 버퍼, tilize/untilize, 패딩, 프로파일러), `op00_saxpy` | S4와 같은 기준. `passthrough_bf16` 오차 보고 |
-| S7 스크립트 | SASS 덤프, TT TRISC ELF 역어셈블, 프로파일러 실행 래퍼(ncu, TT), `timing.json` 모음 표 | `op00_saxpy`로 각 스크립트 시연 |
+| S7 스크립트 | SASS 덤프(`scripts/sass_dump.sh`), TT TRISC ELF 역어셈블(`scripts/tt_disasm.sh`), 프로파일러 실행 래퍼(ncu `scripts/profile_cuda.sh`, TT `scripts/profile_tt.py`), `timing.json` 모음 표(`scripts/timing_table.py`) | `op00_saxpy`로 각 스크립트 시연 |
 
 통합 학습 러너(`train`)와 손실 곡선 비교는 이번 범위가 아닙니다.
 
@@ -323,7 +324,16 @@ bk_tt describe [<op> --variant <v>]    # what each registration says about its d
 - 기기 타이머 시간과 호스트 벽시계 시간의 차이
 - 반복 간 편차(최소, 중앙값, 최대)
 
-`scripts/timer_check.py <backend>`가 이 세 수치를 냅니다. `bk_cuda`·`bk_vk`는 측정 모드(§7)로 돌리고, 수치 앞에 실행마다 `timing.json`이 기록한 카드 상태(`comparable`, pstate와 메모리·코어 클록, 측정 모드가 한 일)를 한 줄로 보이며, `comparable`이 참이 아닌 실행에서 나온 수치에는 `[not comparable]`을 붙입니다. 비교하는 두 실행(n1x와 n4x, 백엔드를 둘 주면 같은 케이스의 두 백엔드 실행도)은 메모리·코어 클록을 나란히 보이고, 코어 클록이 5 %를 넘게 다르면 그 쌍에서 나온 수치에 표시를 붙입니다. 이 표시들은 종료 상태와 무관합니다. `bk_tt`는 측정 모드와 카드 상태 기록이 없고, n1x·n4x의 파생 케이스(§6)로 돕니다.
+`scripts/timer_check.py <backend>`가 이 세 수치를 냅니다. 기기를 쓰는 명령이라 래퍼(§8)로 시작하고, 스크립트도 실행마다 그 앞에서 기기를 다시 점검합니다. `bk_cuda`·`bk_vk`는 측정 모드(§7)로 돌리고, 수치 앞에 실행마다 `timing.json`이 기록한 카드 상태(`comparable`, pstate와 메모리·코어 클록, 측정 모드가 한 일, 첫 시간 잰 반복 앞과 마지막 뒤의 카드 프로세스, 기록된 사유 `reason`·`processes_reason`)를 한 줄로 보이며, `comparable`이 참이 아닌 실행에서 나온 수치에는 `[not comparable]`을 붙입니다. 비교하는 두 실행(n1x와 n4x, 백엔드를 둘 주면 n4x의 두 백엔드 실행)은 메모리·코어 클록을 나란히 보이고, 코어 클록이 5 %를 넘게 다르면(두 실행의 범위에서 가장 먼 값끼리 재므로 범위가 겹쳐도) 그 쌍에서 나온 수치에 표시를 붙입니다. 백엔드를 둘(A, B) 주면 두 백엔드를 큰 케이스 `n4x`(§6)에서만 비교하고 그 쌍을 양쪽 순서로 잽니다: A n1x, A n4x, B n4x, B n1x, B n4x, A n4x의 여섯 실행을 차례로 하고, 두 순서의 비(B / A)를 평균하지 않고 둘 다 보이며, 두 비가 5 %(임시 값)를 넘게 다르면 순서 줄에 표시를 붙입니다. n1x는 백엔드 사이에서 비교하지 않습니다. 이 표시들은 종료 상태와 무관합니다. `bk_tt`는 측정 모드와 카드 상태 기록이 없고, n1x·n4x의 파생 케이스(§6)로 돕니다.
+
+**분석 스크립트(S7)**
+
+- `scripts/sass_dump.sh [NAME]`: `bk_cuda`의 커널마다 `cuobjdump -sass`의 SASS(`NAME`을 주면 이름에 그것이 든 커널만). 프로그램 파일만 읽고 기기를 열지 않습니다.
+- `scripts/profile_cuda.sh OP VARIANT CASE_DIR`: `bk_cuda` 실행 한 번(`--warmup 0 --iters 1`, 측정 모드 없음)의 모든 커널을 Nsight Compute로 프로파일합니다. ncu의 기본 `--clock-control base`는 GPU 클록을 고정하므로 `--clock-control none`으로 돌립니다. 그 실행의 `timing.json`은 ncu의 재실행 아래에서 잰 것이라 비교할 시간이 아닙니다.
+- `scripts/profile_tt.py OP VARIANT CASE_DIR`: `bk_tt` 커널 변형의 시간 잰 실행 한 번(기본 warm-up 10, 시간 잰 반복 100)의 디바이스 프로파일러 기록을 프로그램별로 요약하고(칩 주파수, 프로그램마다 `DEVICE KERNEL DURATION [ns]`와 RISC별 열의 최소/중앙값/최대), 시간 잰 반복마다 프로그램 합 / 1e6이 `timing.json`의 `iters_ms` 값과 정확히 같은지 봅니다(다르면 종료 코드 1). Float16_b 입력을 등록한 변형은 파생 케이스(§6)에서 돌립니다.
+- `scripts/tt_disasm.sh KERNEL`: TT compute 커널의 TRISC 셋(unpack, math, pack)의 ELF(`trisc<N>.elf.xip.elf`, 런타임이 코어에 올리는 것)를 빌드의 커널 캐시(`build/tt/tt-cache`)에서 찾아, `bk_tt`가 쓰는 TT-Metalium 루트의 SFPI `riscv-tt-elf-objdump -d`로 역어셈블합니다. 파일만 읽고 기기를 열지 않습니다. 커널은 실행이 처음 쓸 때 컴파일되므로 새 빌드에서는 먼저 `profile_tt.py`(또는 테스트)를 돌립니다.
+- `scripts/timing_table.py [DIR]`: `DIR`(기본 `out/`) 아래의 `timing.json`을 파일마다 한 행으로, 기록된 그대로 탭으로 나눈 표에 모읍니다. 빼는 실행이 없고, 시간을 반올림하거나 평균하지 않으며, 두 실행을 비교하는 수치를 만들지 않습니다(백엔드 비교는 `scripts/timer_check.py`만). 파일만 읽습니다.
+- 출력: `profile_cuda.sh`는 `out/profile_cuda/<op>/<variant>/<case>/`(ncu 보고서, 실행의 출력, ncu의 로그와 임시 파일), `profile_tt.py`는 `out/profile_tt/<op>/<variant>/<case>/`(실행의 출력과 프로파일러 기록, `bk_tt`가 출력한 것을 담은 `bk_tt.log`, 파생 케이스)에 두고, 두 스크립트는 자기 표시가 있는 디렉터리만 비웁니다. 두 프로파일 스크립트는 기기를 쓰는 명령이라 래퍼(§8)로 시작합니다.
 
 **PyTorch 대조(S1) 세부**
 
