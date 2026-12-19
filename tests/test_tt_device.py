@@ -46,11 +46,12 @@ x * y or x * a on the SFPU (checks/device/fp32_sfpu.cpp), with the registers set
 (every default). On written cases (tests/tt_float32_path.py: every float32 bit pattern class, exact ties, normal
 operands with subnormal results, signed zeros, NaN payloads): unpack_to_dest's copy keeps every bit pattern; its
 arithmetic is IEEE binary32 rounded to nearest even on every element whose operands and result are normal, exact
-ties to even; at the ends it departs as observed (subnormal operands read as zero, subnormal results zero, a zero
-product +0 whatever the signs, NaN results 0x7fc00000). dest32 truncates each tensor operand to a 10-bit significand
-(TF32) before the same arithmetic, dest16 to a 7-bit one (bfloat16), its results cut to bfloat16 too (a sum, x * a
-and a copy toward zero, x * y to nearest even). And a Float32 add judged as the harness judges a bk_tt Float32
-output (op00_saxpy's ("tt", "fp32", "det") entry, a = 1) passes with unpack_to_dest and fails with the other two.
+ties to even; at the ends it departs as observed (subnormal operands read as zero; subnormal results zero, a
+product's of either sign; a product whose IEEE value is zero +0 whatever the signs; NaN results 0x7fc00000). dest32
+truncates each tensor operand to a 10-bit significand (TF32) before the same arithmetic, dest16 to a 7-bit one
+(bfloat16), its results cut to bfloat16 too (a sum, x * a and a copy toward zero, x * y to nearest even). And a
+Float32 add judged as the harness judges a bk_tt Float32 output (op00_saxpy's ("tt", "fp32", "det") entry, a = 1)
+passes with unpack_to_dest and fails with the other two.
 
 The tests are bk_tt's: for another backend they are skipped with that reason, as tests/test_tt_layout.py's are. They
 open the device: the session's device check comes first.
@@ -344,10 +345,11 @@ def test_the_sfpu_arithmetic_on_float32_registers_departs_from_ieee_at_the_ends(
     2.9.0, the pinned TT-Metalium): on every element of both cases the device's result is tests/tt_float32_path.py's
     unpack_to_dest model, IEEE binary32 (round to nearest even) but for three departures, each of which the cases show:
     subnormal operands are read as the zero of their sign and a subnormal result becomes zero (a sum's with its sign; a
-    product's of either sign, observed mostly +0); a product that is zero is +0 whatever the operands' signs (IEEE: -0
-    when they differ); a NaN result is 0x7fc00000 whatever the operands' payloads. If it fails after a firmware, driver
-    or TT-Metalium change, record the new behaviour at the ends with its versions in out/facts.md and backends/tt/op.h,
-    and change the model to it."""
+    product's of either sign, observed mostly +0); a product whose IEEE value is a zero (a zero operand, one read as
+    zero, or an underflow past the subnormals) is +0 whatever the operands' signs (IEEE: -0 when they differ); a NaN
+    result is 0x7fc00000 whatever the operands' payloads. If it fails after a firmware, driver or TT-Metalium change,
+    record the new behaviour at the ends with its versions in out/facts.md and backends/tt/op.h, and change the model to
+    it."""
     command = check_runner(listed, registry_backend)
     shown = {"subnormal operands": 0, "subnormal results": 0, "-0 products made +0": 0, "canonical NaN": 0}
     for case, (path, x, y, a, _) in float32_cases.items():

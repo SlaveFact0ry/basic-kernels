@@ -230,8 +230,9 @@ def unpack_to_dest(operation, x, q):
     """The device's result in the unpack_to_dest registers (fp32_dest_acc_en, UnpackToDestFp32 on x's and y's
     circular buffers) as observed, float32, and where it may be a zero of either sign: IEEE binary32 (round to nearest
     even) on the operands with every subnormal read as the zero of its sign; a subnormal result becomes the zero of
-    its sign (a product's: either sign); a product that is zero is +0 whatever the signs; a NaN result is
-    0x7fc00000. A copy keeps every bit pattern; a copy through the SFPU's registers reads subnormals as zero."""
+    its sign (a product's: either sign); a product whose IEEE value is a zero (a zero operand, one read as zero, or an
+    underflow past the subnormals) is +0 whatever the signs; a NaN result is 0x7fc00000. A copy keeps every bit
+    pattern; a copy through the SFPU's registers reads subnormals as zero."""
     either = np.zeros(x.shape, bool)
     if operation in ("copy", "sfpu_copy"):
         return (x.copy() if operation == "copy" else read_as_zero(x)), either

@@ -164,7 +164,8 @@ struct TensorPadding {
 //
 // A Float32 tensor computed in float32. A compute kernel reads an input's tiles through the unpacker. With every
 // default (ComputeConfig's fp32_dest_acc_en false) it computes in bfloat16: each operand of a Float32 tile truncated to
-// 7 significand bits, each result cut to bfloat16 in 16-bit destination registers. fp32_dest_acc_en = true makes the
+// 7 significand bits, each result cut to bfloat16 in 16-bit destination registers: truncated after a copy,
+// add_binary_tile and mul_unary_tile, rounded to nearest even after mul_binary_tile. fp32_dest_acc_en = true makes the
 // destination registers float32, but an input still passes the unpacker's source registers as TF32 and loses the low
 // 13 bits of its significand (truncated): 10 are left. Its 24 bits reach the SFPU only when the input's circular buffer
 // is also unpacked straight into the destination registers, UnpackToDestFp32 for each Float32 input's circular buffer;
@@ -176,11 +177,12 @@ struct TensorPadding {
 //
 // With both, a tile copied (copy_tile, pack_tile) keeps every bit pattern, and the SFPU's add_binary_tile,
 // mul_binary_tile and mul_unary_tile give IEEE binary32 results rounded to nearest even on normal numbers, with three
-// departures: subnormal operands are read as zero and subnormal results become zero; a product that is zero is +0
-// whatever the signs; a NaN result is 0x7fc00000. Observed with firmware bundle 19.11.0 and KMD 2.9.0 at the pinned
-// TT-Metalium (tests/test_tt_device.py, the float32 path tests, pin it). The FPU's operations (add_tiles,
-// matmul_tiles, ...) read their operands from the source registers, which hold TF32 at most (the pinned LLK's
-// cunpack_common.h; not measured here).
+// departures: subnormal operands are read as zero, and a subnormal result becomes a zero (a sum's of its sign, a
+// product's of either sign); a product whose IEEE value is a zero, from a zero operand (or one read as zero) or from an
+// underflow past the subnormals, is +0 whatever the signs; a NaN result is 0x7fc00000. Observed with firmware bundle
+// 19.11.0 and KMD 2.9.0 at the pinned TT-Metalium (tests/test_tt_device.py, the float32 path tests, pin it). The FPU's
+// operations (add_tiles, matmul_tiles, ...) read their operands from the source registers, which hold TF32 at most (the
+// pinned LLK's cunpack_common.h; not measured here).
 struct VariantInfo {
   std::string_view precision;
   std::optional<bool> deterministic;
