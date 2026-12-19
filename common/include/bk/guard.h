@@ -18,7 +18,8 @@
 // by the accident of what the allocator placed next. Not caught: an access farther away (a wrong stride, a wrong
 // base offset), which lands in another allocation or in none (the latter an illegal address that the backend
 // reports, exit 1); a write of the marker's own bits; a read whose NaN the kernel drops (fmaxf(x, 0) and
-// x > 0 ? x : 0 are 0 for a NaN x); a write into an input's payload (no check compares the inputs after a run).
+// x > 0 ? x : 0 are 0 for a NaN x). A write into an input's payload is not a guard's to find: the check of the inputs
+// after the last launch finds it (driver.h), unless a later store puts the bytes back before the run ends.
 //
 // A backend whose buffers are laid out otherwise keeps the rule and widens it (GuardRegions): bk_tt's buffers are
 // tiles, one page each, spread over the DRAM banks, so its guards are whole pages (kGuardElements or more elements on
@@ -70,7 +71,8 @@ struct GuardRegions {
 };
 
 // Empty when both regions hold only the marker; otherwise the problem in one line, e.g. "the guard after the end of
-// output 'out' (1000 elements) changed, a write out of range: index 1000 holds 0x00000000, not the marker
+// output 'out' (1000 elements) changed, a write out of range (of this buffer, or a far one of a neighbouring buffer):
+// index 1000 holds 0x00000000, not the marker
 // 0x7fc5a001; 1 of its 4096 elements changed". The index is the tensor's, negative before its start; of the changed
 // elements of a guard it names the one nearest the payload. With stored_elements set to another count, the payload is
 // named as "(1000 elements, stored as 1024)", and the index is the stored payload's (the guard after the end starts

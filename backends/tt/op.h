@@ -176,7 +176,9 @@ struct VariantInfo {
 // left out when it is downloaded, so such a write changes nothing the comparison sees; an input's padding is compared
 // with what was uploaded after the last launch, with the rest of the input (exit 1). Also not caught: an access more
 // than 8 pages away, which lands in another buffer or in none, and an access within a page at an offset past its
-// end, which lands in the page B pages further on in the same bank (B the device's DRAM banks).
+// end, which lands in the page B pages further on in the same bank (B the device's DRAM banks). A write farther out
+// that lands in a neighbouring buffer's guard pages is caught, but under that buffer's name (a write 8 pages past x's
+// end may be reported as the guard before the start of out); the message says so.
 class Tensor {
  public:
   virtual const std::string& name() const = 0;

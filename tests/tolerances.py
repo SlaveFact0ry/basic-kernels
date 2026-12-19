@@ -255,6 +255,11 @@ TT_FP32: dict[tuple[str, str], Tol] = dict(FP32)
 #    passes. Adam's p is the named example: its update (about 3e-4) is smaller than the bfloat16 spacing of a p near
 #    1 (2**-7), so near there "no update" cannot be told from the update. The candidate tests list every must-fail
 #    computation these values do not catch, each with its ratio (tests/test_tolerances.py, UNCAUGHT: strict xfail).
+# 3. The model rounds each output to bfloat16 to nearest with ties to even (ref/bf16_case.py's round_to_bf16); the
+#    device's packer was observed to round to nearest with ties away from zero (op00_saxpy naive, float32 destination
+#    registers, firmware bundle 19.11.0, KMD 2.9.0; tests/test_tt_device.py pins it). The two differ at exact ties
+#    only, and against the unrounded reference both stay within half a bfloat16 ulp, so the rule's values are
+#    unaffected.
 # The revision rule and the override rule above apply to the TT keys as they are.
 TT_BF16: dict[tuple[str, str], Tol] = {
     # s 2.9e-03 (n1x, seed 4, a*x + y), a0 7.8e-03.

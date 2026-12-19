@@ -67,6 +67,11 @@ void refuse_debug_tools(const Variant& variant) {
   }
 }
 
+// The int32 tensors of the ops (the labels: ref/case_spec.py), whose format is Int32 unless a kernel registers
+// another: describe names them, so that it states every tensor's format. tests/test_registry.py compares this list
+// with the cases.
+constexpr std::pair<std::string_view, std::string_view> kInt32Tensors[] = {{"op02_softmax_ce", "t"}};
+
 // The device format of a tensor of a run of the runner's own kinds: every float32 tensor Float32, or Float16_b for
 // passthrough_bf16 (describe), every int32 tensor Int32 (op.h, the labels).
 DataFormat direct_format(Kind kind, Dtype dtype) {
@@ -158,25 +163,37 @@ class TtBackend final : public Backend {
   }
 
   // kind; for every kind but stub, math_fidelity ("none" for the runner's own kinds, which have no compute kernel),
-  // format (the float32 tensors'; an int32 tensor is Int32), format.<tensor> (registered ones), view and
-  // padding.<tensor> (registered ones; every other tensor's padding is 0). A stub has no device tensors.
+  // format (the float32 tensors'), format.<tensor> (the registered ones, then every int32 tensor of the op that has
+  // none registered: Int32, kInt32Tensors), view and padding.<tensor> (registered ones; every other tensor's padding is
+  // 0). Every tensor's format is thus stated. A stub has no device tensors.
   Description describe(const Variant& variant) const override {
     Description lines{{"kind", std::string(kind_name(variant.kind))}};
     if (variant.kind == Kind::Stub) return lines;
+    std::vector<TensorFormat> formats;
     if (variant.kind != Kind::Kernel) {
       lines.emplace_back("math_fidelity", "none");
       lines.emplace_back(
           "format", format_name(variant.kind == Kind::PassthroughBf16 ? DataFormat::Float16_b : DataFormat::Float32));
+    } else {
+      // The start-up checks have refused a registration without a valid math fidelity and format.
+      const VariantInfo& info = dynamic_cast<const Registration&>(*variant.registration).fields;
+      lines.emplace_back("math_fidelity", fidelity_name(*info.math_fidelity));
+      lines.emplace_back("format", format_name(*info.format));
+      formats = info.formats;
+    }
+    for (const TensorFormat& entry : formats) {
+      lines.emplace_back("format." + std::string(entry.tensor), format_name(entry.format));
+    }
+    for (const auto& [op, tensor] : kInt32Tensors) {
+      const bool registered = std::any_of(formats.begin(), formats.end(),
+                                          [tensor](const TensorFormat& entry) { return entry.tensor == tensor; });
+      if (op == variant.op && !registered) lines.emplace_back("format." + std::string(tensor), "Int32");
+    }
+    if (variant.kind != Kind::Kernel) {
       lines.emplace_back("view", view_name(View::LastTwo));
       return lines;
     }
-    // The start-up checks have refused a registration without a valid math fidelity and format.
     const VariantInfo& info = dynamic_cast<const Registration&>(*variant.registration).fields;
-    lines.emplace_back("math_fidelity", fidelity_name(*info.math_fidelity));
-    lines.emplace_back("format", format_name(*info.format));
-    for (const TensorFormat& entry : info.formats) {
-      lines.emplace_back("format." + std::string(entry.tensor), format_name(entry.format));
-    }
     lines.emplace_back("view", view_name(info.view));
     for (const TensorPadding& entry : info.padding) {
       lines.emplace_back("padding." + std::string(entry.tensor), padding_text(entry.value));

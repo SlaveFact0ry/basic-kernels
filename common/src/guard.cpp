@@ -94,9 +94,10 @@ std::string guard_problem(const GuardRegions& regions) {
       return "the guard " + std::string(after ? "after the end of " : "before the start of ") + regions.role + " " +
              quote(regions.name) + " (" + std::to_string(regions.elements) +
              (regions.elements == 1 ? " element" : " elements") + stored_text +
-             ") changed, a write out of range: index " + std::to_string(*nearest) + " holds " +
-             hex(found, element_bytes) + ", not the marker " + hex(regions.word, element_bytes) + "; " +
-             std::to_string(changed) + " of its " + std::to_string(elements) + " elements changed";
+             ") changed, a write out of range (of this buffer, or a far one of a neighbouring buffer): index " +
+             std::to_string(*nearest) + " holds " + hex(found, element_bytes) + ", not the marker " +
+             hex(regions.word, element_bytes) + "; " + std::to_string(changed) + " of its " + std::to_string(elements) +
+             " elements changed";
     }
   }
   return {};

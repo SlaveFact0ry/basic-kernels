@@ -89,15 +89,17 @@ int main() {
   bk::GuardRegions after = regions32(0x7fc5a001u);
   set_element(after.after, 0, 4, 0);
   expect_text(bk::guard_problem(after),
-              "the guard after the end of output 'out' (1000 elements) changed, a write out of range: index 1000 "
-              "holds 0x00000000, not the marker 0x7fc5a001; 1 of its 4096 elements changed",
+              "the guard after the end of output 'out' (1000 elements) changed, a write out of range (of this "
+              "buffer, or a far one of a neighbouring buffer): index 1000 holds 0x00000000, not the marker 0x7fc5a001; "
+              "1 of its 4096 elements changed",
               "a 32-bit write one past the end");
   bk::GuardRegions before = regions32(0x7fc5a001u);
   set_element(before.before, 4095, 4, 0x3f800000u);
   set_element(before.before, 10, 4, 0);
   expect_text(bk::guard_problem(before),
-              "the guard before the start of output 'out' (1000 elements) changed, a write out of range: index -1 "
-              "holds 0x3f800000, not the marker 0x7fc5a001; 2 of its 4096 elements changed",
+              "the guard before the start of output 'out' (1000 elements) changed, a write out of range (of this "
+              "buffer, or a far one of a neighbouring buffer): index -1 holds 0x3f800000, not the marker 0x7fc5a001; "
+              "2 of its 4096 elements changed",
               "32-bit writes before the start");
 
   // The widened rule: 16-bit elements, regions of 8192, a payload of 1000 elements stored as 1024.
@@ -107,13 +109,15 @@ int main() {
   set_element(after16.after, 8191, 2, 0x7fc6);
   expect_text(bk::guard_problem(after16),
               "the guard after the end of output 'out' (1000 elements, stored as 1024) changed, a write out of "
-              "range: index 1024 holds 0x0000, not the marker 0x7fc7; 2 of its 8192 elements changed",
+              "range (of this buffer, or a far one of a neighbouring buffer): index 1024 holds 0x0000, not the "
+              "marker 0x7fc7; 2 of its 8192 elements changed",
               "16-bit writes after the end (one of another buffer's marker)");
   bk::GuardRegions before16 = regions16(0x7fc7);
   set_element(before16.before, 8191 - 5, 2, 0x3f80);
   expect_text(bk::guard_problem(before16),
               "the guard before the start of output 'out' (1000 elements, stored as 1024) changed, a write out of "
-              "range: index -6 holds 0x3f80, not the marker 0x7fc7; 1 of its 8192 elements changed",
+              "range (of this buffer, or a far one of a neighbouring buffer): index -6 holds 0x3f80, not the marker "
+              "0x7fc7; 1 of its 8192 elements changed",
               "a 16-bit write before the start");
 
   // Regions guard_problem refuses.

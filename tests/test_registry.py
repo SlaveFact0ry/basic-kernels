@@ -38,6 +38,7 @@ import pytest
 from ref.bf16_case import parse_description, parse_described
 from ref.case_spec import BACKENDS as CPP_BACKENDS
 from ref.case_spec import OPS
+from tests import case_files
 from tests.test_fake_runner import SOFTMAX, copy_case
 from tests.tolerances import lookup
 
@@ -211,12 +212,34 @@ def test_only_the_described_runners_were_described(listed):
         assert found.described is None
 
 
+def int32_tensors(op):
+    """The int32 tensors of op, as its dumped cases have them (the labels), in the manifest's order."""
+    names = sorted(name for spec_op, name in case_files.spec_cases() if spec_op == op)
+    assert names, f"no case of {op} ({case_files.missing_message()})"
+    manifest = case_files.DumpedCase(op, names[0], case_files.cases_dir() / op / names[0]).manifest
+    return [name for name, entry in manifest["inputs"].items() if entry["dtype"] == "int32"]
+
+
+def runner_kind_description(row):
+    """The description of a runner's own kind for row's op, in its order: RUNNER_KIND_DESCRIPTIONS[kind], with
+    format.<t>: Int32 after format for each int32 tensor of the op (none for a stub, which has no device tensors)."""
+    entry = {}
+    for key, value in RUNNER_KIND_DESCRIPTIONS[row.kind].items():
+        entry[key] = value
+        if key == "format":
+            entry.update({f"format.{name}": "Int32" for name in int32_tensors(row.op)})
+    return entry
+
+
 def test_the_runners_own_kinds_are_described(listed):
-    """Each stub, passthrough, passthrough_bf16 and zeros of bk_tt has exactly its kind's description."""
+    """Each stub, passthrough, passthrough_bf16 and zeros of bk_tt has exactly its kind's description, with, for every
+    kind but stub, format.<t>: Int32 for each int32 tensor of its op (the labels), so that every tensor's format is
+    stated."""
     found = _described(listed)
     entries = {(row.op, row.variant): dict(found.described[(row.op, row.variant)]) for row in found.rows}
     wrong = {(row.op, row.variant): entries[(row.op, row.variant)] for row in found.rows
-             if row.kind != "kernel" and entries[(row.op, row.variant)] != RUNNER_KIND_DESCRIPTIONS[row.kind]}
+             if row.kind != "kernel" and list(found.described[(row.op, row.variant)])
+             != list(runner_kind_description(row).items())}
     assert not wrong, f"not as RUNNER_KIND_DESCRIPTIONS: {wrong}"
     assert {row.kind for row in found.rows if row.kind != "kernel"} == set(RUNNER_KIND_DESCRIPTIONS)
 
@@ -254,19 +277,19 @@ def test_every_tt_kernel_states_its_math_fidelity_and_formats(listed):
 def test_describe_without_arguments_has_one_line_per_key_of_every_variant(listed):
     """The argument-less `describe` prints, in the order of `list`, "<op> <variant> <key>: <value>" for each key of
     each variant's own description: as many lines as the descriptions have keys, the runner's own kinds by
-    RUNNER_KIND_DESCRIPTIONS, every kernel's and every variant of op01_relu_fwd's as `describe <op> --variant <v>`
-    prints it alone."""
+    RUNNER_KIND_DESCRIPTIONS (with their op's labels: runner_kind_description), every kernel's and every variant of
+    op01_relu_fwd's and op02_softmax_ce's (which has labels) as `describe <op> --variant <v>` prints it alone."""
     found = _described(listed)
     text = _describe(found)
     assert parse_described(text) == {pair: dict(items) for pair, items in found.described.items()}
     wanted = []
     for row in found.rows:
-        if row.kind == "kernel" or row.op == "op01_relu_fwd":
+        if row.kind == "kernel" or row.op in ("op01_relu_fwd", "op02_softmax_ce"):
             entry = parse_description(_describe(found, row.op, "--variant", row.variant))
         else:
-            entry = RUNNER_KIND_DESCRIPTIONS[row.kind]
+            entry = runner_kind_description(row)
         if row.kind != "kernel":
-            assert entry == RUNNER_KIND_DESCRIPTIONS[row.kind], (row, entry)
+            assert list(entry.items()) == list(runner_kind_description(row).items()), (row, entry)
         wanted += [f"{row.op} {row.variant} {key}: {value}" for key, value in entry.items()]
     assert text.splitlines() == wanted
     assert len(text.splitlines()) == sum(len(dict(items)) for items in found.described.values())

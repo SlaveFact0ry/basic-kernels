@@ -87,7 +87,9 @@ restores and poisons the outputs from the host, enqueues the programs and waits 
 profiler (`tt_device_profiler`: the programs' kernel durations summed; `backends/tt/iterations.h`). A kernel's run is
 refused before the device opens when a `TT_METAL_DPRINT*` or `TT_METAL_WATCHER*` variable is set, and before its first
 launch when its programs times its launches exceed 1000 or a compute kernel's math fidelity is not the registered one.
-Its compilers' messages go to `tt_profiler/logs/compile.log`, not to stderr. bk_tt's `timing.json` has neither
+What the TT runtime's compilers say (the firmware's, built as the device opens on a cold cache, and the kernels') goes
+to `compile.log`, not to stderr: in the run's `tt_profiler/logs/` (`out/bk_tt_runtime/profiler/logs/` for other
+commands), or in `out/bk_tt_runtime/logs/` when the build fails, whose one-line error names that file. bk_tt's `timing.json` has neither
 `measure` nor `power_state`. After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks, the guard
 rules and the host layout's comparisons with TT-Metalium's own tilize and bfloat16 conversions, without the device.
 
@@ -132,7 +134,9 @@ verdict depends on it.
 `measure` with what the mode did in `power_state`: before the first timed launch a lead-in of up to 6 s until a fresh
 sample shows that state (`bk_cuda`: a time-based warm-up, more launches of the op itself; `bk_vk`: copies of its own
 on a second queue, which it also keeps up between its launches), all outside the timed interval, so a measured run
-takes a few seconds longer. Without it (the default, and every correctness run of the tests) the runners do only the
+takes longer: about 1 s for `bk_cuda`, 3 to 5 s for `bk_vk`. On a run that times nothing (`passthrough`,
+`passthrough_bf16`, `zeros`, any kind under `--selftest skip-op`) `--measure` is accepted and does nothing: its
+`timing.json` has no `measure`. Without it (the default, and every correctness run of the tests) the runners do only the
 launches asked for, and since their first samples then come within a second of the start, such runs are mostly not
 comparable. `scripts/timer_check.py` runs in measurement mode and shows the state, with the core clocks, beside each
 figure; given two backends it compares their runs of the same case.

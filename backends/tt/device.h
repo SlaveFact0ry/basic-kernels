@@ -10,6 +10,7 @@
 #include <exception>
 #include <memory>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <tt-metalium/mesh_device.hpp>
 
@@ -31,6 +32,25 @@ class Device {
 
  private:
   std::shared_ptr<::tt::tt_metal::distributed::MeshDevice> mesh_;
+};
+
+// What the TT runtime's compilers say while it builds (the firmware as the device opens, the kernels of a run's
+// programs before its first launch): the runtime prints it to std::cerr (tt_metal/jit_build/build.cpp at the pinned
+// commit), with the machine's paths, unless caught. Constructed, it catches std::cerr; save() stops and appends what
+// was caught to compile.log, in the logs directory of the command (TT_METAL_LOGS_PATH: a run's goes to
+// <out>/tt_profiler/logs when the run ends well) when the build succeeded, else in the runtime's own (TT_LOGGER_FILE's,
+// out/bk_tt_runtime/logs), and returns that file's path (empty when nothing was caught), for an error message to name.
+class CompilerOutput {
+ public:
+  CompilerOutput();
+  ~CompilerOutput();  // stops catching, if save() has not
+  CompilerOutput(const CompilerOutput&) = delete;
+  CompilerOutput& operator=(const CompilerOutput&) = delete;
+  std::string save(bool built);
+
+ private:
+  std::ostringstream caught_;
+  std::streambuf* stderr_buffer_;
 };
 
 // The info command's facts of the open device (CONTEXT §7): key: value lines, nothing that identifies the card (no

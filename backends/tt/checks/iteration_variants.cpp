@@ -206,6 +206,19 @@ Status input_store(OpCtx& c) {
   return Status::Ok;
 }
 
+// out = |x|, and 1.0 stored into the last element of x's last tile, bottom right (row 31, column 31): padding on a case
+// whose x does not fill its last tile (1000 elements); in every launch (when 1) or in launch 2 alone (when 2).
+template <int when>
+Status input_padding_store(OpCtx& c) {
+  const Tensor& x = c.in("x");
+  const Tensor& out = c.out("out");
+  std::vector<Op> ops{{kCount, {0}}, {kCopy, {1, 2, x.num_tiles(), 1}}};
+  const Op store{kSet, {1, x.num_tiles() - 1, kTileElements - 1, 1, 0x3f800000u}};
+  ops.push_back(when == 1 ? store : Op{store.code, store.operands, kInLaunch, 2});
+  add_probe(c, {&launches(c), &x, &out}, ops);
+  return Status::Ok;
+}
+
 Status add_one_to_g(OpCtx& c) {
   const Tensor& g = c.in("g");
   const auto [page, position] = where(g, 0);
@@ -353,6 +366,8 @@ BK_CHECK(op01_relu_fwd, input_store_none, input_store<0>, true);
 BK_CHECK(op01_relu_fwd, input_store_every_launch, input_store<1>, true);
 BK_CHECK(op01_relu_fwd, input_store_in_launch_2, input_store<2>, true);
 BK_CHECK(op01_relu_fwd, input_store_and_back, input_store<3>, true);
+BK_CHECK(op01_relu_fwd, input_padding_store_every_launch, input_padding_store<1>, true);
+BK_CHECK(op01_relu_fwd, input_padding_store_in_launch_2, input_padding_store<2>, true);
 BK_CHECK(op01_adam, input_store_into_g, add_one_to_g, true);
 BK_CHECK(op02_softmax_ce, input_store_into_t, store_into_t, true);
 BK_CHECK(op01_adam, add_one_in_place_every_launch, add_one_in_place, true);

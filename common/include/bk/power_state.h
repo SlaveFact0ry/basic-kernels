@@ -66,6 +66,14 @@ bool sample_counts(std::chrono::steady_clock::time_point opened, std::chrono::st
 // maximum memory clock (max_mem_clock_mhz > 0).
 bool comparable(unsigned min_mem_clock_mhz, unsigned max_mem_clock_mhz, double ratio);
 
+// One decision of measurement mode's lead-in (bk/driver.h), given its latest sample (none when the state cannot be
+// read), the card's maximum memory clock, how long the lead-in has run and its timeout: unavailable without a sample;
+// reached when the sample counts and has at least kMinMemClockRatio of the maximum memory clock; timed out once
+// elapsed reaches the timeout; else go on (one more stretch of work).
+enum class LeadInStep { Unavailable, Reached, TimedOut, GoOn };
+LeadInStep lead_in_step(const std::optional<PowerSample>& now, std::optional<unsigned> max_mem_clock_mhz,
+                        std::chrono::nanoseconds elapsed, std::chrono::nanoseconds timeout);
+
 // What a timed run records (timing.json's "power_state" and "comparable").
 struct PowerRecord {
   // Why the state at the timed launches is not known: it could not be read, a sample is missing, or a sample was taken

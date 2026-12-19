@@ -143,8 +143,9 @@ def test_a_write_100_past_the_end_ends_the_run_by_the_guard(listed, registry_bac
     line = error_line(run(check_command(found), RELU, "write_100_after_end", positive_relu_case(tmp_path / "cases"),
                           out, "--warmup", "1", "--iters", "1"))
     assert line == (f"bk_vk: error: {RELU} write_100_after_end: launch 1: the guard after the end of output 'out' "
-                    "(1000 elements) changed, a write out of range: index 1100 holds 0x00000000, not the marker "
-                    "0x7fc5a001; 1 of its 4096 elements changed"), line
+                    "(1000 elements) changed, a write out of range (of this buffer, or a far one of a neighbouring "
+                    "buffer): index 1100 holds 0x00000000, not the marker 0x7fc5a001; 1 of its 4096 elements "
+                    "changed"), line
     assert not out.exists()
 
 

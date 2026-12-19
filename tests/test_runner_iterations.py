@@ -373,6 +373,26 @@ def test_a_timed_run_records_what_the_runner_did_on_the_card(listed, harness, tm
         assert power["busy_stretches"] == 0 and power["extra_warmup_launches"] > 0, power
 
 
+@pytest.mark.parametrize("how", ["direct", "skip-op"])
+def test_measure_on_a_run_that_times_nothing_does_nothing(listed, tmp_path, how):
+    """--measure on a run that times nothing, a passthrough run or one under --selftest skip-op, is accepted by bk_cuda
+    and bk_vk and does nothing: exit 0, timer "none" and no "measure" or power_state in timing.json. bk_tt and the fake
+    runner have no measurement mode: there --measure is a usage error (exit 1, nothing written); the fake runner, which
+    has no iteration path either, names --selftest first when both are given."""
+    found = listed()
+    out = tmp_path / "out"
+    options = ["--measure", *(["--selftest", "skip-op"] if how == "skip-op" else [])]
+    done = run(found.command, RELU, "passthrough", case_dir(RELU, "relu2_b100"), out, *options)
+    if found.backend not in ("cuda", "vk"):
+        refused = "--selftest" if found.backend not in CPP_BACKENDS and how == "skip-op" else "--measure"
+        assert done.returncode == 1 and refused in done.stderr.splitlines()[-1], describe(done)
+        assert not out.exists()
+        return
+    assert done.returncode == 0, describe(done)
+    timing = timing_of(out)
+    assert timing["timer"] == "none" and not {"measure", "power_state", "comparable"} & set(timing), timing
+
+
 def test_the_harness_runs_without_measurement_mode(listed, harness, tmp_path):
     """Harness.check, as every correctness run of these tests, never passes --measure: a kernel run it makes records
     "measure" false, no lead-in, no stretch of busy work and no added warm-up launch."""
@@ -482,8 +502,10 @@ def test_a_missing_param_of_the_kernel_exits_1(listed, harness, tmp_path):
 
 
 # The sizes of test_saxpy_writes_the_last_partial_block, with the block of 256 threads of host/op00_saxpy_naive.cu:
-# four whole blocks and 7 elements, less than one block, one element.
-TAIL_SIZES = {"tail_n1031": 1031, "tail_n97": 97, "tail_n1": 1}
+# four whole blocks and 7 elements, less than one block, one element; and with bk_tt's tiles of 1024 elements (a
+# tensor of rank 1 is rows of 32): less than one tile, one tile and one element, four tiles and one element.
+TAIL_SIZES = {"tail_n1031": 1031, "tail_n97": 97, "tail_n1": 1, "tail_n1000": 1000, "tail_n1025": 1025,
+              "tail_n4097": 4097}
 
 
 def saxpy_case(root, name, n):
@@ -937,6 +959,7 @@ TT_GUARD_WRITES = {
                           0x7FC5A000),
 }
 GUARD_ELEMENTS = {"tt": 8192}  # of each guard; 4096 (common/include/bk/guard.h) for the others
+GUARD_WRITE = "a write out of range (of this buffer, or a far one of a neighbouring buffer)"  # the guard message's
 
 
 @pytest.mark.parametrize("variant", GUARD_WRITES)
@@ -955,8 +978,8 @@ def test_a_write_out_of_range_ends_the_run_by_the_guard(listed, tmp_path, varian
     buffer, side, index, changed, marker, holds = (TT_GUARD_WRITES if found.backend == "tt" else GUARD_WRITES)[variant]
     lines = done.stderr.splitlines()
     assert done.returncode == 1 and len(lines) == 1, describe(done)
-    assert lines[0] == (f"bk_{found.backend}: error: {RELU} {variant}: launch 1: the guard {side} {buffer} changed, a "
-                        f"write out of range: index {index} holds {holds:#010x}, not the marker {marker:#010x}; "
+    assert lines[0] == (f"bk_{found.backend}: error: {RELU} {variant}: launch 1: the guard {side} {buffer} changed, "
+                        f"{GUARD_WRITE}: index {index} holds {holds:#010x}, not the marker {marker:#010x}; "
                         f"{changed} of its {GUARD_ELEMENTS.get(found.backend, 4096)} elements changed"), describe(done)
     assert not out.exists()
 
@@ -989,9 +1012,9 @@ def test_the_launches_measurement_mode_adds_are_checked_like_the_others(listed, 
     assert done.returncode == 1 and len(lines) == 1, describe(done)
     head = f"bk_{found.backend}: error: {RELU} {variant}: launch {LATE_LAUNCH}: "
     if variant == "guard_write_from_launch_40":
-        assert lines[0] == (f"{head}the guard after the end of output 'out' ({POSITIVE} elements) changed, a write out "
-                            f"of range: index {POSITIVE} holds 0x00000000, not the marker 0x7fc5a001; 1 of its 4096 "
-                            "elements changed"), describe(done)
+        assert lines[0] == (f"{head}the guard after the end of output 'out' ({POSITIVE} elements) changed, "
+                            f"{GUARD_WRITE}: index {POSITIVE} holds 0x00000000, not the marker 0x7fc5a001; 1 of its "
+                            "4096 elements changed"), describe(done)
     else:
         x = np.load(case / "x.npy")
         first, late = (int(np.float32(value).view(np.uint32)) for value in (x[0], x[0] + np.float32(1)))
@@ -1032,7 +1055,7 @@ def test_saxpy_without_its_bound_check_ends_the_run_by_the_guard(listed, harness
     tensor, index, changed, of = (("1031 elements, stored as 2048", 2048, 2048, 8192) if found.backend == "tt" else
                                   ("1031 elements", 1031, 249, 4096))
     assert re.fullmatch(rf"bk_{found.backend}: error: {SAXPY} no_bound_check: launch 1: the guard after the end of "
-                        rf"in-place tensor 'y' \({tensor}\) changed, a write out of range: index {index} holds "
+                        rf"in-place tensor 'y' \({tensor}\) changed, {re.escape(GUARD_WRITE)}: index {index} holds "
                         rf"0x[0-9a-f]{{8}}, not the marker 0x7fc5a001; {changed} of its {of} elements changed",
                         lines[0]), describe(done)
 

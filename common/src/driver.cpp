@@ -119,15 +119,17 @@ LeadIn lead_in(Iterations& device, PowerReader& power, const std::function<bool(
   LeadIn result;
   for (;;) {
     const std::optional<PowerSample> now = power.sample();
-    if (!now) {
+    const LeadInStep step =
+        lead_in_step(now, power.max_mem_clock_mhz(), std::chrono::steady_clock::now() - start, kLeadInTimeout);
+    if (step == LeadInStep::Unavailable) {
       result.outcome = "unavailable (" + power.reason() + ")";
       break;
     }
-    if (now->counts && comparable(now->mem_clock_mhz, *power.max_mem_clock_mhz(), kMinMemClockRatio)) {
+    if (step == LeadInStep::Reached) {
       result.outcome = "reached";
       break;
     }
-    if (std::chrono::steady_clock::now() - start >= kLeadInTimeout) {
+    if (step == LeadInStep::TimedOut) {
       result.outcome = "timed out";
       break;
     }

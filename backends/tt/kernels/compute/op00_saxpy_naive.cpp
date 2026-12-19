@@ -4,7 +4,9 @@
 //
 // op00_saxpy naive, the compute kernel: for each tile, y = a * x + y on the SFPU, in float32 in the destination
 // registers (ComputeConfig fp32_dest_acc_en), x and y read from circular buffers c_0 and c_1 and the result packed into
-// c_16 in its format (Float16_b: one rounding, at the pack).
+// c_16 in its format (Float16_b: one rounding, at the pack). With float32 destination registers the pack rounds to
+// nearest with ties away from zero (observed on this kernel, firmware bundle 19.11.0, KMD 2.9.0;
+// tests/test_tt_device.py pins it).
 // Derived from tt-metal (https://github.com/tenstorrent/tt-metal), commit 8b98410e730bb504fea43a88609756e34821d91d:
 // the loop of tt_metal/programming_examples/eltwise_binary/kernels/compute/tiles_add.cpp, with the tile copies and SFPU
 // operations of tt_metal/programming_examples/sfpu_eltwise_chain/kernels/compute/compute.cpp. Modified for

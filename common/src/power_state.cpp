@@ -16,6 +16,15 @@ bool comparable(unsigned min_mem_clock_mhz, unsigned max_mem_clock_mhz, double r
   return max_mem_clock_mhz > 0 && static_cast<double>(min_mem_clock_mhz) >= ratio * max_mem_clock_mhz;
 }
 
+LeadInStep lead_in_step(const std::optional<PowerSample>& now, std::optional<unsigned> max_mem_clock_mhz,
+                        std::chrono::nanoseconds elapsed, std::chrono::nanoseconds timeout) {
+  if (!now) return LeadInStep::Unavailable;
+  if (now->counts && max_mem_clock_mhz && comparable(now->mem_clock_mhz, *max_mem_clock_mhz, kMinMemClockRatio)) {
+    return LeadInStep::Reached;
+  }
+  return elapsed >= timeout ? LeadInStep::TimedOut : LeadInStep::GoOn;
+}
+
 bool sample_counts(std::chrono::steady_clock::time_point opened, std::chrono::steady_clock::time_point taken) {
   return taken - opened >= kNvmlRefresh;
 }

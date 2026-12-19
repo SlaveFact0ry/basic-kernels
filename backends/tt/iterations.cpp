@@ -335,26 +335,19 @@ class TtIterations final : public Iterations {
   }
 
   // The kernels of every program compiled before the first launch, outside the timer and the host wall clock (the
-  // first enqueue would compile them otherwise). The TT runtime prints whatever a compiler says to std::cerr (the
-  // device profiler's builds note every zone they place); that goes to compile.log next to the runtime's other logs
-  // (TT_METAL_LOGS_PATH), so that stderr keeps the runner's own lines. A failed compile is an Error with its log.
+  // first enqueue would compile them otherwise); what the compilers say goes to compile.log (device.h,
+  // CompilerOutput). A failed compile is an Error with its log, and the file's path.
   int compile() {
-    std::ostringstream said;
-    std::streambuf* const stderr_buffer = std::cerr.rdbuf(said.rdbuf());
+    CompilerOutput compilers;
     try {
       for (::tt::tt_metal::Program& program : context_.programs) {
         ::tt::tt_metal::detail::CompileProgram(&device_.mesh(), program);
       }
-    } catch (...) {
-      std::cerr.rdbuf(stderr_buffer);
-      throw;
+    } catch (const std::exception& error) {
+      const std::string log = compilers.save(false);
+      throw Error(tt_message(error) + (log.empty() ? "" : " (the compilers' messages: " + log + ")"));
     }
-    std::cerr.rdbuf(stderr_buffer);
-    const char* logs = std::getenv("TT_METAL_LOGS_PATH");
-    if (!said.str().empty() && logs != nullptr) {
-      std::filesystem::create_directories(logs);
-      std::ofstream(std::filesystem::path(logs) / "compile.log", std::ios::app) << said.str();
-    }
+    compilers.save(true);
     return 0;
   }
 

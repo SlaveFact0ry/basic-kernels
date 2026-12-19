@@ -2,8 +2,9 @@
 // bk_power_record: samples of the reference state (P2, 9501 of 9751 MHz), one sample at a lower state in the middle
 // of a run (before and after at P2: the run is not comparable), the threshold itself, cards with other maxima, samples
 // that do not count (too soon after the reader opened: the run is not comparable), the core clocks, a run whose
-// samples stopped, and a state that could not be read. Exit 0 when every case holds; exit 1 naming each that does
-// not. Opens no device.
+// samples stopped, and a state that could not be read; and the decisions of measurement mode's lead-in (lead_in_step:
+// unavailable, reached, timed out, go on). Exit 0 when every case holds; exit 1 naming each that does not. Opens no
+// device.
 #include <chrono>
 #include <cstdio>
 #include <string>
@@ -80,6 +81,28 @@ int main() {
          "no state read: everything null, not comparable");
 
   expect(bk::kMinMemClockRatio == 0.97, "kMinMemClockRatio is 0.97 (tests/conftest.py's MIN_MEM_CLOCK_RATIO too)");
+
+  // The lead-in's decisions (lead_in_step), a 6 s timeout: no sample; a counted P2 sample; a P3 sample, or a P2 one
+  // that does not count yet, before and at the timeout (timed out exactly when the time reaches it).
+  using bk::LeadInStep;
+  using std::chrono::milliseconds;
+  const milliseconds timeout{6000};
+  PowerSample early = kP2;
+  early.counts = false;
+  expect(bk::lead_in_step(std::nullopt, 9751, milliseconds{10}, timeout) == LeadInStep::Unavailable,
+         "lead-in: no sample is unavailable");
+  expect(bk::lead_in_step(kP2, 9751, milliseconds{1200}, timeout) == LeadInStep::Reached,
+         "lead-in: a counted P2 sample reaches the state");
+  expect(bk::lead_in_step(kP3, 9751, milliseconds{5999}, timeout) == LeadInStep::GoOn,
+         "lead-in: P3 before the timeout goes on");
+  expect(bk::lead_in_step(kP3, 9751, milliseconds{6000}, timeout) == LeadInStep::TimedOut,
+         "lead-in: P3 at the timeout has timed out");
+  expect(bk::lead_in_step(early, 9751, milliseconds{500}, timeout) == LeadInStep::GoOn,
+         "lead-in: a P2 sample that does not count yet goes on");
+  expect(bk::lead_in_step(early, 9751, milliseconds{7000}, timeout) == LeadInStep::TimedOut,
+         "lead-in: a P2 sample that never counted times out");
+  expect(bk::lead_in_step(kP2, std::nullopt, milliseconds{7000}, timeout) == LeadInStep::TimedOut,
+         "lead-in: without the card's maximum the state cannot be reached");
   if (failed == 0) std::printf("bk_power_record: every case holds\n");
   return failed == 0 ? 0 : 1;
 }

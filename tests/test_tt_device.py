@@ -16,17 +16,37 @@ in both views) and every output element is the padding value.
 The math fidelity. A variant whose compute kernel is built with LoFi while its registration says HiFi4 ends the run
 before the first launch with exit 1, naming the program, the kernel and both values, and writes nothing.
 
+What the compilers say. With TT_METAL_FORCE_JIT_COMPILE=1 the TT runtime builds the firmware again as the device
+opens, and the kernels as the runner compiles its programs, as on a cold cache; it prints their compilers' messages
+(the device profiler's builds note every zone) to std::cerr. A run of op00_saxpy naive so forced exits 0 with nothing
+on stderr, and the messages are in <out>/tt_profiler/logs/compile.log, the firmware's (brisc, ncrisc, trisc) among
+them.
+
+A store into an input's padding. The tiles of an input that is not in place, padding included, are compared with
+the tiles uploaded after the last launch: a kernel that writes |x| (the right output on a case whose x has no negative
+element) and stores 1.0 into x's padding (the last tile's bottom right element of a 1000-element x), in every launch
+or in launch 2 alone, ends the run with exit 1 and the padding message, and writes nothing; the same kernel without
+the store (input_store_none) passes.
+
+The pack's rounding (an observation pinned, not a requirement). op00_saxpy naive computes a * x + y in float32
+destination registers and packs it to bfloat16; on its derived cases n1x and n4x every element equals the exact value
+(float64, from the case's bfloat16 x and y and its a) rounded to nearest with ties away from zero, not with ties to
+even (as TT-Metalium's bfloat16.h describes the packer) nor toward zero.
+
 The tests are bk_tt's: for another backend they are skipped with that reason, as tests/test_tt_layout.py's are. They
 open the device: the session's device check comes first.
 """
 
 import json
+import os
 import subprocess
 
 import numpy as np
 import pytest
 
+from ref.bf16_case import parse_description
 from tests import case_files
+from tests.test_runner_iterations import positive_relu_case  # x of 1000 positive elements, out = x expected
 from tests.test_tt_layout import TILE, matrices, padded
 
 TIMEOUT = 300
@@ -118,7 +138,104 @@ def test_a_compute_kernel_at_another_math_fidelity_ends_the_run(listed, registry
     done = run(command, "fidelity_not_registered", case_files.cases_dir() / RELU / "relu1_b100", out)
     lines = done.stderr.splitlines()
     assert done.returncode == 1 and len(lines) == 1, describe(done)
-    assert lines[0] == (f"bk_tt: error: {RELU} fidelity_not_registered: program 1's compute kernel 'no_compute.cpp' has "
-                        "math fidelity LoFi, but the variant is registered HiFi4: its ComputeConfig takes "
+    assert lines[0] == (f"bk_tt: error: {RELU} fidelity_not_registered: program 1's compute kernel 'no_compute.cpp' "
+                        "has math fidelity LoFi, but the variant is registered HiFi4: its ComputeConfig takes "
                         "c.math_fidelity()"), describe(done)
     assert not out.exists()
+
+
+SAXPY = "op00_saxpy"
+
+
+def bf16_rounded(exact, rule):
+    """exact (float64, normal in bfloat16's range, or 0) rounded to bfloat16's 8 significant bits by rule ("ties to
+    even", "ties away from zero" or "toward zero"), as float32 bits; and where exact lies halfway (the ties)."""
+    mantissa, exponent = np.frexp(np.abs(exact))  # |exact| = mantissa * 2**exponent, mantissa in [0.5, 1)
+    scaled = mantissa * 256.0
+    whole, fraction = np.floor(scaled), scaled - np.floor(scaled)
+    ties = fraction == 0.5
+    if rule == "toward zero":
+        rounded = whole
+    elif rule == "ties away from zero":
+        rounded = np.where(fraction >= 0.5, whole + 1, whole)
+    else:
+        rounded = np.where((fraction > 0.5) | (ties & (whole % 2 == 1)), whole + 1, whole)
+    return (np.sign(exact) * np.ldexp(rounded, exponent - 8)).astype(np.float32).view(np.uint32), ties
+
+
+@pytest.mark.parametrize("case", ["n1x", "n4x"])
+def test_the_pack_of_saxpy_rounds_ties_away_from_zero(listed, registry_backend, harness, tmp_path, case):
+    """Pins an observation, not a requirement: what the device's pack did with op00_saxpy naive (firmware bundle
+    19.11.0, KMD 2.9.0, the pinned TT-Metalium). Every element of y equals the exact a * x + y (float64; the case's x
+    and y are bfloat16 values and a float32, so it is exact) rounded to nearest with ties away from zero; the case has
+    ties, where rounding to even differs, so the test tells the two apart. If it fails after a firmware, driver,
+    TT-Metalium or kernel setting change, the packer's rounding changed: find the rule the new data follow (ties to
+    even, toward zero), record it with its versions in out/facts.md and in the comment of TT_BF16 in tests/tolerances.py
+    and of the saxpy compute kernel, and change this test's model to it; TT_BF16's values need no change while every
+    element stays within half a bfloat16 ulp of the exact value (round to nearest, either tie rule), but do look at
+    them if it rounds toward zero (up to a whole ulp)."""
+    if registry_backend != "tt":
+        pytest.skip("bk_tt's own test: its device tiles and its programs")
+    command = [str(part) for part in listed().command]
+    described = subprocess.run([*command, "describe", SAXPY, "--variant", "naive"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=TIMEOUT)
+    assert described.returncode == 0, describe(described)
+    source = harness.derived_cases.case_for(case_files.cases_dir() / SAXPY / case,
+                                            parse_description(described.stdout)).path
+    out = tmp_path / "out"
+    done = subprocess.run([*command, "run", SAXPY, "--variant", "naive", "--case", str(source), "--out", str(out),
+                           "--warmup", "0", "--iters", "1"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=TIMEOUT)
+    assert done.returncode == 0, describe(done)
+    x, y = np.load(source / "x.npy"), np.load(source / "y.npy")
+    a = np.float32(json.loads((source / "manifest.json").read_text())["params"]["a"])
+    exact = np.float64(a) * x.astype(np.float64) + y.astype(np.float64)
+    got = np.load(out / "y.npy").view(np.uint32)
+    away, ties = bf16_rounded(exact, "ties away from zero")
+    even, _ = bf16_rounded(exact, "ties to even")
+    differing = np.flatnonzero(away != got)
+    assert differing.size == 0, (f"{differing.size} of {got.size} elements are not the exact value rounded with ties "
+                                 f"away from zero, the first at {differing[0]}: exact {exact.flat[differing[0]]!r}, "
+                                 f"device 0x{got.flat[differing[0]]:08x}, ties away 0x{away.flat[differing[0]]:08x}")
+    assert ties.sum() > 0 and (even != got).sum() > 0, "the case has no tie that tells the two rules apart"
+    print(f"{case}: {got.size} elements equal the ties-away rounding; {int(ties.sum())} exact ties, "
+          f"{int((even != got).sum())} of them rounded away where ties to even would not")
+
+
+@pytest.mark.parametrize("variant", ["input_padding_store_every_launch", "input_padding_store_in_launch_2",
+                                     "input_store_none"])
+def test_a_store_into_an_inputs_padding_ends_the_run(listed, registry_backend, tmp_path, variant):
+    command = check_runner(listed, registry_backend)
+    out = tmp_path / "out"
+    done = subprocess.run([command, "run", RELU, "--variant", variant, "--case",
+                           str(positive_relu_case(tmp_path / "cases")), "--out", str(out), "--warmup", "1", "--iters",
+                           "2"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=TIMEOUT)
+    if variant == "input_store_none":  # the control
+        assert done.returncode == 0 and done.stderr == "", describe(done)
+        return
+    lines = done.stderr.splitlines()
+    assert done.returncode == 1 and len(lines) == 1, describe(done)
+    assert lines[0] == (f"bk_tt: error: {RELU} {variant}: after launch 3, the last: input 'x' differs from its "
+                        "uploaded tiles in their padding, which holds no element of the tensor (a kernel may read it, "
+                        "not write it): first in tile 0 at position 1023 of its 1024, 0x3f800000 now, 0x00000000 "
+                        "uploaded"), describe(done)
+    assert not out.exists()
+
+
+def test_a_build_of_the_firmware_and_the_kernels_says_nothing_on_stderr(listed, registry_backend, harness, tmp_path):
+    if registry_backend != "tt":
+        pytest.skip("bk_tt's own test: its device tiles and its programs")
+    command = [str(part) for part in listed().command]
+    described = subprocess.run([*command, "describe", SAXPY, "--variant", "naive"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=TIMEOUT)
+    assert described.returncode == 0, describe(described)
+    source = harness.derived_cases.case_for(case_files.cases_dir() / SAXPY / "n1x",
+                                            parse_description(described.stdout)).path
+    out = tmp_path / "out"
+    done = subprocess.run([*command, "run", SAXPY, "--variant", "naive", "--case", str(source), "--out", str(out),
+                           "--warmup", "0", "--iters", "1"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=TIMEOUT, env={**os.environ, "TT_METAL_FORCE_JIT_COMPILE": "1"})
+    assert done.returncode == 0 and done.stderr == "", describe(done)
+    log = (out / "tt_profiler" / "logs" / "compile.log").read_text()
+    built = {line.split()[1].rstrip(",") for line in log.splitlines() if line.startswith("Building ")}
+    assert {"brisc", "ncrisc", "trisc0"} <= built, sorted(built)
