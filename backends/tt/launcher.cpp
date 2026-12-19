@@ -1,21 +1,23 @@
 // bk_tt, the launcher of the Tenstorrent runner. It links no TT library: it checks the environment, sets the TT
-// runtime's (op.h lists every variable), and executes the real runner, which links TT-Metalium. The environment has
-// to be in place before the real runner starts, since the TT library reads part of it while it loads, before main():
-// its profiler client (Tracy) starts listening then, reading TRACY_ONLY_LOCALHOST, and starts sampling the process
-// unless TRACY_NO_SYS_TRACE is 1; the profiler's log paths are fixed then from TT_METAL_PROFILER_DIR.
+// runtime's (op.h lists every variable), and only then loads the runner, a shared library that links TT-Metalium
+// (dlopen), and calls its entry (launch.h). The environment has to be in place before the TT library is loaded, since
+// it reads part of it while it initialises, before any code of the runner runs: its profiler client (Tracy) starts
+// listening then, reading TRACY_ONLY_LOCALHOST, and starts sampling the process unless TRACY_NO_SYS_TRACE is 1; the
+// profiler's log paths are fixed then from TT_METAL_PROFILER_DIR. The runner is not a program of its own, so the TT
+// library is never initialised in a process that the launcher did not prepare.
 //
 // It refuses to start (exit 1, "bk_tt: error: <reason>" as the last line of stderr) when a variable that changes the
 // card's settings beyond the process is set, when TT_METAL_RUNTIME_ROOT names another directory than the checkout the
 // build was configured with, and when that checkout has no runtime/sfpi. It creates the temporary directory and
-// nothing else: --out and its tt_profiler are the real runner's to create, and a run that ends before its outputs
-// (a stub, a usage error) creates neither.
+// nothing else: --out and its tt_profiler are the runner's to create, and a run that ends before its outputs (a stub,
+// a usage error) creates neither.
 //
-// Built once per real runner (backends/tt/CMakeLists.txt), with these definitions:
-//   BK_TT_RUNNER        the real runner it executes
+// Built once per library it loads (backends/tt/CMakeLists.txt), with these definitions:
+//   BK_TT_LIBRARY       the library it loads: the runner, or a check's copy of it
 //   BK_TT_ROOT_DEFAULT  the TT-Metalium checkout ($TT_METAL_HOME at configure time)
 //   BK_TT_CACHE_DIR     TT_METAL_CACHE
 //   BK_TT_RUNTIME_DIR   the directory of the temporary files and of the profiler files of every command but run
-#include <unistd.h>
+#include <dlfcn.h>
 
 #include <cerrno>
 #include <cstdlib>
@@ -30,8 +32,8 @@
 
 #include "launch.h"
 
-#if !defined(BK_TT_RUNNER) || !defined(BK_TT_ROOT_DEFAULT) || !defined(BK_TT_CACHE_DIR) || !defined(BK_TT_RUNTIME_DIR)
-#error "the launcher is built with BK_TT_RUNNER, BK_TT_ROOT_DEFAULT, BK_TT_CACHE_DIR and BK_TT_RUNTIME_DIR defined"
+#if !defined(BK_TT_LIBRARY) || !defined(BK_TT_ROOT_DEFAULT) || !defined(BK_TT_CACHE_DIR) || !defined(BK_TT_RUNTIME_DIR)
+#error "the launcher is built with BK_TT_LIBRARY, BK_TT_ROOT_DEFAULT, BK_TT_CACHE_DIR and BK_TT_RUNTIME_DIR defined"
 #endif
 
 namespace {
@@ -58,7 +60,7 @@ bool same_directory(const fs::path& a, const fs::path& b) {
 }
 
 // The --out of a run's command line, as written ("--out X" or "--out=X"); empty for another command or none. A command
-// line that the real runner refuses as a usage error gets whatever this finds, and the run writes nothing.
+// line that the runner refuses as a usage error gets whatever this finds, and the run writes nothing.
 std::string run_out(int argc, char** argv) {
   if (argc < 2 || std::string_view(argv[1]) != "run") return {};
   for (int i = 2; i < argc; ++i) {
@@ -122,7 +124,9 @@ int main(int argc, char** argv) {
       {"TT_METAL_PROFILER_DIR", profiler.string()},
       {"TT_METAL_LOGS_PATH", (profiler / "logs").string()},
       // The TT library's log (tt-logger), which goes to stdout otherwise, before and after the command's own output.
-      {"TT_LOGGER_FILE", (profiler / "logs" / "tt_metal.log").string()},
+      // Not under --out: it starts when the device is being opened, so a run whose device cannot be opened would
+      // leave it there, and such a run writes nothing to --out.
+      {"TT_LOGGER_FILE", (runtime / "logs" / "tt_metal.log").string()},
       // No segment in the system's shared memory for tt-smi's view of the card's memory.
       {"TT_METAL_SHM_TRACKING_DISABLED", "1"},
       // MPI, which the TT library initialises when it opens the device (one process here): no TCP listener on every
@@ -132,7 +136,6 @@ int main(int argc, char** argv) {
       {"OMPI_MCA_btl", "self"},
       {"OMPI_MCA_shmem", "mmap"},
       {"HWLOC_COMPONENTS", "-gl,-opencl"},
-      {bk::tt::kLaunchedVariable, "1"},
   };
   for (const auto& [name, value] : environment) {
     if (setenv(name, value.c_str(), 1) != 0) {
@@ -145,7 +148,18 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  execv(BK_TT_RUNNER, argv);
-  error(std::string("cannot start the runner '") + BK_TT_RUNNER + "': " + std::strerror(errno));
-  return 1;
+  // RTLD_GLOBAL: the runner's symbols and its libraries' are found as an executable's would be (one instance of the
+  // TT libraries' inline statics). The library stays loaded until the process ends, when the exit handlers of the TT
+  // runtime (which close the device driver) run.
+  void* library = dlopen(BK_TT_LIBRARY, RTLD_NOW | RTLD_GLOBAL);
+  if (library == nullptr) {
+    error(std::string("cannot load the runner: ") + dlerror());
+    return 1;
+  }
+  const auto entry = reinterpret_cast<int (*)(int, char**)>(dlsym(library, bk::tt::kEntry));
+  if (entry == nullptr) {
+    error(std::string("the runner has no entry ") + bk::tt::kEntry);
+    return 1;
+  }
+  return entry(argc, argv);
 }

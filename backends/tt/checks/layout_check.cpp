@@ -1,5 +1,5 @@
-// The layout check (backends/tt/layout.h), without a device; started through its launcher bk_tt_layout_check, since
-// it links TT-Metalium for the two comparisons with the pinned commit's own functions.
+// The layout check (backends/tt/layout.h), without a device: a library that its launcher bk_tt_layout_check loads,
+// since it links TT-Metalium for the two comparisons with the pinned commit's own functions.
 //
 //   bk_tt_layout_check jobs <file>       runs the jobs of file, one per line, words separated by spaces:
 //       tilize <in.npy> <dtype> <shape> <view> <format> <padding> <name> <out>
@@ -184,13 +184,7 @@ void tile_agreement() {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  if (std::getenv(bk::tt::kLaunchedVariable) == nullptr) {
-    std::cerr << "bk_tt_layout_check: error: start it through its launcher, which sets the environment the TT "
-                 "library reads when it loads"
-              << std::endl;
-    return 1;
-  }
+extern "C" int bk_tt_main(int argc, char** argv) {
   try {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "jobs" && argc == 3) {

@@ -1,6 +1,6 @@
 # The test of bk_tt_bad_registrations (bad_registrations.cpp), run by ctest as
 #   cmake -D RUNNER=<path of bk_tt_bad_registrations> -P bad_registrations.cmake
-# RUNNER is the launcher of a copy of the real runner. `list` must exit 1 with nothing on stdout and, on stderr,
+# RUNNER is the launcher of a copy of the runner library. `list` must exit 1 with nothing on stdout and, on stderr,
 # exactly one error line per bad registration, each matching one of the patterns below. `list` opens no device.
 
 set(_prefix "bk_tt: error: registration ")

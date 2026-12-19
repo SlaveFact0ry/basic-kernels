@@ -3,12 +3,13 @@
 // host file says how to run the op (circular buffers, cores, kernels and their arguments, the programs); the runner
 // does everything else.
 //
-// The runner bk_tt is two programs. build/<preset>/bin/bk_tt is a small launcher that links no TT library: it sets the
-// environment below and then executes the real runner (libexec/bk_tt_runner, which links TT-Metalium and the host
-// files), because the TT library reads some of these variables while it loads, before main(). The real runner refuses
-// to start without the launcher. The launcher sets, for every command, overwriting a value already there:
+// The runner bk_tt is two parts. build/<preset>/bin/bk_tt is a small launcher that links no TT library: it sets the
+// environment below and only then loads the runner, libexec/libbk_tt_runner.so (a shared library that links TT-Metalium
+// and the host files; it is not a program of its own), because the TT library reads some of these variables while it
+// initialises, before any code of the runner runs. The launcher sets, for every command, overwriting a value already
+// there:
 //
-//   TRACY_ONLY_LOCALHOST=1                 the profiler client in the TT library listens on the loopback only
+//   TRACY_ONLY_LOCALHOST=1                 the profiler client in the TT library (Tracy) listens on the loopback only
 //   TRACY_NO_SYS_TRACE=1                   ... and does not sample the process (10 kHz, through perf events)
 //   TT_METAL_CACHE=<build>/tt-cache        the kernels the TT runtime compiles (not the user's cache directory)
 //   TT_METAL_INSPECTOR=0                   no inspector logs ...
@@ -19,8 +20,11 @@
 //                                          for `run`, <out>/tt_profiler and <out>/tt_profiler/logs (<out> from --out,
 //                                          made absolute; the launcher creates nothing there); for every other
 //                                          command, <repository>/out/bk_tt_runtime/profiler and .../profiler/logs
-//   TT_LOGGER_FILE=<that logs directory>/tt_metal.log
-//                                          the TT library's own log (stdout otherwise; created when it first logs)
+//   TT_LOGGER_FILE=<repository>/out/bk_tt_runtime/logs/tt_metal.log
+//                                          the TT library's own log of the last command that logged (stdout
+//                                          otherwise; created when it first logs, which a run does while it opens the
+//                                          device, so not under --out: a run whose device cannot be opened writes
+//                                          nothing there)
 //   TT_METAL_SHM_TRACKING_DISABLED=1       no segment in /dev/shm for tt-smi's view of the card's memory
 //   OMPI_MCA_btl=self, OMPI_MCA_shmem=mmap MPI, which the TT library starts when it opens the device: no TCP
 //                                          listener on every interface, nothing in /dev/shm (its session directory
@@ -29,9 +33,15 @@
 //   TT_METAL_RUNTIME_ROOT                  the TT-Metalium checkout this build was configured with ($TT_METAL_HOME at
 //                                          configure time) when it is not set; when it is set, it must name that
 //                                          same directory
-//   BK_TT_LAUNCHED=1                       the environment is set: the real runner refuses to start without it
 //
-// and it refuses to start (exit 1, "bk_tt: error: <reason>" as the last line of stderr, before any TT library is
+// The same profiler client also announces itself on the local network, and nothing in this build turns that off (its
+// switch is a compile-time one): every bk_tt command that loads the TT library sends UDP datagrams of 26 bytes to
+// 255.255.255.255, port 8086 (Tracy's discovery broadcast: its version, its port, its protocol number, the process id,
+// the seconds since it started and the program name, bk_tt): one when the client starts, again about every 3 s while
+// the process runs, and one when it ends (a command of a fraction of a second may send only that last one). Its TCP
+// listener (port 8086) is bound to the loopback.
+//
+// The launcher refuses to start (exit 1, "bk_tt: error: <reason>" as the last line of stderr, before any TT library is
 // loaded) when TT_METAL_TDP_LIMIT_WATTS is set (the TT runtime would change the card's power limit, which stays
 // until the chip is reset, after this process), when TT_METAL_RUNTIME_ROOT names another directory, and when the
 // root has no runtime/sfpi (the kernel compiler the checkout requires; without it the runtime would fall back to

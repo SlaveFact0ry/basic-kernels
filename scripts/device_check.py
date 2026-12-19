@@ -6,22 +6,39 @@ Usage: uv run python scripts/device_check.py BACKEND [BACKEND ...]
 Prints one verdict line per backend, followed by its notes and limits.
 Exit status: 0 when every requested backend is available, 1 otherwise.
 
-The check only reads: `nvidia-smi` queries, /proc, /sys and device-node metadata.
-It never opens the Tenstorrent device, never resets a card, never stops a process
-and never starts GPU work.
+The check only reads: `nvidia-smi` queries, /proc, /sys, device-node metadata, the
+directory listing of the 1 GiB hugepage mount and the bytes of the Tenstorrent driver's
+chip lock file. It never opens the Tenstorrent device, never takes, writes or maps the
+lock, never resets a card, never stops a process and never starts GPU work.
 
 Rules:
 - RTX 3090: busy when `nvidia-smi --query-compute-apps` lists a process, that is a process
   with a compute context (type C or C+G). Graphics-only processes (type G, such as the
   display server) are listed but not counted.
-- p150a: busy when a process of this user has a TT device node open, or when any 1 GiB
-  hugepage is in use or reserved. Device handles held by other users' processes are not
-  visible without root; the output states this limit.
+- p150a: busy when
+  - the chip lock of the Tenstorrent user mode driver (UMD) names a live holder, of any
+    user. The driver takes this lock, TT_UMD_LOCK.CHIP_IN_USE_0_PCIe in /dev/shm, for as
+    long as a process has the card open and releases it when the card is closed; the file
+    is world-readable and stays after the last process (the driver never removes it). It
+    holds a process-shared robust pthread mutex (glibc, x86-64: 40 bytes, its futex word
+    first: the holder's thread id, 0 when free, bit 30 set when a holder died holding it),
+    then the driver's initialised flag and the holder's thread and process ids (56 bytes);
+  - a process of this user has a TT device node open;
+  - 1 GiB hugepages in use exceed the files in the hugepage mount, or any is reserved: the
+    driver keeps one file there for the card's host memory (one page) after the last process
+    ends, so those pages are counted as idle;
+  and "cannot tell", which counts as busy, when the lock file is not 56 bytes, lacks the
+  driver's initialised flag, names a holder thread that no longer exists, or records that
+  its holder died holding it (the next process that opens the card recovers the lock; the
+  check reports what it saw). No lock file means no process has opened the card since the
+  machine started. The output states what is not visible without root: other users'
+  device handles (their holder of the chip lock is visible).
 """
 
 import argparse
 import os
 import stat
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -33,6 +50,16 @@ NVIDIA_SMI_TIMEOUT_S = 30
 
 TT_DEVICE_DIR = "/dev/tenstorrent"
 HUGEPAGE_1G_DIR = "/sys/kernel/mm/hugepages/hugepages-1048576kB"
+HUGEPAGE_1G_MOUNT = "/dev/hugepages-1G"  # where the driver keeps its hugepage file
+CHIP_LOCK = "/dev/shm/TT_UMD_LOCK.CHIP_IN_USE_0_PCIe"  # the driver's chip-in-use lock of PCIe device 0
+PROC_DIR = "/proc"
+
+# The chip lock file: UMD's robust mutex wrapper (a pthread_mutex_t, then uint64 initialised, pid_t owner_tid,
+# pid_t owner_pid), little-endian.
+LOCK_FILE_BYTES = 56
+LOCK_INITIALISED = 0x5454554D444D5458  # "TTUMDMTX", the driver's flag of an initialised lock
+FUTEX_TID_MASK = 0x3FFFFFFF
+FUTEX_OWNER_DIED = 0x40000000
 
 GPU_BACKENDS = ("cuda", "vk")
 TT_BACKEND = "tt"
@@ -204,12 +231,76 @@ def read_hugepage_counter(name: str) -> int:
         raise CheckError(f"{path}: not an integer") from error
 
 
+def hugepage_files() -> int:
+    """The number of files in the 1 GiB hugepage mount (0 when it is not there)."""
+    try:
+        return sum(1 for entry in os.scandir(HUGEPAGE_1G_MOUNT) if entry.is_file(follow_symlinks=False))
+    except FileNotFoundError:
+        return 0
+    except OSError as error:
+        raise CheckError(f"{HUGEPAGE_1G_MOUNT}: {error.strerror}") from error
+
+
+@dataclass
+class ChipLock:
+    """What the chip lock file says: state "absent", "free", "held" (by a live thread), or "unknown" (cannot tell:
+    why); pid and tid of the holder recorded by the driver, and whether that process is this user's."""
+
+    state: str
+    why: str = ""
+    pid: int = 0
+    tid: int = 0
+    this_user: bool = False
+
+    def text(self) -> str:
+        if self.state == "absent":
+            return "no chip lock (no process has opened the card since the machine started)"
+        if self.state == "free":
+            return "chip lock free"
+        if self.state == "held":
+            owner = "this user" if self.this_user else "another user"
+            return f"chip lock held by pid {self.pid} (thread {self.tid}, {owner})"
+        return f"cannot tell from the chip lock: {self.why}"
+
+
+def read_chip_lock() -> ChipLock:
+    """The chip lock, read from the bytes of its file (opened read-only; never mapped, locked or written)."""
+    try:
+        with open(CHIP_LOCK, "rb") as file:
+            data = file.read(LOCK_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return ChipLock("absent")
+    except OSError as error:
+        return ChipLock("unknown", f"{CHIP_LOCK}: {error.strerror}")
+    if len(data) != LOCK_FILE_BYTES:
+        return ChipLock("unknown", f"{CHIP_LOCK} is {len(data)}{'+' if len(data) > LOCK_FILE_BYTES else ''} bytes, "
+                                   f"not {LOCK_FILE_BYTES}")
+    futex, initialised, owner_tid, owner_pid = (struct.unpack_from("<I", data, 0)[0],
+                                                struct.unpack_from("<Q", data, 40)[0],
+                                                *struct.unpack_from("<ii", data, 48))
+    if initialised != LOCK_INITIALISED:
+        return ChipLock("unknown", f"{CHIP_LOCK} lacks the driver's initialised flag")
+    holder = futex & FUTEX_TID_MASK
+    if futex & FUTEX_OWNER_DIED:
+        return ChipLock("unknown", f"its holder (pid {owner_pid}, thread {owner_tid}) died holding it; the next "
+                                   "process that opens the card recovers it")
+    if holder == 0:
+        return ChipLock("free")
+    try:
+        owner_uid = os.stat(os.path.join(PROC_DIR, str(holder))).st_uid
+    except FileNotFoundError:
+        return ChipLock("unknown", f"it names thread {holder} (pid {owner_pid}), which no longer exists")
+    except OSError as error:
+        return ChipLock("unknown", f"thread {holder} cannot be looked up: {error.strerror}")
+    return ChipLock("held", pid=owner_pid, tid=holder, this_user=owner_uid == os.getuid())
+
+
 def check_tt() -> Verdict:
     device_nodes = tt_device_nodes()
     holders, not_inspected = processes_holding(device_nodes)
     limits = [
-        "limit: device handles held by other users' processes are not visible without root; "
-        f"{not_inspected} process(es) could not be inspected"
+        "limit: other users' processes cannot be inspected without root (their device handles are not visible; "
+        f"their holder of the chip lock is); {not_inspected} process(es) could not be inspected"
     ]
     if not device_nodes:
         return Verdict(False, f"no Tenstorrent device node under {TT_DEVICE_DIR}", limits)
@@ -218,16 +309,23 @@ def check_tt() -> Verdict:
         total = read_hugepage_counter("nr_hugepages")
         in_use = total - read_hugepage_counter("free_hugepages")
         reserved = read_hugepage_counter("resv_hugepages")
+        files = hugepage_files()
     except CheckError as error:
         return Verdict(False, f"cannot read the 1 GiB hugepage counters: {error}", limits)
-    hugepages = f"1 GiB hugepages in use: {in_use} of {total}, reserved: {reserved}"
+    hugepages = (f"1 GiB hugepages in use: {in_use} of {total} ({files} held by the files in {HUGEPAGE_1G_MOUNT}), "
+                 f"reserved: {reserved}")
+    lock = read_chip_lock()
 
     nodes = ", ".join(device_nodes)
+    if lock.state == "held":
+        return Verdict(False, f"busy: {lock.text()}; {hugepages}", limits)
     if holders:
-        return Verdict(False, "busy: " + "; ".join(holders) + f"; {hugepages}", limits)
-    if in_use > 0 or reserved > 0:
-        return Verdict(False, f"busy: {hugepages}; another process may hold {nodes}", limits)
-    return Verdict(True, f"no process of this user has {nodes} open; {hugepages}", limits)
+        return Verdict(False, "busy: " + "; ".join(holders) + f"; {lock.text()}; {hugepages}", limits)
+    if in_use > files or reserved > 0:
+        return Verdict(False, f"busy: {hugepages}; another process may hold {nodes}; {lock.text()}", limits)
+    if lock.state == "unknown":
+        return Verdict(False, f"busy: {lock.text()}; {hugepages}", limits)
+    return Verdict(True, f"no process of this user has {nodes} open; {lock.text()}; {hugepages}", limits)
 
 
 # --- Command line --------------------------------------------------------------------------

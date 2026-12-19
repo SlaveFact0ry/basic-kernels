@@ -1,7 +1,7 @@
 # A test of a launcher's refusals (launcher.cpp), run by ctest as
 #   cmake -D LAUNCHER=<launcher> [-D SET=<NAME>=<value>] -D SAYS=<regular expression> -P launch_refused.cmake
 # `list`, with TT_METAL_TDP_LIMIT_WATTS and TT_METAL_RUNTIME_ROOT unset and then SET set, must exit 1 with nothing on
-# stdout (the probe that the launcher would start prints its arguments) and "bk_tt: error: " followed by a match of SAYS
+# stdout (the probe library that the launcher would load prints its arguments) and "bk_tt: error: " followed by a match of SAYS
 # as the last line of stderr.
 
 set(_set "")

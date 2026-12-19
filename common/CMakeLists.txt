@@ -34,6 +34,10 @@ add_library(bk_common STATIC
   src/tensor.cpp
   src/timer.cpp)
 target_include_directories(bk_common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+# bk_tt's runner is a shared library (backends/tt/CMakeLists.txt), which these static libraries are linked into.
+if(BK_TT)
+  set_target_properties(bk_common bk_cnpy PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endif()
 target_link_libraries(bk_common PRIVATE bk_cnpy ${CMAKE_DL_LIBS})
 target_compile_options(bk_common PRIVATE -Wall -Wextra)
 
@@ -50,6 +54,13 @@ if(BK_NVML_INCLUDE_DIR)
 else()
   message(STATUS "nvml.h not found (it comes with the CUDA toolkit): the runners will not read the card's state")
 endif()
+
+# The guard rules (bk/guard.h) on regions chosen here, without a device.
+add_executable(bk_guard_check checks/guard_check.cpp)
+target_link_libraries(bk_guard_check PRIVATE bk_common)
+target_compile_options(bk_guard_check PRIVATE -Wall -Wextra)
+set_target_properties(bk_guard_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/checks")
+add_test(NAME bk_guard_check COMMAND bk_guard_check)
 
 # The record of the card's state (bk/power_state.h, power_record) on samples chosen here, without a device.
 add_executable(bk_power_record checks/power_record.cpp)

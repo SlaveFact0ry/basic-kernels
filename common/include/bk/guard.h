@@ -19,6 +19,11 @@
 // base offset), which lands in another allocation or in none (the latter an illegal address that the backend
 // reports, exit 1); a write of the marker's own bits; a read whose NaN the kernel drops (fmaxf(x, 0) and
 // x > 0 ? x : 0 are 0 for a NaN x); a write into an input's payload (no check compares the inputs after a run).
+//
+// A backend whose buffers are laid out otherwise keeps the rule and widens it (GuardRegions): bk_tt's buffers are
+// tiles, one page each, spread over the DRAM banks, so its guards are whole pages (kGuardElements or more elements on
+// each side) and its payload holds the tiles' padding as well (backends/tt/buffer.h); a buffer of 16-bit elements
+// (Float16_b) has a 16-bit marker, guard_word16.
 #pragma once
 
 #include <cstddef>
@@ -38,8 +43,18 @@ inline constexpr size_t kGuardBytes = kGuardElements * kElementBytes;  // 16 KiB
 // outputs (0xffffffff), so a NaN written over it changes it.
 uint32_t guard_word(size_t index);
 
+// The marker of the index-th guarded buffer of a run whose elements are 16 bits wide: the bfloat16 quiet NaN
+// 0x7fc6 + index % 56 (0x7fc6 to 0x7ffd). It is none of the upper halves of the float32 NaNs above (0x7fff, 0x7fc0,
+// 0xffc0), which a conversion to bfloat16 keeps, nor the poison of the outputs (0xffff), nor the upper half of a
+// 32-bit marker (0x7fc5), so that a 32-bit guard converted into this buffer changes it.
+uint16_t guard_word16(size_t index);
+
 // One guard region of word: kGuardBytes bytes, each element word in little-endian order.
 std::vector<std::byte> guard_region(uint32_t word);
+
+// A guard region of elements elements of element_bytes bytes (4, or 2: the low 16 bits of word), each word in
+// little-endian order.
+std::vector<std::byte> guard_region(uint32_t word, size_t element_bytes, size_t elements);
 
 // A guarded buffer and its two guard regions as the device holds them now (Iterations::guards, driver.h).
 struct GuardRegions {
@@ -47,13 +62,21 @@ struct GuardRegions {
   std::string name;                      // its manifest name, or the name given to alloc
   int64_t elements;                      // of the payload
   uint32_t word;                         // the marker the guards were filled with
-  std::vector<std::byte> before, after;  // kGuardBytes each
+  std::vector<std::byte> before, after;  // guard_elements * element_bytes bytes each (kGuardBytes by default)
+  // A backend whose buffers differ from the rule above sets these (bk_tt):
+  size_t element_bytes = kElementBytes;    // 4, or 2 for 16-bit elements (word holds a guard_word16)
+  size_t guard_elements = kGuardElements;  // of each region, kGuardElements or more
+  int64_t stored_elements = 0;             // the payload's elements as stored, padding included; 0: elements
 };
 
 // Empty when both regions hold only the marker; otherwise the problem in one line, e.g. "the guard after the end of
 // output 'out' (1000 elements) changed, a write out of range: index 1000 holds 0x00000000, not the marker
 // 0x7fc5a001; 1 of its 4096 elements changed". The index is the tensor's, negative before its start; of the changed
-// elements of a guard it names the one nearest the payload. A region of the wrong size is an Error.
+// elements of a guard it names the one nearest the payload. With stored_elements set to another count, the payload is
+// named as "(1000 elements, stored as 1024)", and the index is the stored payload's (the guard after the end starts
+// at 1024).
+// Markers and elements of 2 bytes are printed with 4 hex digits. A region of the wrong size, an element size other
+// than 2 or 4 and regions shorter than kGuardElements are an Error.
 std::string guard_problem(const GuardRegions& regions);
 
 }  // namespace bk

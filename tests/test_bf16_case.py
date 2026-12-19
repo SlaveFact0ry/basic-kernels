@@ -25,6 +25,7 @@ does with a `describe` that fails or disagrees with `list` (a failing parameter,
 is described, and the summary section of bfloat16 inputs.
 """
 
+import dataclasses
 import io
 import json
 import sys
@@ -776,6 +777,18 @@ def test_a_description_that_gives_no_case_fails_the_parameter(conftest_module, h
     result, message = _outcome(_judge(harness, tmp_path), _parameter(conftest_module, found, "received"))
     assert result == "failed" and "no case for tt op02_softmax_ce received to run on" in message
     assert "the description gives no format" in message and _calls(script) == ["list", "describe"]
+
+
+def test_a_tt_parameter_without_a_description_fails_with_no_fallback(conftest_module, harness, tmp_path):
+    """Discovery gives every listed bk_tt pair its `describe` entry, or no parameter at all (a describe error), so a
+    tt parameter without one is made only by hand: it fails, naming the variant, and the runner is not started; it
+    never runs on the original case instead."""
+    script = _tt_runner(tmp_path)
+    found = _discovered(conftest_module, script)
+    parameter = dataclasses.replace(_parameter(conftest_module, found, "received"), description=None)
+    result, message = _outcome(_judge(harness, tmp_path), parameter)
+    assert result == "failed" and "op02_softmax_ce received: no `describe` entry for a tt variant" in message
+    assert _calls(script) == ["list", "describe"]
 
 
 def test_the_summary_section_of_bfloat16_inputs(conftest_module):

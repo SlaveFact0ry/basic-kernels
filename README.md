@@ -44,30 +44,47 @@ from push constants.
 The `tt` preset reads a TT-Metalium checkout and its build that other projects share, and never builds or changes
 them: configure takes the checkout from `TT_METAL_HOME` (kept in the cache as `BK_TT_METAL_HOME`), links its `build/`
 (`BK_TT_METAL_BUILD_DIR`), and stops unless the checkout is at the commit the harness is checked against
-(`BK_TT_METAL_COMMIT`). `build/tt/bin/bk_tt` is a small launcher that links no TT library; it executes the real runner
-`build/tt/libexec/bk_tt_runner` (which refuses to start without it) after setting the TT runtime's environment, since
-the TT library reads part of it while it loads. It sets these for every command, overwriting a value already there:
+(`BK_TT_METAL_COMMIT`). `build/tt/bin/bk_tt` is a small launcher that links no TT library; it sets the TT runtime's
+environment and only then loads the runner, `build/tt/libexec/libbk_tt_runner.so` (a shared library, not a program of
+its own), since the TT library reads part of that environment while it initialises. It sets these for every command,
+overwriting a value already there:
 
 | Variable | Value |
 | --- | --- |
-| `TRACY_ONLY_LOCALHOST`, `TRACY_NO_SYS_TRACE` | `1`: the TT library's profiler client listens on the loopback only and does not sample the process |
+| `TRACY_ONLY_LOCALHOST`, `TRACY_NO_SYS_TRACE` | `1`: the TT library's profiler client (Tracy) binds its TCP listener to the loopback and does not sample the process |
 | `TT_METAL_CACHE` | `build/tt/tt-cache` (the kernels the runtime compiles) |
 | `TT_METAL_INSPECTOR`, `TT_METAL_INSPECTOR_RPC` | `0`: no inspector files, no inspector server |
 | `TMPDIR` | `out/bk_tt_runtime/tmp` |
 | `TT_METAL_PROFILER_DIR`, `TT_METAL_LOGS_PATH` | `run`: `<out>/tt_profiler` and `<out>/tt_profiler/logs`; other commands: `out/bk_tt_runtime/profiler` and `.../logs` |
-| `TT_LOGGER_FILE` | `logs/tt_metal.log` in that profiler directory: the TT library's own log |
+| `TT_LOGGER_FILE` | `out/bk_tt_runtime/logs/tt_metal.log`, for every command: the TT library's own log of the last command that logged (it starts while the device is being opened, so it is not under `--out`, where a run whose device cannot be opened writes nothing) |
 | `TT_METAL_SHM_TRACKING_DISABLED` | `1`: no segment in `/dev/shm` for tt-smi's view of the card's memory |
 | `OMPI_MCA_btl`, `OMPI_MCA_shmem`, `HWLOC_COMPONENTS` | `self`, `mmap`, `-gl,-opencl`: MPI, which the TT library starts when it opens the device, opens no TCP listener, writes nothing to `/dev/shm` and loads no GPU driver |
 | `TT_METAL_RUNTIME_ROOT` | the configured checkout, when it is not set |
 
-It refuses to start, before any TT library is loaded, when `TT_METAL_TDP_LIMIT_WATTS` is set (with it the runtime
+The profiler client also announces itself on the local network, and this build has no run-time switch for that (it is
+a compile-time one): every `bk_tt` command that loads the TT library sends 26-byte UDP datagrams to 255.255.255.255,
+port 8086 (Tracy's discovery broadcast: its version, its port, its protocol number, the process id, the seconds since it
+started and the program name `bk_tt`), one when the client starts, about every 3 s while the process runs and one when
+it ends (a short command may send only the last).
+
+The card's user mode driver keeps files after a run, by design: a 1 GiB hugepage file in `/dev/hugepages-1G` (the
+card's host memory) and its lock files `TT_UMD_LOCK.*` in `/dev/shm`. The harness leaves them alone. Before using the
+card, `scripts/device_check.py tt` counts it busy when the driver's chip lock (`TT_UMD_LOCK.CHIP_IN_USE_0_PCIe`, which
+the driver holds while a process has the card open) names a live holder of any user, when a process of this user has
+`/dev/tenstorrent/*` open, or when more 1 GiB hugepages are in use than the driver's files hold; it reads the lock file
+only.
+
+The launcher refuses to start, before any TT library is loaded, when `TT_METAL_TDP_LIMIT_WATTS` is set (with it the runtime
 changes the card's power limit until the chip is reset), when `TT_METAL_RUNTIME_ROOT` names another directory than the
 configured checkout, and when the checkout has no `runtime/sfpi`. `bk_tt describe [<op> --variant <v>]` prints what a
 variant's registration says about its device tensors (math fidelity, formats, view, padding values:
 `backends/tt/op.h`), without the device; the tests read the formats from it. `bk_tt info` opens the card and prints
-its architecture, current AI clock, grids, DRAM channels and sizes; the runs do not use the device yet (every run but a
-stub's exits 1). After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks and
-the host layout's comparisons with TT-Metalium's own tilize and bfloat16 conversions, without the device.
+its architecture, current AI clock, grids, DRAM channels and sizes. `passthrough`, `passthrough_bf16` and `zeros` run on
+the card: each tensor in a DRAM buffer of its tiles (Float32, Float16_b for `passthrough_bf16`, Int32 for the labels),
+with guard pages before and after it (`backends/tt/buffer.h`), the outputs written and read back. A run on the
+iteration path (a kernel, `--selftest skip-op`) is not implemented in this runner yet: it exits 1 without opening the
+device. After a build, `ctest --preset tt` runs its start-up checks of the registry, the launcher's checks, the guard
+rules and the host layout's comparisons with TT-Metalium's own tilize and bfloat16 conversions, without the device.
 
 A TT kernel variant is registered in its host file (`backends/tt/op.h` has the details):
 
@@ -159,7 +176,7 @@ basic-kernels/
 ├── backends/
 │   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
-│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, launcher.cpp, runner.cpp, layout.cpp, device.cpp}  # -> bk_tt
+│   └── tt/     {kernels/dataflow/, kernels/compute/, host/, checks/, launcher.cpp, runner.cpp, layout.cpp, device.cpp, buffer.cpp}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
 ├── tests/                    # conftest.py, tolerances.py, compare.py, test_*.py
 ├── notes/                    # per-op logs

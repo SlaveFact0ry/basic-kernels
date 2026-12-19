@@ -1,5 +1,5 @@
-// Registrations that the runner must refuse when it starts. backends/tt/CMakeLists.txt builds a copy of the real runner
-// with this file added (bk_tt_bad_registrations_runner, started through its launcher bk_tt_bad_registrations); its
+// Registrations that the runner must refuse when it starts. backends/tt/CMakeLists.txt builds a copy of the runner
+// library with this file added (bk_tt_bad_registrations_runner, loaded by its launcher bk_tt_bad_registrations); its
 // test, bad_registrations.cmake, expects `list` to exit 1 with one error line for each registration below and nothing
 // on stdout. The build function is never called.
 #include <cmath>

@@ -354,8 +354,8 @@ def group_members(pgid, limit=8):
 
 def device_state(backend):
     """The device's state for a failure message: for a hardware backend the passive check of
-    scripts/device_check.py (its own function: nvidia-smi's compute processes, or the p150a's device nodes and
-    hugepages; no device opened), for any other that it has none."""
+    scripts/device_check.py (its own function: nvidia-smi's compute processes, or the p150a's device nodes, the
+    driver's chip lock and hugepages; no device opened), for any other that it has none."""
     spec = importlib.util.spec_from_file_location("device_check", DEVICE_CHECK)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

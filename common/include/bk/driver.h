@@ -127,13 +127,14 @@ class Backend {
   // without the command.
   virtual Description describe(const Variant& variant) const;
 
-  // A run of passthrough or zeros, the kinds without an op body, which prove the buffer path before any kernel:
-  // one device buffer per input and per output, each zero-filled when allocated, an in-place output sharing its
-  // input's buffer (CONTEXT §6); the inputs uploaded; then every output buffer filled, with its fp32 expected
-  // values (passthrough, expected in the order of case_.expected()) or with zeros, and downloaded. Returns the
-  // outputs, float32, in the order of case_.expected(). No op runs, so nothing is checked after it: no launch,
-  // and the guards a backend may place (sharing the buffers of the iteration path) are written by nothing but the
-  // runner's own fills of exactly the payload.
+  // A run of passthrough, passthrough_bf16 (bk_tt: its device tensors bfloat16) or zeros, the kinds without an op
+  // body, which prove the buffer path before any kernel: one device buffer per input and per output, each
+  // zero-filled when allocated, an in-place output sharing its input's buffer (CONTEXT §6); the inputs uploaded; then
+  // every output buffer filled, with its fp32 expected values (passthrough and passthrough_bf16, expected in the order
+  // of case_.expected()) or with zeros, and downloaded. Returns the outputs, float32, in the order of
+  // case_.expected(). No op runs, so nothing is checked after it: no launch, and the guards a backend may place
+  // (sharing the buffers of the iteration path) are written by nothing but the runner's own fills of exactly the
+  // payload.
   virtual std::vector<HostTensor> run_direct(const Case& case_, Kind kind, const std::vector<HostTensor>& inputs,
                                              const std::vector<HostTensor>& expected) = 0;
 

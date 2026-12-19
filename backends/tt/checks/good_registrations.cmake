@@ -1,6 +1,6 @@
 # The test of bk_tt_good_registrations (good_registrations.cpp), run by ctest as
 #   cmake -D RUNNER=<path of bk_tt_good_registrations> -P good_registrations.cmake
-# RUNNER is the launcher of a copy of the real runner. `list` exits 0 and lists the nondeterministic variant nondet;
+# RUNNER is the launcher of a copy of the runner library. `list` exits 0 and lists the nondeterministic variant nondet;
 # `describe <op> --variant <v>` prints exactly the fields registered (backends/tt/op.h), the defaults included, and the
 # argument-less `describe` prints the same lines after "<op> <variant> ", one per key. Neither opens a device.
 

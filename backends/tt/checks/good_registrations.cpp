@@ -1,5 +1,5 @@
 // Registrations that the runner must accept, with every TT field (backends/tt/op.h, VariantInfo), in a copy of the
-// real runner (bk_tt_good_registrations_runner, started through its launcher bk_tt_good_registrations).
+// runner library (bk_tt_good_registrations_runner, loaded by its launcher bk_tt_good_registrations).
 // good_registrations.cmake checks what `list` and `describe` print of the first four. The others fit the start-up
 // checks but not op02_softmax_ce's cases, on purpose: tests/test_registry.py runs them on a case and expects the run to
 // end before the device, naming the problem. The build function is never called.

@@ -234,8 +234,8 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
     print_not_implemented(*found);
     return 2;
   }
-  // A kernel runs on the iteration path; passthrough and zeros, which have no op body, run directly, except under
-  // --selftest skip-op, which takes every kind through the iteration path without its body.
+  // A kernel runs on the iteration path; passthrough, passthrough_bf16 and zeros, which have no op body, run
+  // directly, except under --selftest skip-op, which takes every kind through the iteration path without its body.
   const bool iterated = found->kind == Kind::Kernel || args.selftest == Selftest::SkipOp;
   // --selftest drop-barrier and --spec (bk_vk only) concern the op body's command buffers and pipelines: a kernel's.
   if (args.selftest == Selftest::DropBarrier && found->kind != Kind::Kernel) {
@@ -247,10 +247,6 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
   if (!args.spec.empty() && !iterated) {
     throw Error("--spec sets specialization constants of the pipelines of a kernel's shaders, and a run of kind " +
                 std::string(kind_name(found->kind)) + " creates no pipeline");
-  }
-  if (!iterated && found->kind != Kind::Passthrough && found->kind != Kind::Zeros) {
-    throw Error(found->op + " " + found->variant + ": running a variant of kind " +
-                std::string(kind_name(found->kind)) + " is not implemented in this runner yet");
   }
   if (same_directory(args.out_dir, args.case_dir)) {
     throw Error("--out is the case directory; the run would delete files of the case");
@@ -268,11 +264,11 @@ int run(const RunArgs& args, const std::vector<Variant>& variants, const Runner&
     }
   }
 
-  // Every file is checked before the device is opened. Only a direct passthrough run reads expected values: under
-  // --selftest skip-op the body that would write them is left out.
+  // Every file is checked before the device is opened. Only a direct passthrough or passthrough_bf16 run reads
+  // expected values: under --selftest skip-op the body that would write them is left out.
   std::vector<HostTensor> inputs, expected;
   for (const InputEntry& entry : case_.inputs()) inputs.push_back(case_.load_input(entry));
-  if (found->kind == Kind::Passthrough && !iterated) {
+  if ((found->kind == Kind::Passthrough || found->kind == Kind::PassthroughBf16) && !iterated) {
     for (const ExpectedEntry& entry : case_.expected()) expected.push_back(case_.load_expected_fp32(entry));
   }
   Timing timing;  // timer "none" unless the iteration path times the op body
