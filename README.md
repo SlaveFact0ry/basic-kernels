@@ -193,6 +193,11 @@ power setting is to be changed. The report, the run's output, ncu's log and its 
 `out/profile_cuda/<op>/<variant>/<case>/`; the run's `timing.json` is taken under ncu's kernel replay and is not a
 time to compare.
 
+`uv run python scripts/timing_table.py [DIR]` gathers every `timing.json` under `DIR` (default `out/`) into one table
+separated by tabs, one row per file as it is recorded: no run is left out, no time is rounded or averaged, `measure`
+and `comparable` are shown as written (`-` when the file has none), and no figure compares two runs; backends are
+compared only by `scripts/timer_check.py`. It reads files only and exits 1 when one cannot be read (its row says why).
+
 ## CPU-only checks
 
 ```bash
