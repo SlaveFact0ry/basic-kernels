@@ -20,3 +20,6 @@ dataset/*
 
 # Local design documents (not tracked)
 design/
+
+# Project requirements file (kept locally, not tracked)
+CONTEXT.md
