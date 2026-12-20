@@ -385,7 +385,7 @@ basic-kernels/
 ├── out/                      # runner outputs, gitignored
 ├── common/include/bk/        # tensor.h, npy_io.h, case.h, timer.h, cli.h, registry.h, power_state.h
 ├── backends/
-│   ├── cuda/   {kernels/, host/, gemm/, runner.cu}       # -> bk_cuda
+│   ├── cuda/   {kernels/, host/, runner.cu}              # -> bk_cuda
 │   ├── vulkan/ {vk/, shaders/, host/, checks/, runner.cpp, busy.cpp}  # -> bk_vk
 │   └── tt/     {kernels/, host/, checks/, launcher.cpp, runner.cpp, iterations.cpp, buffer.cpp, ...}  # -> bk_tt
 ├── bench/                    # microbenchmarks: cuda/, vulkan/, tt/
@@ -394,6 +394,8 @@ basic-kernels/
 ├── notes/                    # per-op logs
 └── scripts/
 ```
+
+op04 CUDA starts from v4g2b in the author's cuda-kernels repository, commit 1a6ffdccacc89d811663a9493e8a0ecc7a21f099. Not vendored.
 
 Division of roles: the harness is agent-built and human-verified; the kernels are hand-written.
 

@@ -10,8 +10,3 @@ ref/dlfs_upstream.diff -text -whitespace
 third_party/cnpy/cnpy.h -text -whitespace
 third_party/cnpy/cnpy.cpp -text -whitespace
 third_party/cnpy/LICENSE -text -whitespace
-# The copies of the v4g2b GEMM files: below their added origin line and blank line, byte for byte as the original
-# has them (backends/cuda/gemm/README.md).
-backends/cuda/gemm/v4g2b.cu -text -whitespace
-backends/cuda/gemm/common.cuh -text -whitespace
-backends/cuda/gemm/gemm.h -text -whitespace
