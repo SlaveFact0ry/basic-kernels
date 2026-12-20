@@ -6,7 +6,8 @@ counterpart of scripts/profile_cuda.sh. A device command: start it through the w
 
 and the script checks the device again itself right before its run (scripts/device_check.py's check_backends, through
 scripts/timer_check.py's device_available, as scripts/timer_check.py does). Never put the wrapper in a pipeline or
-before `&&` (the wrapper's own rule).
+before `&&` (the wrapper's docstring says why: a pipeline loses its verdict, and a command after `&&` starts with no
+check of its own).
 
 Usage: profile_tt.py [--build-dir DIR] [--out-dir DIR] [--warmup N] [--iters N] OP VARIANT CASE_DIR
 

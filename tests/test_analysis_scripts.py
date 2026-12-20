@@ -12,10 +12,13 @@ script in this process with a stand-in bk_tt and a stand-in device check).
   it, each from its "Function :" line to its line of dots, after one "#" line. No name: every kernel. On the real
   build (skipped with the reason when bk_cuda or cuobjdump is not there, as in CI): op00_saxpy_naive's SASS has LDG
   and STG, and the "Function :" lines are cuobjdump's.
-- profile_cuda.sh: too few arguments, an unknown option, a name that is not one: exit 2. No runner, a case directory
-  without manifest.json: exit 1. An output directory with files and no mark, a symbolic link, a file: exit 1, nothing
-  deleted, uv never started. A marked directory: emptied but for its mark, then the device command through the
-  wrapper, whose 75 is passed on.
+- profile_cuda.sh: too few arguments, an unknown option, a name that is not one, a --clock-control value the script
+  does not pass on (it passes none and base; ncu's reset profiles nothing) or none at all: exit 2, nothing started.
+  No runner, a case directory without manifest.json: exit 1. An output directory with files and no mark, a symbolic
+  link, a file: exit 1, nothing deleted, uv never started. A marked directory: emptied but for its mark, then the
+  device command through the wrapper, whose 75 is passed on. ncu's --clock-control: none without the option, the
+  value given with it, and the value used printed, with the statement that ncu changes the GPU's clock state for
+  base.
 - tt_disasm.sh: no kernel, two kernels, an unknown option, a name that is not one: exit 2. No kernel cache, a kernel
   never compiled (the message names scripts/profile_tt.py), a data movement kernel, ELFs without the copies the runtime
   writes when it loads them, no root, no disassembler: exit 1, objdump never started. Otherwise every
@@ -177,11 +180,21 @@ def test_sass_dump_on_the_real_build():
     (["op00_saxpy", "naive"], "OP, VARIANT and CASE_DIR are needed (got 2 arguments)"),
     (["--iters", "3", "op00_saxpy", "naive", "case/n1x"], "unknown option --iters"),
     (["op00_saxpy", "na ive", "case/n1x"], "'na ive' is not an op or variant name"),
-], ids=["two-arguments", "unknown-option", "not-a-name"])
+    (["--clock-control", "fixed", "op00_saxpy", "naive", "case/n1x"],
+     "--clock-control 'fixed' is not one of none base (ncu's values under which it profiles; its reset, \"Reset GPU "
+     "clocks and exit\", profiles nothing)"),
+    (["--clock-control", "reset", "op00_saxpy", "naive", "case/n1x"],
+     "--clock-control 'reset' is not one of none base"),
+    (["--clock-control=", "op00_saxpy", "naive", "case/n1x"], "--clock-control '' is not one of none base"),
+    (["op00_saxpy", "naive", "case/n1x", "--clock-control"], "--clock-control needs a value"),
+], ids=["two-arguments", "unknown-option", "not-a-name", "unknown-clock-control", "reset-clock-control",
+        "empty-clock-control", "clock-control-without-a-value"])
 def test_profile_cuda_usage_errors_exit_2(tools, args, message):
+    """Refused before the runner, the case and the device are looked at: no stand-in (ncu, uv) is started."""
     done, calls = tools(PROFILE_CUDA, *args)
     assert done.returncode == 2 and calls == [], done.stderr
-    usage = "usage: scripts/profile_cuda.sh [--build-dir DIR] [--out-dir DIR] OP VARIANT CASE_DIR"
+    usage = ("usage: scripts/profile_cuda.sh [--build-dir DIR] [--out-dir DIR] [--clock-control VALUE] "
+             "OP VARIANT CASE_DIR")
     assert done.stderr.splitlines()[0] == usage, done.stderr
     assert done.stderr.splitlines()[1].startswith(f"profile_cuda.sh: error: {message}"), done.stderr
 
@@ -233,6 +246,29 @@ def test_profile_cuda_empties_its_own_directory_and_passes_the_wrappers_75_on(to
                                              "--cache-control all -o "), calls
     assert uv[0].endswith("--warmup 0 --iters 1") and "--measure" not in uv[0], uv
     assert "the device was not available: nothing ran" in done.stderr
+
+
+@pytest.mark.parametrize("args, value", [
+    ([], "none"),
+    (["--clock-control", "base"], "base"),
+    (["--clock-control=base"], "base"),
+    (["--clock-control", "none"], "none"),
+], ids=["default", "base", "base-with-equals", "none-given"])
+def test_profile_cuda_passes_the_clock_control_to_ncu_and_prints_it(tools, args, value):
+    """ncu gets --clock-control VALUE (none without the option), and the output names the value used in its own line;
+    for base, and not for none, that line says ncu changes the GPU's clock state for the run. The stand-in uv answers
+    as for a busy card, so nothing runs: the lines printed before the device command are what is checked."""
+    done, calls = tools(PROFILE_CUDA, "--build-dir", tools.tmp_path / "build", "--out-dir", tools.tmp_path / "out",
+                        *args, "op00_saxpy", "naive", "case/n1x")
+    assert done.returncode == 75, done.stdout + done.stderr
+    uv = [call for call in calls if call.startswith("uv ")]
+    assert len(uv) == 1 and uv[0].startswith("uv run python scripts/with_device.py cuda -- ncu --clock-control "
+                                             f"{value} --cache-control all -o "), calls
+    assert f" ncu --clock-control {value} --cache-control all -o " in done.stdout.splitlines()[0], done.stdout
+    clock = [line for line in done.stdout.splitlines() if line.startswith("clock control: ")]
+    assert len(clock) == 1 and clock[0].startswith(f"clock control: {value} (ncu --help: "), done.stdout
+    changes = "ncu changes the GPU's clock state for this run"
+    assert (changes in clock[0]) == (value != "none"), clock
 
 
 # --- scripts/tt_disasm.sh ----------------------------------------------------------------------------------------

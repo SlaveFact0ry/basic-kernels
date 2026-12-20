@@ -129,7 +129,9 @@ CASE_N, CASE_4N = "n1x", "n4x"  # N and 4N elements (ref/case_spec.py, SAXPY_N)
 # The large performance case, the only one two backends are compared on: n4x, op00_saxpy's 4N = 2**22 elements, the
 # largest tensor the dump writes. Basis, driver 580.196.11, the ratio vk/cuda of two-backend runs in both orders: n1x's
 # moved with the order (10.1 % apart), n4x's did not (0.4 % and 1.8 %). The performance cases CONTEXT §6 leaves to a
-# later addition to ref/case_spec.py are not there yet; when they are, this is what changes.
+# later addition to ref/case_spec.py are not there yet. This is one name, not a list, and its run also gives each
+# backend's 4N figures: comparing on another case changes this name and the runs made (schedule, prepare_backend,
+# prepare_own).
 LARGE_CASE = CASE_4N
 # PROVISIONAL. A pair is measured in both orders (each backend first); when the larger of the two ratios (the second
 # backend named over the first, in both orders) is more than the smaller times 1 + ORDER_TOLERANCE, the order line is

@@ -5,9 +5,10 @@
 #   uv run python scripts/with_device.py cuda --wait 30 -- scripts/profile_cuda.sh op00_saxpy naive cases/op00_saxpy/n1x
 #
 # and the script starts ncu through the wrapper as well (scripts/with_device.py cuda -- ncu ...), so a direct start is
-# checked too. Never put either in a pipeline or before `&&` (the wrapper's own rule).
+# checked too. Never put either in a pipeline or before `&&` (the wrapper's docstring says why: a pipeline loses its
+# verdict, and a command after `&&` starts with no check of its own).
 #
-# Usage: scripts/profile_cuda.sh [--build-dir DIR] [--out-dir DIR] OP VARIANT CASE_DIR
+# Usage: scripts/profile_cuda.sh [--build-dir DIR] [--out-dir DIR] [--clock-control VALUE] OP VARIANT CASE_DIR
 #
 #   --build-dir  the runner is DIR/bin/bk_cuda; without it $BK_BUILD_DIR/bin/bk_cuda, else build/cuda/bin/bk_cuda
 #                (the tests' rule: tests/conftest.py, runner_path)
@@ -17,18 +18,26 @@
 #                directory as its own (MARKER) and empties only a directory with that mark before it runs again; a
 #                directory that holds files and no mark, or is not a directory of its own (a symbolic link, a file),
 #                is refused, exit 1, nothing deleted or made.
+#   --clock-control
+#                passed to ncu as its --clock-control: none (the default here) or base (CLOCK_CONTROL), the values of
+#                `ncu --help` under which ncu profiles; any other is a usage error, ncu's reset ("Reset GPU clocks and
+#                exit") included, since it is not a profiling mode and is not passed on. none: "Don't lock clocks".
+#                base ("Lock GPU clocks to base", ncu's own default) changes the GPU's clock state for the run;
+#                choosing it is the user's decision, and the output says that it changes the clock state.
 #
 # The run is `bk_cuda run OP --variant VARIANT --case CASE_DIR --out <dir>/run --warmup 0 --iters 1`, without
 # --measure: ncu replays each kernel several times and flushes the caches between the passes, so the run's
 # timing.json is not a time to compare (the output says so). Every kernel of the run is profiled (no filter by
-# name: a kernel need not be named like its variant). ncu's options: --clock-control none, since its default, base,
-# locks the GPU clocks while it profiles and no power or clock setting is to be changed; --cache-control all, its
-# default, said explicitly; -o, so that the report is a file under out/ and not a temporary file ncu removes. ncu and
-# uv come from PATH.
+# name: a kernel need not be named like its variant). ncu's options: --clock-control as chosen, none by default, so
+# that by default no clock setting is changed (ncu's own default, base, locks the GPU clocks while it profiles);
+# --cache-control all, its default, said explicitly; -o, so that the report is a file under out/ and not a temporary
+# file ncu removes. ncu and uv come from PATH.
 #
-# Prints the command run (paths from the repository), ncu's version, the clock and cache control, the report's path,
-# ncu's output, ncu's summary of each kernel (ncu --import <report> --page details --section SpeedOfLight: one block
-# per profiled kernel launch) and the line on the run's timing.json.
+# Prints the command run (paths from the repository), ncu's version, the clock control used (with, for a value other
+# than none, that ncu changes the GPU's clock state for the run) and the cache control, the report's path, ncu's
+# output, ncu's summary of each kernel (ncu --import <report> --page details --section SpeedOfLight: one block per
+# profiled kernel launch) and the line on the run's timing.json. The script writes no summary file of its own: the
+# clock control used is in what it prints (and in its command line, which it prints too).
 #
 # Exit status: 0 profiled; 75 the device was not available (the wrapper's status, passed on: nothing ran); 1 the
 # runner, the case, ncu or uv is missing, the output directory is refused, or ncu or the run failed (ncu's output is
@@ -38,7 +47,16 @@ set -u
 REPOSITORY="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MARKER=".profile_cuda"
 EXIT_NOT_AVAILABLE=75
-USAGE="usage: scripts/profile_cuda.sh [--build-dir DIR] [--out-dir DIR] OP VARIANT CASE_DIR"
+USAGE="usage: scripts/profile_cuda.sh [--build-dir DIR] [--out-dir DIR] [--clock-control VALUE] OP VARIANT CASE_DIR"
+# The values of ncu's --clock-control that this script passes on, each with its text in `ncu --help` (Nsight Compute
+# 2024.1.1): the two under which ncu profiles. Its third, reset ("Reset GPU clocks and exit"), profiles nothing.
+CLOCK_CONTROL=(none base)
+clock_control_help() {
+  case "$1" in
+    none) printf '%s' "Don't lock clocks" ;;
+    base) printf '%s' "Lock GPU clocks to base" ;;
+  esac
+}
 
 usage_error() {
   echo "$USAGE" >&2
@@ -62,7 +80,7 @@ absolute() {  # an absolute path for $1, as given (not resolved: symbolic links 
   esac
 }
 
-build_dir="" out_root="$REPOSITORY/out/profile_cuda"
+build_dir="" out_root="$REPOSITORY/out/profile_cuda" clock_control="none"
 positional=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -70,11 +88,16 @@ while [ $# -gt 0 ]; do
     --build-dir=*) build_dir="${1#--build-dir=}"; shift ;;
     --out-dir) [ $# -ge 2 ] || usage_error "--out-dir needs a directory"; out_root="$(absolute "$2")"; shift 2 ;;
     --out-dir=*) out_root="$(absolute "${1#--out-dir=}")"; shift ;;
+    --clock-control) [ $# -ge 2 ] || usage_error "--clock-control needs a value"; clock_control="$2"; shift 2 ;;
+    --clock-control=*) clock_control="${1#--clock-control=}"; shift ;;
     -h|--help) echo "$USAGE"; exit 0 ;;
     -*) usage_error "unknown option $1" ;;
     *) positional+=("$1"); shift ;;
   esac
 done
+[ -n "$(clock_control_help "$clock_control")" ] ||
+  usage_error "--clock-control '$clock_control' is not one of ${CLOCK_CONTROL[*]} (ncu's values under which it \
+profiles; its reset, \"Reset GPU clocks and exit\", profiles nothing)"
 [ ${#positional[@]} -eq 3 ] || usage_error "OP, VARIANT and CASE_DIR are needed (got ${#positional[@]} arguments)"
 op="${positional[0]}" variant="${positional[1]}" case_dir="$(absolute "${positional[2]}")"
 for part in "$op" "$variant"; do
@@ -111,14 +134,20 @@ mkdir -p "$out_dir/tmp" || fail "cannot make $(shown "$out_dir")"
 : > "$out_dir/$MARKER"
 
 report="$out_dir/${op}_${variant}"
-ncu_command=(ncu --clock-control none --cache-control all -o "$report"
+ncu_command=(ncu --clock-control "$clock_control" --cache-control all -o "$report"
              "$runner" run "$op" --variant "$variant" --case "$case_dir" --out "$out_dir/run" --warmup 0 --iters 1)
 shown_command=""
 for word in "${ncu_command[@]}"; do shown_command+=" $(shown "$word")"; done
 echo "command: uv run python scripts/with_device.py cuda --${shown_command}"
 echo "ncu: $(ncu --version | grep -m1 '^Version')"
-echo "clock control: none (ncu's default, base, locks the GPU clocks while it profiles); cache control: all (ncu" \
-     "flushes the GPU caches before each replay pass)"
+if [ "$clock_control" = none ]; then
+  echo "clock control: none (ncu --help: \"$(clock_control_help none)\"; the default here; ncu's own default, base," \
+       "locks the GPU clocks while it profiles)"
+else
+  echo "clock control: $clock_control (ncu --help: \"$(clock_control_help "$clock_control")\"): chosen with" \
+       "--clock-control, not the default none: ncu changes the GPU's clock state for this run"
+fi
+echo "cache control: all (ncu flushes the GPU caches before each replay pass)"
 
 (cd "$REPOSITORY" && TMPDIR="$out_dir/tmp" uv run python scripts/with_device.py cuda -- "${ncu_command[@]}") \
   > "$out_dir/ncu.log" 2>&1
