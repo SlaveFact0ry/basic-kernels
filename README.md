@@ -1,5 +1,7 @@
 # basic-kernels
 
+English | [한국어](README.ko.md)
+
 basic-kernels implements the layers of
 [*Deep Learning from Scratch*, vol. 1](https://github.com/WegraLee/deep-learning-from-scratch) as hand-written
 kernels on three backends — CUDA, Vulkan compute, and Tenstorrent TT-Metalium — and compares the predicted cost,
@@ -127,14 +129,14 @@ computed in float32").
 
 A timed run of `bk_cuda` or `bk_vk` records the card's state in `timing.json` (`power_state`, read through NVML,
 which the driver provides; `common/include/bk/power_state.h`): the pstate and the memory and SM clocks of the sample
-before the first timed launch and of the one after the last, the lowest and highest clocks over all of them, and
-whether each was taken late enough to show the state since the run began (a second after the runner began reading).
-`comparable` is true when every sample at the timed launches was and had at least 0.97 of the card's maximum memory
-clock, the state a CUDA process sits in. It certifies the memory clock, not the core clock: a kernel bound by
-arithmetic can still take different times on two comparable backends. Nor does it rule out a short drop: NVML's
-readings refresh only about every half second, so a drop to a lower state that lasts less than one refresh, between
-samples or within one, is not seen, and such a run can still be recorded comparable. It qualifies the times; no test
-verdict depends on it.
+before the first timed launch and of the one after the last, whether each sample was taken late enough to show the state
+since the run began (a second after the runner began reading), and the lowest and highest clocks over the samples that
+were. `comparable` is true when every sample at the timed launches was and had at least 0.97 of the card's maximum
+memory clock, the state a CUDA process sits in. It certifies the memory clock, not the core clock: a kernel bound by
+arithmetic can still take different times on two comparable backends. Nor does it rule out a short drop: NVML's readings
+refresh only about every half second, so a drop to a lower state that lasts less than one refresh, between samples or
+within one, is not seen, and such a run can still be recorded comparable. It qualifies the times; no test verdict
+depends on it.
 
 `bk_cuda run ... --measure` and `bk_vk run ... --measure` turn on measurement mode, which `timing.json` records as
 `measure` with what the mode did in `power_state`: before the first timed launch a lead-in of up to 6 s until a fresh
@@ -181,9 +183,9 @@ after a check that passed `cmd` starts once the wrapper's command has ended, wit
 `--wait MINUTES` checks again every 30 s (`--poll`) until the devices are free or the time has passed. For these runs
 the RTX 3090 is free when the only processes on it are the desktop's, the display family `Xorg`, `gnome-shell` and
 `rustdesk` (graphics or compute; matched on the executable's name), and the p150a when its chip lock is free and no
-handle or extra hugepage is in use (below). Two limits: a command that opens a backend not named is not checked for it,
-and the wrapper holds no lock, so two invocations started together can both pass (the check is of that moment). A test
-session also checks once, just before its first runner starts, and stops (exit 2) when a device is not available;
+handle or extra hugepage is in use ("Build", above). Two limits: a command that opens a backend not named is not checked
+for it, and the wrapper holds no lock, so two invocations started together can both pass (the check is of that moment).
+A test session also checks once, just before its first runner starts, and stops (exit 2) when a device is not available;
 `scripts/timer_check.py` checks again before each of its runs, minutes apart, and is itself started through the wrapper
 like every device command.
 
@@ -364,6 +366,7 @@ it is a local check and not part of CI.
 basic-kernels/
 ├── CONTEXT.md                # project context: descriptions kept current, rules changed only with the owner's consent
 ├── README.md
+├── README.ko.md              # Korean translation of README.md
 ├── THIRD_PARTY_NOTICES.md    # notices for copied third-party code
 ├── CMakeLists.txt            # options: BK_CUDA, BK_VULKAN, BK_TT (all OFF by default)
 ├── CMakePresets.json         # presets: ref-only, cuda, vulkan, tt, all
