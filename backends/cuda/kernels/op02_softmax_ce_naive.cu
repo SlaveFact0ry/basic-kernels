@@ -17,9 +17,10 @@ __global__ void op02_softmax_ce_naive(int batch, int classes, const float* x, co
     for (int j = 0; j < classes; j++) {
         sum += expf(x[row * classes + j] - max);
     }
+
     float y = expf(x_)/ sum;
 
-    if (t[row] == col) dx[i] = y-1;
+    if (t[row] == col) dx[i] = y - 1;
     else dx[i] = y;
     dx[i] = dx[i] / batch;
 
