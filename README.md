@@ -12,8 +12,9 @@ the harness's example op, is not from the book), run in float64 and in float32. 
 runs each backend through one runner CLI, compares the outputs under per-backend tolerances, and times the op body with
 device-side timers.
 
-Today the tree has `naive` kernels for `op00_saxpy` on all three backends and for ReLU forward, ReLU backward, Adam,
-softmax with cross-entropy loss and BatchNorm forward on CUDA ([Status](#status)).
+Today the tree has `naive` kernels for `op00_saxpy` on all three backends and, on CUDA, for every `op01` to `op04` op:
+ReLU forward and backward, Adam, softmax with cross-entropy loss, BatchNorm forward and backward, the bias gradient and
+the two GEMM gradients ([Status](#status)).
 
 ## Highlights
 
@@ -42,10 +43,10 @@ softmax with cross-entropy loss and BatchNorm forward on CUDA ([Status](#status)
 | `op01_adam` | Adam update | `naive` | — | — |
 | `op02_softmax_ce` | softmax with cross-entropy loss, forward and backward | `naive` | — | — |
 | `op03_bn_fwd` | BatchNorm, forward | `naive` | — | — |
-| `op03_bn_bwd` | BatchNorm, backward | — | — | — |
-| `op03_bias_grad` | bias gradient of convolution and affine | — | — | — |
-| `op04_gemm_tn` | `c = a.T @ b`: weight gradient of convolution and affine | — | — | — |
-| `op04_gemm_nt` | `c = a @ b.T`: input gradient of affine | — | — | — |
+| `op03_bn_bwd` | BatchNorm, backward | `naive` | — | — |
+| `op03_bias_grad` | bias gradient of convolution and affine | `naive` | — | — |
+| `op04_gemm_tn` | `c = a.T @ b`: weight gradient of convolution and affine | `naive` | — | — |
+| `op04_gemm_nt` | `c = a @ b.T`: input gradient of affine | `naive` | — | — |
 | `op05_im2col` | im2col of the convolution's forward pass | — | — | — |
 | `op05_col2im` | col2im of the convolution's and pooling's backward passes | — | — | not a TT op |
 | `int_gemm_nn` | `c = a @ b`: forward product of convolution and affine | — | — | — |

@@ -10,8 +10,9 @@ basic-kernels는 [*Deep Learning from Scratch*, vol. 1](https://github.com/Wegra
 float64와 float32로 실행하고, 모든 커널을 그 결과와 대조해 점검합니다. 하네스는 결정적 테스트 케이스를 생성하고, 각 백엔드를
 하나의 러너 CLI로 실행하고, 백엔드별 허용 오차로 출력을 비교하고, 기기 쪽 타이머로 op 본체의 시간을 잽니다.
 
-현재 저장소에는 세 백엔드 모두에 `op00_saxpy`의 `naive` 커널이 있고, CUDA에 ReLU forward, ReLU backward, Adam, softmax와
-cross-entropy 손실, BatchNorm forward의 `naive` 커널이 있습니다([현황](#현황)).
+현재 저장소에는 세 백엔드 모두에 `op00_saxpy`의 `naive` 커널이 있고, CUDA에는 `op01`부터 `op04`까지 모든 op의 `naive`
+커널이 있습니다. ReLU forward와 backward, Adam, softmax와 cross-entropy 손실, BatchNorm forward와 backward, 편향 기울기,
+GEMM 기울기 두 가지입니다([현황](#현황)).
 
 ## 주요 특징
 
@@ -40,10 +41,10 @@ cross-entropy 손실, BatchNorm forward의 `naive` 커널이 있습니다([현�
 | `op01_adam` | Adam 갱신 | `naive` | — | — |
 | `op02_softmax_ce` | softmax와 cross-entropy 손실, forward와 backward | `naive` | — | — |
 | `op03_bn_fwd` | BatchNorm, forward | `naive` | — | — |
-| `op03_bn_bwd` | BatchNorm, backward | — | — | — |
-| `op03_bias_grad` | convolution과 affine의 편향 기울기 | — | — | — |
-| `op04_gemm_tn` | `c = a.T @ b`: convolution과 affine의 가중치 기울기 | — | — | — |
-| `op04_gemm_nt` | `c = a @ b.T`: affine의 입력 기울기 | — | — | — |
+| `op03_bn_bwd` | BatchNorm, backward | `naive` | — | — |
+| `op03_bias_grad` | convolution과 affine의 편향 기울기 | `naive` | — | — |
+| `op04_gemm_tn` | `c = a.T @ b`: convolution과 affine의 가중치 기울기 | `naive` | — | — |
+| `op04_gemm_nt` | `c = a @ b.T`: affine의 입력 기울기 | `naive` | — | — |
 | `op05_im2col` | convolution forward의 im2col | — | — | — |
 | `op05_col2im` | convolution backward와 pooling backward의 col2im | — | — | TT 대상 아님 |
 | `int_gemm_nn` | `c = a @ b`: convolution과 affine의 forward 행렬 곱 | — | — | — |
