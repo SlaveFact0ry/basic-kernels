@@ -12,9 +12,9 @@ the harness's example op, is not from the book), run in float64 and in float32. 
 runs each backend through one runner CLI, compares the outputs under per-backend tolerances, and times the op body with
 device-side timers.
 
-Today the tree has `naive` kernels for `op00_saxpy` on all three backends and, on CUDA, for every `op01` to `op04` op:
-ReLU forward and backward, Adam, softmax with cross-entropy loss, BatchNorm forward and backward, the bias gradient and
-the two GEMM gradients ([Status](#status)).
+Today the tree has `naive` kernels for `op00_saxpy` on all three backends and, on CUDA, for every `op01` to `op05` op:
+ReLU forward and backward, Adam, softmax with cross-entropy loss, BatchNorm forward and backward, the bias gradient,
+the two GEMM gradients, im2col and col2im ([Status](#status)).
 
 ## Highlights
 
@@ -47,8 +47,8 @@ the two GEMM gradients ([Status](#status)).
 | `op03_bias_grad` | bias gradient of convolution and affine | `naive` | — | — |
 | `op04_gemm_tn` | `c = a.T @ b`: weight gradient of convolution and affine | `naive` | — | — |
 | `op04_gemm_nt` | `c = a @ b.T`: input gradient of affine | `naive` | — | — |
-| `op05_im2col` | im2col of the convolution's forward pass | — | — | — |
-| `op05_col2im` | col2im of the convolution's and pooling's backward passes | — | — | not a TT op |
+| `op05_im2col` | im2col of the convolution's forward pass | `naive` | — | — |
+| `op05_col2im` | col2im of the convolution's and pooling's backward passes | `naive` | — | not a TT op |
 | `int_gemm_nn` | `c = a @ b`: forward product of convolution and affine | — | — | — |
 | `int_maxpool_fwd` | max pooling, forward | — | — | — |
 | `int_maxpool_bwd` | max pooling, backward | — | — | — |
