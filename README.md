@@ -165,3 +165,8 @@ basic-kernels/
 ```
 
 op04 CUDA starts from v4g2b in the author's cuda-kernels repository, commit 1a6ffdccacc89d811663a9493e8a0ecc7a21f099. Not vendored.
+
+The TT kernels and their host files under `backends/tt/` follow the TT-Metalium programming examples of
+[tt-metal](https://github.com/tenstorrent/tt-metal) (`tt_metal/programming_examples/`, chiefly `eltwise_binary` and
+`eltwise_sfpu`), commit 8b98410e730bb504fea43a88609756e34821d91d: © 2025 Tenstorrent USA, Inc., licensed under
+Apache-2.0. The `op00_saxpy` files name the example each was derived from in its header.

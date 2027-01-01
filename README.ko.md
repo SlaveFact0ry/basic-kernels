@@ -162,3 +162,8 @@ basic-kernels/
 
 op04 CUDA는 저자의 cuda-kernels 저장소, 커밋 1a6ffdccacc89d811663a9493e8a0ecc7a21f099의 v4g2b에서 시작합니다. 이 저장소에
 복사해 넣지는(vendored) 않았습니다.
+
+`backends/tt/` 아래의 TT 커널과 그 호스트 파일은 [tt-metal](https://github.com/tenstorrent/tt-metal), 커밋
+8b98410e730bb504fea43a88609756e34821d91d의 TT-Metalium 프로그래밍 예제(`tt_metal/programming_examples/`, 주로
+`eltwise_binary`와 `eltwise_sfpu`)를 따릅니다. © 2025 Tenstorrent USA, Inc., Apache-2.0 라이선스입니다. `op00_saxpy`
+파일들은 각각 어느 예제에서 파생했는지를 파일 머리에 적어 두었습니다.
