@@ -38,7 +38,7 @@ matters or what it would take. Where an entry is a limit of the harness, `docs/h
   not comparable (`docs/harness-limits.md`, section 6). Reading the AI clock and the temperature before and after a
   run, read only, and writing them to `timing.json` would qualify TT times.
 - **Comparing other performance cases.** `scripts/timer_check.py` compares two backends on `op00_saxpy` `naive`'s
-  `n4x` only (`LARGE_CASE`, one name; README, "Build"). Comparing a performance case of another op, or several cases,
+  `n4x` only (`LARGE_CASE`, one name; `docs/measurement.md`). Comparing a performance case of another op, or several cases,
   needs a comparison mode that takes the op, the variant and the cases as arguments, with a run order for several
   cases.
 - **The core-clock order effect.** `bk_vk`'s SM clock depends on what ran on the card before it
