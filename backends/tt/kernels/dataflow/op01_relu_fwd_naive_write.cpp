@@ -1,18 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
-//
-// SPDX-License-Identifier: Apache-2.0
-//
-// op01_relu_fwd naive, the writer.
-// Derived from tt-metal (https://github.com/tenstorrent/tt-metal), commit 8b98410e730bb504fea43a88609756e34821d91d,
-// tt_metal/programming_examples/eltwise_binary/kernels/dataflow/write_tile.cpp. Modified for basic-kernels: the
-// tensors and arguments are this op's.
-// ============================================================================
-// [KERNEL:WRITER] 출력 CB c_16 의 타일을 꺼내 DRAM 의 출력 텐서 out 에 쓴다
-//   흐름 : CB c_16 → NoC → DRAM(out)
-//   공통 : K1 K2 K3
-//   미작성 : W1 W2 W3 W4 (타일 루프)
-//   고유 : 없음
-// ============================================================================
+// x [n, c, h, w] or [n, d], out [same as x]
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"

@@ -1,17 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
-//
-// SPDX-License-Identifier: Apache-2.0
-//
-// op01_relu_fwd naive, the reader.
-// Derived from tt-metal (https://github.com/tenstorrent/tt-metal), commit 8b98410e730bb504fea43a88609756e34821d91d,
-// tt_metal/programming_examples/eltwise_binary/kernels/dataflow/read_tiles.cpp. Modified for basic-kernels: the
-// tensors and arguments are this op's.
-// ============================================================================
-// [KERNEL:READER] DRAM 의 입력 텐서 x 를 타일 단위로 읽어 CB c_0 에 넣는다
-//   흐름 : DRAM(x) → NoC → CB c_0
-//   공통 : K1 K2 K3 | R1 R2 R3 R4
-//   고유 : 없음 (eltwise_binary reader 의 입력 1개 버전, Noc / CircularBuffer 객체 API 사용)
-// ============================================================================
+// x [n, c, h, w] or [n, d], out [same as x]
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"

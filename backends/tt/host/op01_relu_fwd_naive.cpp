@@ -1,10 +1,4 @@
-// ============================================================================
-// [HOST] op01_relu_fwd naive — out = max(x, 0) 을 타일 단위로 계산하는 단일 코어 변형
-//   흐름 : DRAM(x) → reader → CB c_0 → compute → CB c_16 → writer → DRAM(out)
-//   공통 : H2 H3 H4 H6 H7 H8 H9 | HX:REGISTER
-//   생략 : H1 H5 H10 H11 (러너 담당 — backends/tt/op.h 의 OpCtx)
-//   고유 : 없음 (입력 1개 · 출력 1개의 reader · compute · writer 표준 골격)
-// ============================================================================
+// x [n, c, h, w] or [n, d], out [same as x]
 #include "op.h"
 using namespace tt::tt_metal;
 

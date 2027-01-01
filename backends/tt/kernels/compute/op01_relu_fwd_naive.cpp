@@ -1,18 +1,4 @@
-// SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
-//
-// SPDX-License-Identifier: Apache-2.0
-//
-// op01_relu_fwd naive, the compute kernel: out = max(x, 0).
-// Derived from tt-metal (https://github.com/tenstorrent/tt-metal), commit 8b98410e730bb504fea43a88609756e34821d91d:
-// the frame of tt_metal/programming_examples/eltwise_binary/kernels/compute/tiles_add.cpp. Modified for
-// basic-kernels: the circular buffers and arguments are this op's.
-// ============================================================================
-// [KERNEL:COMPUTE] 입력 CB 의 타일마다 out = max(x, 0) 을 계산해 출력 CB 로 내보낸다
-//   흐름 : CB c_0 → (연산 미작성) → CB c_16
-//   공통 : K1 K2
-//   미작성 : K4 | C1 C2 C3 C4 C5 C6 C7 (초기화 · 타일 루프)
-//   고유 : 없음
-// ============================================================================
+// x [n, c, h, w] or [n, d], out [same as x]
 #include <cstdint>
 
 #include "api/compute/common.h"
